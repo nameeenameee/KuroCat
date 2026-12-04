@@ -1,4 +1,4 @@
-export type TreatFlavor = 'tuna' | 'chicken' | 'salmon' | 'bonito';
+export type TreatFlavor = 'tuna' | 'chicken' | 'salmon' | 'bonito' | 'lobster';
 
 export type TreatPhase =
   | 'idle'
@@ -99,11 +99,27 @@ export const TREAT_FLAVORS: Record<TreatFlavor, TreatFlavorSpec> = {
     pureeSpeck: '#b89874',
     pureeHighlight: '#f2e4d1',
   },
+  lobster: {
+    id: 'lobster',
+    name: '鲜龙虾猫条',
+    shortName: '鲜龙虾',
+    labelEn: 'LOBSTER',
+    icon: '🦞',
+    pouchBase: '#fff5ec',
+    tubePrimary: '#d93829',
+    tubeDark: '#8f1d14',
+    tubeLight: '#f68d76',
+    stripeColor: '#f2c14e',
+    pureeColor: '#f2b895',
+    pureeSpeck: '#d9855b',
+    pureeHighlight: '#ffe8d6',
+  },
 };
 
 export const TREAT_FLAVOR_LIST: readonly TreatFlavorSpec[] = [
-  TREAT_FLAVORS.tuna,
   TREAT_FLAVORS.chicken,
   TREAT_FLAVORS.salmon,
+  TREAT_FLAVORS.lobster,
+  TREAT_FLAVORS.tuna,
   TREAT_FLAVORS.bonito,
 ];

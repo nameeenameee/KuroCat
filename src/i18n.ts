@@ -43,6 +43,17 @@ const FLAT_CATALOGS: Partial<Record<ShippedLocale, Record<string, string>>> = {
 
 const inflightLoads = new Map<ShippedLocale, Promise<void>>();
 const localeLoadedListeners = new Set<(locale: ShippedLocale) => void>();
+const localeChangeListeners = new Set<(locale: ShippedLocale) => void>();
+
+function notifyLocaleChange(locale: ShippedLocale): void {
+  for (const cb of localeChangeListeners) {
+    try {
+      cb(locale);
+    } catch {
+      /* ignore listener error */
+    }
+  }
+}
 
 function flatten(prefix: string, obj: Record<string, unknown>, out: Record<string, string>): void {
   for (const [k, v] of Object.entries(obj)) {
@@ -73,6 +84,13 @@ export function onLocaleLoaded(cb: (locale: ShippedLocale) => void): () => void 
   };
 }
 
+export function onLocaleChange(cb: (locale: ShippedLocale) => void): () => void {
+  localeChangeListeners.add(cb);
+  return () => {
+    localeChangeListeners.delete(cb);
+  };
+}
+
 export function ensureLocaleLoaded(locale: ShippedLocale): Promise<void> {
   if (FLAT_CATALOGS[locale]) {
     pruneInactiveCatalogs(locale);
@@ -96,6 +114,7 @@ export function ensureLocaleLoaded(locale: ShippedLocale): Promise<void> {
             /* ignore listener error */
           }
         }
+        notifyLocaleChange(locale);
       }
     })
     .catch(() => {
@@ -156,6 +175,7 @@ export function isWindowsPlatform(): boolean {
 }
 
 export function setActiveLocale(setting?: string | null, backendResolved?: string | null): ShippedLocale {
+  const prevLocale = activeLocale;
   const norm = normalizeLanguageSetting(setting);
   if (norm === 'auto') {
     activeLocale = backendResolved ? resolveLocaleTag(backendResolved) : detectBrowserLocale();
@@ -166,6 +186,9 @@ export function setActiveLocale(setting?: string | null, backendResolved?: strin
     document.documentElement.lang = activeLocale;
   }
   void ensureLocaleLoaded(activeLocale);
+  if (activeLocale !== prevLocale) {
+    notifyLocaleChange(activeLocale);
+  }
   return activeLocale;
 }
 
@@ -206,12 +229,21 @@ export function localizeBreedName(id: string, fallbackName: string, builtin?: bo
 
 export function applyDomTranslations(root: Document | HTMLElement = document): void {
   const isMac = isMacPlatform();
-  const resolveKey = (rawKey: string) =>
-    rawKey === 'menu.toggle_lock'
-      ? isMac
-        ? 'menu.toggle_lock_macos'
-        : 'menu.toggle_lock_windows'
-      : rawKey;
+  const resolveKey = (rawKey: string) => {
+    if (rawKey === 'menu.toggle_lock') {
+      return isMac ? 'menu.toggle_lock_macos' : 'menu.toggle_lock_windows';
+    }
+    if (rawKey === 'menu.hover_fade_ctrl') {
+      return isMac ? 'menu.hover_fade_ctrl_macos' : 'menu.hover_fade_ctrl_windows';
+    }
+    if (rawKey === 'menu.hover_fade_ctrl_title') {
+      return isMac ? 'menu.hover_fade_ctrl_title_macos' : 'menu.hover_fade_ctrl_title_windows';
+    }
+    if (rawKey === 'menu.hover_fade_locked_title') {
+      return isMac ? 'menu.hover_fade_locked_title_macos' : 'menu.hover_fade_locked_title_windows';
+    }
+    return rawKey;
+  };
 
   root.querySelectorAll<HTMLElement>('[data-i18n]').forEach((el) => {
     const rawKey = el.dataset.i18n;

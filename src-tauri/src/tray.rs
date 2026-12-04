@@ -1,6 +1,6 @@
 use crate::cats::{all_cats, CatSkinConfig};
 use crate::config::AppSettings;
-use crate::i18n::{platform_click_through_key, t, tf};
+use crate::i18n::{platform_click_through_key, platform_hover_fade_ctrl_key, t, tf};
 use crate::{
     apply_breed_and_save, apply_keyboard_layout_and_save, apply_keyboard_orientation_and_save,
     apply_scale_and_save, apply_tail_key_mode_and_save, is_pet_visible, reset_window_position,
@@ -17,6 +17,9 @@ struct TrayCheckHandles {
     feed_treat: MenuItem<Wry>,
     pause_guard: CheckMenuItem<Wry>,
     click_through: CheckMenuItem<Wry>,
+    hover_fade_off: CheckMenuItem<Wry>,
+    hover_fade_ctrl: CheckMenuItem<Wry>,
+    hover_fade_locked: CheckMenuItem<Wry>,
     key_bubbles: CheckMenuItem<Wry>,
     privacy_guard: CheckMenuItem<Wry>,
     sound_toggle: CheckMenuItem<Wry>,
@@ -36,6 +39,13 @@ struct TrayCheckHandles {
     obs_hide_pet: CheckMenuItem<Wry>,
     live_capture_toggle: CheckMenuItem<Wry>,
     live_hide_pet: CheckMenuItem<Wry>,
+    obs_anchor_center: CheckMenuItem<Wry>,
+    obs_anchor_bl: CheckMenuItem<Wry>,
+    obs_anchor_br: CheckMenuItem<Wry>,
+    obs_anchor_tl: CheckMenuItem<Wry>,
+    obs_anchor_tr: CheckMenuItem<Wry>,
+    obs_anchor_left: CheckMenuItem<Wry>,
+    obs_anchor_right: CheckMenuItem<Wry>,
     mcp_toggle: CheckMenuItem<Wry>,
     breed_items: Vec<(String, CheckMenuItem<Wry>)>,
     scale_25: CheckMenuItem<Wry>,
@@ -230,6 +240,9 @@ pub fn sync_checkmarks(s: &AppSettings) {
     if let Some(h) = handles {
         let _ = h.feed_treat.set_enabled(s.cat_breed != "dafeiyu");
         let _ = h.click_through.set_checked(s.click_through_locked);
+        let _ = h.hover_fade_off.set_checked(s.hover_fade_mode == "off");
+        let _ = h.hover_fade_ctrl.set_checked(s.hover_fade_mode == "ctrl");
+        let _ = h.hover_fade_locked.set_checked(s.hover_fade_mode == "locked");
         let _ = h.key_bubbles.set_checked(s.show_key_bubbles);
         let _ = h.privacy_guard.set_checked(s.privacy_password_guard);
         let _ = h.sound_toggle.set_checked(s.sound_enabled);
@@ -260,6 +273,13 @@ pub fn sync_checkmarks(s: &AppSettings) {
         let _ = h
             .live_hide_pet
             .set_checked(s.live_capture_enabled && s.live_hide_pet);
+        let _ = h.obs_anchor_center.set_checked(s.obs_eye_anchor == "center");
+        let _ = h.obs_anchor_bl.set_checked(s.obs_eye_anchor == "bottom-left");
+        let _ = h.obs_anchor_br.set_checked(s.obs_eye_anchor == "bottom-right");
+        let _ = h.obs_anchor_tl.set_checked(s.obs_eye_anchor == "top-left");
+        let _ = h.obs_anchor_tr.set_checked(s.obs_eye_anchor == "top-right");
+        let _ = h.obs_anchor_left.set_checked(s.obs_eye_anchor == "left");
+        let _ = h.obs_anchor_right.set_checked(s.obs_eye_anchor == "right");
         let _ = h.mcp_toggle.set_checked(s.mcp_enabled);
         for (id, item) in &h.breed_items {
             let _ = item.set_checked(id == &s.cat_breed);
@@ -355,6 +375,36 @@ fn build_tray_menu(
         true,
         initial.click_through_locked,
         None::<&str>,
+    )?;
+    let hover_fade_off = CheckMenuItem::with_id(
+        app,
+        "hover_fade_off",
+        t(lang, "tray.hover_fade_off"),
+        true,
+        initial.hover_fade_mode == "off",
+        None::<&str>,
+    )?;
+    let hover_fade_ctrl = CheckMenuItem::with_id(
+        app,
+        "hover_fade_ctrl",
+        t(lang, platform_hover_fade_ctrl_key()),
+        true,
+        initial.hover_fade_mode == "ctrl",
+        None::<&str>,
+    )?;
+    let hover_fade_locked = CheckMenuItem::with_id(
+        app,
+        "hover_fade_locked",
+        t(lang, "tray.hover_fade_locked"),
+        true,
+        initial.hover_fade_mode == "locked",
+        None::<&str>,
+    )?;
+    let hover_fade_menu = Submenu::with_items(
+        app,
+        t(lang, "tray.hover_fade_menu"),
+        true,
+        &[&hover_fade_off, &hover_fade_ctrl, &hover_fade_locked],
     )?;
     let key_bubbles = CheckMenuItem::with_id(
         app,
@@ -534,17 +584,90 @@ fn build_tray_menu(
         initial.live_capture_enabled && initial.live_hide_pet,
         None::<&str>,
     )?;
+    let obs_anchor_sep = PredefinedMenuItem::separator(app)?;
+    let obs_anchor_center = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_center",
+        t(lang, "menu.obs_eye_anchor_center"),
+        true,
+        initial.obs_eye_anchor == "center",
+        None::<&str>,
+    )?;
+    let obs_anchor_bl = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_bottom-left",
+        t(lang, "menu.obs_eye_anchor_bottom_left"),
+        true,
+        initial.obs_eye_anchor == "bottom-left",
+        None::<&str>,
+    )?;
+    let obs_anchor_br = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_bottom-right",
+        t(lang, "menu.obs_eye_anchor_bottom_right"),
+        true,
+        initial.obs_eye_anchor == "bottom-right",
+        None::<&str>,
+    )?;
+    let obs_anchor_tl = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_top-left",
+        t(lang, "menu.obs_eye_anchor_top_left"),
+        true,
+        initial.obs_eye_anchor == "top-left",
+        None::<&str>,
+    )?;
+    let obs_anchor_tr = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_top-right",
+        t(lang, "menu.obs_eye_anchor_top_right"),
+        true,
+        initial.obs_eye_anchor == "top-right",
+        None::<&str>,
+    )?;
+    let obs_anchor_left = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_left",
+        t(lang, "menu.obs_eye_anchor_left"),
+        true,
+        initial.obs_eye_anchor == "left",
+        None::<&str>,
+    )?;
+    let obs_anchor_right = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_right",
+        t(lang, "menu.obs_eye_anchor_right"),
+        true,
+        initial.obs_eye_anchor == "right",
+        None::<&str>,
+    )?;
+    let obs_anchor_menu = Submenu::with_items(
+        app,
+        t(lang, "tray.obs_eye_anchor_menu"),
+        true,
+        &[
+            &obs_anchor_center,
+            &obs_anchor_bl,
+            &obs_anchor_br,
+            &obs_anchor_tl,
+            &obs_anchor_tr,
+            &obs_anchor_left,
+            &obs_anchor_right,
+        ],
+    )?;
     let obs_menu = Submenu::with_items(
         app,
         t(lang, "tray.obs_menu"),
         true,
         &[
-            &obs_toggle,
+            &obs_toggle as &dyn IsMenuItem<Wry>,
             &obs_hide_pet,
             &obs_open_browser,
             &obs_sep,
             &live_capture_toggle,
             &live_hide_pet,
+            &obs_anchor_sep,
+            &obs_anchor_menu,
         ],
     )?;
 
@@ -804,6 +927,7 @@ fn build_tray_menu(
             &feed_treat,
             &toggle_show,
             &click_through,
+            &hover_fade_menu,
             &pause_guard,
             &restart_as_admin,
             &sep1,
@@ -825,6 +949,7 @@ fn build_tray_menu(
             &feed_treat,
             &toggle_show,
             &click_through,
+            &hover_fade_menu,
             &pause_guard,
             &sep1,
             &breed_menu,
@@ -841,6 +966,9 @@ fn build_tray_menu(
         feed_treat,
         pause_guard,
         click_through,
+        hover_fade_off,
+        hover_fade_ctrl,
+        hover_fade_locked,
         key_bubbles,
         privacy_guard,
         sound_toggle,
@@ -860,6 +988,13 @@ fn build_tray_menu(
         obs_hide_pet,
         live_capture_toggle,
         live_hide_pet,
+        obs_anchor_center,
+        obs_anchor_bl,
+        obs_anchor_br,
+        obs_anchor_tl,
+        obs_anchor_tr,
+        obs_anchor_left,
+        obs_anchor_right,
         mcp_toggle,
         breed_items,
         scale_25,
@@ -1060,6 +1195,30 @@ fn apply_fps_cap_and_save(app: &AppHandle, cap: u16) {
     let _ = app.emit("kuro-settings", updated);
 }
 
+fn apply_hover_fade_mode_and_save(app: &AppHandle, mode: &str) {
+    let state = app.state::<AppState>();
+    let updated = {
+        let mut s = state.settings.lock().unwrap();
+        s.hover_fade_mode = crate::config::normalize_hover_fade_mode(mode);
+        crate::config::save_settings(&s);
+        s.clone()
+    };
+    sync_checkmarks(&updated);
+    let _ = app.emit("kuro-settings", updated);
+}
+
+fn apply_obs_eye_anchor_and_save(app: &AppHandle, anchor: &str) {
+    let state = app.state::<AppState>();
+    let updated = {
+        let mut s = state.settings.lock().unwrap();
+        s.obs_eye_anchor = crate::config::normalize_obs_eye_anchor(anchor);
+        crate::config::save_settings(&s);
+        s.clone()
+    };
+    sync_checkmarks(&updated);
+    let _ = app.emit("kuro-settings", updated);
+}
+
 pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
     let custom_tray_menu = use_custom_webview_tray_menu();
     let native_menu = if custom_tray_menu {
@@ -1233,6 +1392,12 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                     };
                     sync_checkmarks(&updated);
                     let _ = app.emit("kuro-settings", updated);
+                }
+                "hover_fade_off" => apply_hover_fade_mode_and_save(app, "off"),
+                "hover_fade_ctrl" => apply_hover_fade_mode_and_save(app, "ctrl"),
+                "hover_fade_locked" => apply_hover_fade_mode_and_save(app, "locked"),
+                id if id.starts_with("obs_anchor_") => {
+                    apply_obs_eye_anchor_and_save(app, &id["obs_anchor_".len()..]);
                 }
                 "key_bubbles" => {
                     let updated = {

@@ -1,5 +1,6 @@
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -7,7 +8,8 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationDidChangeScreenParametersNotification, NSEvent,
     NSFloatingWindowLevel, NSModalPanelWindowLevel, NSNormalWindowLevel, NSScreen,
-    NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior as Behavior,
+    NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior as Behavior, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
 };
 use objc2_core_foundation::{CFRetained, CFUUID};
 use objc2_foundation::{
@@ -83,13 +85,14 @@ fn run_on_main_sync<T: Send + 'static>(
     f: impl FnOnce(MainThreadMarker) -> T + Send + 'static,
 ) -> Option<T> {
     if let Some(mtm) = MainThreadMarker::new() {
-        return Some(f(mtm));
+        return Some(objc2::rc::autoreleasepool(|_| f(mtm)));
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     if app
         .run_on_main_thread(move || {
             if let Some(mtm) = MainThreadMarker::new() {
-                let _ = tx.send(f(mtm));
+                let res = objc2::rc::autoreleasepool(|_| f(mtm));
+                let _ = tx.send(res);
             }
         })
         .is_err()
@@ -446,6 +449,8 @@ pub fn ensure_on_screen(
 ) -> Option<(i32, i32, f64, f64)> {
     let win = window.clone();
     run_on_main_sync(window.app_handle(), move |_| {
+        ensure_frontmost_app_watcher_on_main();
+        ensure_display_sleep_watcher_on_main(win.app_handle());
         with_native_window(&win, |mtm, native| {
             let cur = native.frame();
             let screen_pairs = collect_screen_rect_pairs(mtm);
@@ -497,6 +502,8 @@ pub fn setup_initial_window(
     let legacy_pos = settings.x.zip(settings.y);
 
     run_on_main_sync(window.app_handle(), move |_| {
+        ensure_frontmost_app_watcher_on_main();
+        ensure_display_sleep_watcher_on_main(win.app_handle());
         with_native_window(&win, |mtm, native| {
             apply_fullscreen_behavior_on_main(
                 win.app_handle(),
@@ -655,39 +662,305 @@ pub fn configure_fullscreen(window: &WebviewWindow, always_on_top: bool, yield_o
     });
 }
 
-/// Checks whether the frontmost macOS application is a Remote Desktop / screen-sharing client
-/// so KuroCat can temporarily yield beneath it without hiding (#40 cross-platform parity).
-pub fn frontmost_is_remote_desktop() -> bool {
+/// Event-driven snapshot of the frontmost macOS application maintained exclusively on the main
+/// thread via `NSWorkspaceDidActivateApplicationNotification` (#161).
+/// Eliminates hundreds of thousands of non-thread-safe background `NSWorkspace.frontmostApplication`
+/// calls across `privacy.rs`, `game_detect.rs`, and the hit-test loop.
+#[derive(Clone, Debug, Default)]
+pub struct MacFrontmostApp {
+    pub pid: i32,
+    pub bundle_id: String,
+    pub localized_name: String,
+}
+
+static FRONTMOST_PID: AtomicI32 = AtomicI32::new(0);
+static FRONTMOST_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static FRONTMOST_APP_CACHE: OnceLock<RwLock<MacFrontmostApp>> = OnceLock::new();
+static DISPLAY_SLEEPING: AtomicBool = AtomicBool::new(false);
+static DISPLAY_SLEEP_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static DISPLAY_SLEEP_TRACKER: std::sync::Mutex<crate::MacDisplaySleepTracker> =
+    std::sync::Mutex::new(crate::MacDisplaySleepTracker::new());
+
+/// Lock-free O(1) check of whether macOS displays are asleep or the user session is locked (#161).
+#[inline]
+pub fn is_display_sleeping() -> bool {
+    DISPLAY_SLEEPING.load(Ordering::Acquire)
+}
+
+fn apply_display_sleep_transition(
+    app: &AppHandle,
+    update: impl FnOnce(&mut crate::MacDisplaySleepTracker) -> Option<bool>,
+) {
+    let transition = DISPLAY_SLEEP_TRACKER
+        .lock()
+        .ok()
+        .and_then(|mut guard| update(&mut guard));
+    let Some(sleeping) = transition else {
+        return;
+    };
+    DISPLAY_SLEEPING.store(sleeping, Ordering::Release);
+    let _ = app.emit_to("main", "kuro-display-sleep", sleeping);
+    if sleeping {
+        trim_idle_memory(app, true);
+    }
+}
+
+/// Observes macOS display sleep, system sleep, fast-user-switch, and lock-screen
+/// (`com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`) transitions so background watchers
+/// and the WebView render loop suspend immediately at 0 FPS and release idle caches whenever the
+/// screen is off or locked, without falsely waking while still on the lock screen (#161).
+pub fn ensure_display_sleep_watcher_on_main(app: &AppHandle) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyClass;
+
+    if DISPLAY_SLEEP_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app_screens_sleep = app.clone();
+    let app_system_sleep = app.clone();
+    let app_session_resign = app.clone();
+    let app_screens_wake = app.clone();
+    let app_system_wake = app.clone();
+    let app_session_active = app.clone();
+    let app_screen_lock = app.clone();
+    let app_screen_unlock = app.clone();
+    objc2::rc::autoreleasepool(|_| {
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let screens_sleep = NSString::from_str("NSWorkspaceScreensDidSleepNotification");
+        let will_sleep = NSString::from_str("NSWorkspaceWillSleepNotification");
+        let session_resign = NSString::from_str("NSWorkspaceSessionDidResignActiveNotification");
+        let screens_wake = NSString::from_str("NSWorkspaceScreensDidWakeNotification");
+
+        let on_screens_sleep = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_screens_sleep, |tr| tr.on_screens_sleep());
+        });
+        let on_system_sleep = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_system_sleep, |tr| tr.on_system_sleep());
+        });
+        let on_session_resign = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_session_resign, |tr| tr.on_session_resign());
+        });
+        let on_screens_wake = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_screens_wake, |tr| tr.on_screens_wake());
+        });
+        let on_system_wake = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_system_wake, |tr| tr.on_system_wake());
+        });
+        let on_session_active = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_session_active, |tr| tr.on_session_become_active());
+        });
+        let on_screen_lock = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_screen_lock, |tr| tr.on_screen_lock());
+        });
+        let on_screen_unlock = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_screen_unlock, |tr| tr.on_screen_unlock());
+        });
+        // NSWorkspace & NSDistributedNotificationCenter retain these observers for the app's lifetime.
+        unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*screens_sleep),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_screens_sleep,
+            );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*will_sleep),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_system_sleep,
+            );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*session_resign),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_session_resign,
+            );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*screens_wake),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_screens_wake,
+            );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_system_wake,
+            );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceSessionDidBecomeActiveNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_session_active,
+            );
+            if let Some(dist_cls) = AnyClass::get(c"NSDistributedNotificationCenter") {
+                let dist_ptr: *const NSNotificationCenter = msg_send![dist_cls, defaultCenter];
+                if let Some(dist_center) = dist_ptr.as_ref() {
+                    let screen_locked = NSString::from_str("com.apple.screenIsLocked");
+                    let screen_unlocked = NSString::from_str("com.apple.screenIsUnlocked");
+                    dist_center.addObserverForName_object_queue_usingBlock(
+                        Some(&*screen_locked),
+                        None,
+                        Some(&NSOperationQueue::mainQueue()),
+                        &on_screen_lock,
+                    );
+                    dist_center.addObserverForName_object_queue_usingBlock(
+                        Some(&*screen_unlocked),
+                        None,
+                        Some(&NSOperationQueue::mainQueue()),
+                        &on_screen_unlock,
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn frontmost_app_store() -> &'static RwLock<MacFrontmostApp> {
+    FRONTMOST_APP_CACHE.get_or_init(|| RwLock::new(MacFrontmostApp::default()))
+}
+
+unsafe fn store_frontmost_app_from_objc(app: *mut objc2::runtime::AnyObject) {
+    use objc2::msg_send;
+
+    if app.is_null() {
+        return;
+    }
+    let pid: i32 = msg_send![app, processIdentifier];
+    let bid_obj: *const NSString = msg_send![app, bundleIdentifier];
+    let name_obj: *const NSString = msg_send![app, localizedName];
+    let bundle_id = if !bid_obj.is_null() {
+        (*bid_obj).to_string()
+    } else {
+        String::new()
+    };
+    let localized_name = if !name_obj.is_null() {
+        (*name_obj).to_string()
+    } else {
+        String::new()
+    };
+    FRONTMOST_PID.store(pid, Ordering::Release);
+    if let Ok(mut guard) = frontmost_app_store().write() {
+        guard.pid = pid;
+        guard.bundle_id = bundle_id;
+        guard.localized_name = localized_name;
+    }
+}
+
+fn refresh_frontmost_app_from_workspace_on_main() {
     use objc2::msg_send;
     use objc2::rc::autoreleasepool;
     use objc2::runtime::{AnyClass, AnyObject};
 
     autoreleasepool(|_| unsafe {
         let Some(cls) = AnyClass::get(c"NSWorkspace") else {
-            return false;
+            return;
         };
         let ws: *mut AnyObject = msg_send![cls, sharedWorkspace];
         if ws.is_null() {
-            return false;
+            return;
         }
         let app: *mut AnyObject = msg_send![ws, frontmostApplication];
-        if app.is_null() {
-            return false;
+        store_frontmost_app_from_objc(app);
+    });
+}
+
+fn update_frontmost_cache_from_notification(notif: NonNull<NSNotification>) {
+    use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    autoreleasepool(|_| unsafe {
+        let n: *const AnyObject = notif.as_ptr().cast();
+        let user_info: *mut AnyObject = msg_send![n, userInfo];
+        let mut app: *mut AnyObject = core::ptr::null_mut();
+        if !user_info.is_null() {
+            let key = NSString::from_str("NSWorkspaceApplicationKey");
+            app = msg_send![user_info, objectForKey: &*key];
         }
-        let bid_obj: *const NSString = msg_send![app, bundleIdentifier];
-        let name_obj: *const NSString = msg_send![app, localizedName];
-        let bid = if !bid_obj.is_null() {
-            (*bid_obj).to_string()
-        } else {
-            String::new()
-        };
-        let name = if !name_obj.is_null() {
-            (*name_obj).to_string()
-        } else {
-            String::new()
-        };
-        crate::macos_is_remote_desktop_app(&bid, &name)
+        if app.is_null() {
+            if let Some(cls) = AnyClass::get(c"NSWorkspace") {
+                let ws: *mut AnyObject = msg_send![cls, sharedWorkspace];
+                if !ws.is_null() {
+                    app = msg_send![ws, frontmostApplication];
+                }
+            }
+        }
+        store_frontmost_app_from_objc(app);
+    });
+}
+
+/// Registers a single main-thread `NSWorkspace` observer that keeps `cached_frontmost_pid()`
+/// and `cached_frontmost_app()` fresh with zero background polling.
+pub fn ensure_frontmost_app_watcher_on_main() {
+    if FRONTMOST_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    refresh_frontmost_app_from_workspace_on_main();
+    objc2::rc::autoreleasepool(|_| {
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let activate_name = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
+        let observer = RcBlock::new(|notif: NonNull<NSNotification>| {
+            update_frontmost_cache_from_notification(notif);
+        });
+        // NSWorkspace's notification center retains this observer for the lifetime of the app.
+        unsafe {
+            for name in [
+                &*activate_name,
+                NSWorkspaceDidWakeNotification,
+                NSWorkspaceSessionDidBecomeActiveNotification,
+            ] {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    None,
+                    Some(&NSOperationQueue::mainQueue()),
+                    &observer,
+                );
+            }
+        }
+    });
+}
+
+/// Lock-free O(1) read of the frontmost macOS application's PID.
+#[inline]
+pub fn cached_frontmost_pid() -> i32 {
+    FRONTMOST_PID.load(Ordering::Acquire)
+}
+
+/// Cheap thread-safe read of the cached frontmost macOS application's PID, bundle ID, and name.
+pub fn cached_frontmost_app() -> MacFrontmostApp {
+    frontmost_app_store()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Queries `(visible, scale_factor, outer_x, outer_y, outer_w, outer_h)` in a single main-thread
+/// hop wrapped in an `autoreleasepool` so background loops never issue 4 separate cross-thread
+/// Tauri window round-trips or leak autoreleased AppKit objects (#161).
+pub fn query_main_window_geom(window: &WebviewWindow) -> Option<(bool, f64, i32, i32, u32, u32)> {
+    let win = window.clone();
+    run_on_main_sync(window.app_handle(), move |_| {
+        let visible = win.is_visible().unwrap_or(false);
+        if !visible {
+            return Some((false, 1.0, 0, 0, 1, 1));
+        }
+        let sf = win.scale_factor().unwrap_or(1.0);
+        let pos = win.outer_position().ok()?;
+        let size = win.outer_size().ok()?;
+        Some((true, sf, pos.x, pos.y, size.width, size.height))
     })
+    .flatten()
+}
+
+/// Checks whether the frontmost macOS application is a Remote Desktop / screen-sharing client
+/// so KuroCat can temporarily yield beneath it without hiding (#40 cross-platform parity).
+pub fn frontmost_is_remote_desktop() -> bool {
+    let front = cached_frontmost_app();
+    if front.pid <= 0 {
+        return false;
+    }
+    crate::macos_is_remote_desktop_app(&front.bundle_id, &front.localized_name)
 }
 
 #[repr(C)]
@@ -786,30 +1059,18 @@ pub fn frontmost_is_fullscreen_game() -> bool {
     if !crate::game_detect::is_game_active() {
         return false;
     }
+    let fg_pid = cached_frontmost_pid();
+    if fg_pid <= 0 || fg_pid as u32 == std::process::id() {
+        return false;
+    }
     use objc2::msg_send;
     use objc2::rc::autoreleasepool;
-    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::runtime::AnyObject;
 
     const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
 
     autoreleasepool(|_| unsafe {
-        let Some(cls) = AnyClass::get(c"NSWorkspace") else {
-            return false;
-        };
-        let ws: *mut AnyObject = msg_send![cls, sharedWorkspace];
-        if ws.is_null() {
-            return false;
-        }
-        let app: *mut AnyObject = msg_send![ws, frontmostApplication];
-        if app.is_null() {
-            return false;
-        }
-        let fg_pid: i32 = msg_send![app, processIdentifier];
-        if fg_pid <= 0 || fg_pid as u32 == std::process::id() {
-            return false;
-        }
-
         let mut disp_ids = [0u32; 16];
         let mut disp_count = 0u32;
         if CGGetActiveDisplayList(disp_ids.len() as u32, disp_ids.as_mut_ptr(), &mut disp_count)
@@ -914,16 +1175,108 @@ pub fn point_belongs_to_pet(px: f64, py: f64) -> bool {
     })
 }
 
-/// Releases cold malloc pages and shared `NSURLCache` entries on macOS during quiet idle or right
-/// after destroying the side-menu WebView (rate-limited to 8s unless `force` is true).
-pub fn trim_idle_memory(force: bool) {
+/// Configures zero-budget `NSURLCache` caps on macOS startup since all KuroCat assets are
+/// served from embedded `tauri://localhost` resources rather than HTTP caches (#161).
+pub fn apply_webview_low_memory(_window: &WebviewWindow) {
     use objc2::msg_send;
     use objc2::rc::autoreleasepool;
     use objc2::runtime::{AnyClass, AnyObject};
-    use std::sync::atomic::AtomicU64;
+
+    autoreleasepool(|_| unsafe {
+        if let Some(cls) = AnyClass::get(c"NSURLCache") {
+            let cache: *mut AnyObject = msg_send![cls, sharedURLCache];
+            if !cache.is_null() {
+                let _: () = msg_send![cache, setMemoryCapacity: 0usize];
+                let _: () = msg_send![cache, setDiskCapacity: 0usize];
+                let _: () = msg_send![cache, removeAllCachedResponses];
+            }
+        }
+    });
+}
+
+/// Posts a benign `NSEventTypeApplicationDefined` marker event to `NSApplication` so an unfocused
+/// `ActivationPolicy::Accessory` app exits `nextEventMatchingMask:` once and drains its outer
+/// main-thread `@autoreleasepool` during long idle stretches (#161).
+unsafe fn drain_main_appkit_autorelease_pool_on_main(mtm: MainThreadMarker) {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    let Some(ev_cls) = AnyClass::get(c"NSEvent") else {
+        return;
+    };
+    let dummy_event: *mut AnyObject = msg_send![
+        ev_cls,
+        otherEventWithType: 15usize, // NSEventTypeApplicationDefined
+        location: NSPoint::new(0.0, 0.0),
+        modifierFlags: 0usize,
+        timestamp: 0.0f64,
+        windowNumber: 0isize,
+        context: core::ptr::null::<AnyObject>(),
+        subtype: 0i16,
+        data1: 0x4B43_5452isize, // "KCTR"
+        data2: 0isize
+    ];
+    if !dummy_event.is_null() {
+        let app = NSApplication::sharedApplication(mtm);
+        let _: () = msg_send![&*app, postEvent: dummy_event, atStart: false];
+    }
+}
+
+/// Purges ONLY WebKit's memory & disk caches (`WKWebsiteDataTypeMemoryCache` /
+/// `WKWebsiteDataTypeDiskCache`) across `WebContent` / `GPU` / `Networking` child processes,
+/// strictly preserving `localStorage` user UI state (#161).
+unsafe fn purge_webkit_caches_on_main() {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    let Some(store_cls) = AnyClass::get(c"WKWebsiteDataStore") else {
+        return;
+    };
+    let store: *mut AnyObject = msg_send![store_cls, defaultDataStore];
+    if store.is_null() {
+        return;
+    }
+    let Some(set_cls) = AnyClass::get(c"NSMutableSet") else {
+        return;
+    };
+    let set: *mut AnyObject = msg_send![set_cls, setWithCapacity: 2usize];
+    if set.is_null() {
+        return;
+    }
+    let mem_key = NSString::from_str("WKWebsiteDataTypeMemoryCache");
+    let disk_key = NSString::from_str("WKWebsiteDataTypeDiskCache");
+    let _: () = msg_send![set, addObject: &*mem_key];
+    let _: () = msg_send![set, addObject: &*disk_key];
+
+    let Some(date_cls) = AnyClass::get(c"NSDate") else {
+        return;
+    };
+    let epoch: *mut AnyObject = msg_send![date_cls, dateWithTimeIntervalSince1970: 0.0f64];
+    if epoch.is_null() {
+        return;
+    }
+    let handler = RcBlock::new(|| {});
+    let _: () = msg_send![
+        store,
+        removeDataOfTypes: set,
+        modifiedSince: epoch,
+        completionHandler: &*handler
+    ];
+}
+
+/// Releases cold malloc pages, drains the main-thread AppKit autorelease pool (crucial for
+/// unfocused `Accessory` apps that receive no `NSEvent`s for hours), clears `NSURLCache`, and
+/// periodically purges WebKit memory/disk caches across helper processes (#161).
+pub fn trim_idle_memory(app: &AppHandle, force: bool) {
+    use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyClass, AnyObject};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_WK_PURGE_MS: AtomicU64 = AtomicU64::new(0);
+    const WK_PURGE_INTERVAL_MS: u64 = 300_000; // 5 minutes unless forced
+
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -934,13 +1287,35 @@ pub fn trim_idle_memory(force: bool) {
     }
     LAST_TRIM_MS.store(now_ms, Ordering::Relaxed);
 
-    autoreleasepool(|_| unsafe {
-        if let Some(cls) = AnyClass::get(c"NSURLCache") {
-            let cache: *mut AnyObject = msg_send![cls, sharedURLCache];
-            if !cache.is_null() {
-                let _: () = msg_send![cache, removeAllCachedResponses];
+    let prev_wk = LAST_WK_PURGE_MS.load(Ordering::Relaxed);
+    let should_purge_wk = force || now_ms.saturating_sub(prev_wk) >= WK_PURGE_INTERVAL_MS;
+    if should_purge_wk {
+        LAST_WK_PURGE_MS.store(now_ms, Ordering::Relaxed);
+    }
+
+    let _ = app.run_on_main_thread(move || {
+        autoreleasepool(|_| unsafe {
+            if let Some(cls) = AnyClass::get(c"NSURLCache") {
+                let cache: *mut AnyObject = msg_send![cls, sharedURLCache];
+                if !cache.is_null() {
+                    let _: () = msg_send![cache, removeAllCachedResponses];
+                }
             }
-        }
+            if should_purge_wk {
+                purge_webkit_caches_on_main();
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                drain_main_appkit_autorelease_pool_on_main(mtm);
+            }
+        });
+    });
+
+    if MainThreadMarker::new().is_none() {
+        // Give the main run loop a beat to dequeue the dummy event and drain its outer pool
+        // before handing empty malloc magazine pages back to macOS.
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    autoreleasepool(|_| unsafe {
         let _ = malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
     });
 }

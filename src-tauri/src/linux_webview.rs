@@ -19,6 +19,8 @@ use std::cell::RefCell;
 #[cfg(target_os = "linux")]
 use std::rc::Rc;
 #[cfg(target_os = "linux")]
+use tauri::Manager;
+#[cfg(target_os = "linux")]
 use webkit2gtk::{
     ffi, gio, CacheModel, SettingsExt, SnapshotOptions, SnapshotRegion, WebContext, WebContextExt,
     WebView, WebViewExt,
@@ -303,10 +305,21 @@ pub(super) fn apply_low_memory(window: &tauri::WebviewWindow) {
     });
 }
 
-/// Clears WebKitGTK's in-memory resource cache on the GTK main thread during quiet idle or
-/// right after destroying the side-menu window.
+/// Clears WebKitGTK's in-memory resource cache on the GTK main thread during quiet idle,
+/// screen-lock/sleep, or right after destroying the side-menu window. Purges both the active
+/// `"main"` / `"live"` WebView's own `WebContext` (Tauri/wry creates a dedicated `WebContext`
+/// rather than always using `WebContext::default()`) and the default context.
 #[cfg(target_os = "linux")]
 pub(super) fn clear_webview_cache(app: &tauri::AppHandle) {
+    for label in ["main", "live"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.with_webview(|webview| {
+                if let Some(ctx) = webview.inner().web_context() {
+                    ctx.clear_cache();
+                }
+            });
+        }
+    }
     let _ = app.run_on_main_thread(|| {
         if let Some(ctx) = WebContext::default() {
             ctx.clear_cache();
@@ -729,9 +742,28 @@ mod tests {
             win_log_h: 160,
             scale_millis: 200,
             is_2d_stage: true,
-            ..base
+            ..base.clone()
         });
         assert!(!point_in_shape(&stage_2d, 20, 20)); // top-left empty in 2D floor
         assert!(point_in_shape(&stage_2d, 118, 125)); // bottom-right anchored 2D cat
+
+        // Desktop Fishing (`full_capture = true, locked = false`) overrides click-through so
+        // sailboat, water, and HUD buttons are clickable everywhere, even if click-through lock
+        // was enabled beforehand; exiting fishing restores silhouette or hover-fade/lock cleanly.
+        let fishing_shape = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            full_capture: true,
+            locked: false,
+            ..base.clone()
+        });
+        assert_eq!(fishing_shape, LinuxInputRegionShape::FullWindow);
+        assert!(point_in_shape(&fishing_shape, 10, 10));
+        assert!(point_in_shape(&fishing_shape, 405, 15));
+
+        let restored_locked = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            full_capture: false,
+            locked: true,
+            ..base
+        });
+        assert_eq!(restored_locked, LinuxInputRegionShape::Empty);
     }
 }

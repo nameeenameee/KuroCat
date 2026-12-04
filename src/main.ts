@@ -11,7 +11,6 @@ import {
 } from './tailKeyTypes';
 import type { KuroCatEngine, PeekEdge } from './catEngine';
 import { catAudio } from './audio';
-import type { TypingSoundProfile } from './typingSoundProfile';
 import {
   AgentCompanionController,
   computeAgentBubbleAnchor,
@@ -37,6 +36,22 @@ import {
   type KeySpec,
 } from './keyboardLayout';
 import type { CollarColorId, KuroCatEngine3D } from './catEngine3d';
+import type { DesktopFishingController } from './fishingDesktop';
+import type { DesktopFishingController2D } from './fishingDesktop2d';
+import {
+  cloneFishingSnapshot,
+  isModifierVk,
+  loadFishingSnapshot,
+  normalizeFishingTreatFlavor,
+  recordTypingKeyOnSnapshot,
+  saveFishingSnapshot,
+  type DesktopFishingCallbacks,
+  type DesktopFishingLike,
+  type FishingCatchId,
+  type FishingMenuCommand,
+  type FishingSnapshot,
+  type FishingTreatFlavor,
+} from './fishingTypes';
 import type { HandoverStageGeometry, HandoverStageHost } from './handoverStage';
 import { TREAT_FLAVORS, type TreatFlavor, type TreatStatusSnapshot } from './treatTypes';
 import {
@@ -66,7 +81,6 @@ interface AppSettings {
   soundEnabled: boolean;
   idlePurrEnabled?: boolean;
   typingSoundEnabled?: boolean;
-  typingSoundProfile?: TypingSoundProfile;
   soundVolume?: number;
   soundMuted?: boolean;
   expressionHotkeys?: boolean;
@@ -87,6 +101,7 @@ interface AppSettings {
   obsEnabled?: boolean;
   obsPort?: number;
   obsHidePet?: boolean;
+  obsEyeAnchor?: string;
   liveCaptureEnabled?: boolean;
   liveChromaColor?: 'blue' | 'green' | 'magenta';
   liveHidePet?: boolean;
@@ -97,6 +112,7 @@ interface AppSettings {
   tabletMode?: 'auto' | 'mouse' | 'tablet';
   gamepadMode?: 'auto' | 'off' | 'on';
   eyeGazeMode?: 'screen' | 'window';
+  hoverFadeMode?: 'off' | 'ctrl' | 'locked';
   fpsCap?: number;
   language?: string;
   treatFlavor?: TreatFlavor;
@@ -119,6 +135,7 @@ interface WindowCursorInfo {
   insideWindow: boolean;
   overCat: boolean;
   altOverride?: boolean;
+  hoverFade?: boolean;
 }
 
 interface UpdateInfo {
@@ -173,6 +190,14 @@ let sliderDragging = false;
 let opacitySliderDragging = false;
 let volumeSliderDragging = false;
 let altOverride = false;
+const HOVER_FADE_TARGET_OPACITY = 0.14;
+const HOVER_FADE_RESTORE_DELAY_MS = 160;
+let hoverFadeBackendActive = false;
+let hoverFadeVisualActive = false;
+let hoverFadeRestoreTimer: number | null = null;
+let previewOpacityOverride: number | null = null;
+let opacityPreviewDragTimer: number | null = null;
+let displaySleeping = false;
 let lastKnownLockState: boolean | null = null;
 let syncWin7OverlayFn: ((focusMenu?: boolean) => void) | null = null;
 let tailPickerOpen = false;
@@ -212,6 +237,7 @@ let settings: AppSettings = {
   privacyPasswordGuard: true,
   tailKeyMode: 'smart',
   tailKeyIds: [...DEFAULT_TAIL_KEY_IDS],
+  obsEyeAnchor: 'center',
   liveCaptureEnabled: false,
   liveChromaColor: 'blue',
   liveHidePet: false,
@@ -222,6 +248,7 @@ let settings: AppSettings = {
   tabletMode: 'auto',
   gamepadMode: 'auto',
   eyeGazeMode: 'screen',
+  hoverFadeMode: 'off',
   fpsCap: 0,
   language: 'auto',
   treatFlavor: 'tuna',
@@ -386,8 +413,8 @@ let lastTreatFedCount3d = 0;
 let suppressTreatEndSync = false;
 
 function normalizeTreatFlavor(raw: string | undefined): TreatFlavor {
-  if (raw === 'chicken' || raw === 'salmon' || raw === 'bonito') return raw;
-  return 'tuna';
+  if (raw === 'chicken' || raw === 'salmon' || raw === 'bonito' || raw === 'lobster') return raw;
+  return 'chicken';
 }
 
 function getActiveTreatEngine(): KuroCatEngine | KuroCatEngine3D | null {
@@ -458,9 +485,11 @@ function handleTreatEngineUpdate(source: '2d' | '3d', st: TreatStatusSnapshot): 
   if (source === '2d' && st.fedCount > lastTreatFedCount2d) {
     lastTreatFedCount2d = st.fedCount;
     void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
+    onDesktopTreatFinished();
   } else if (source === '3d' && st.fedCount > lastTreatFedCount3d) {
     lastTreatFedCount3d = st.fedCount;
     void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
+    onDesktopTreatFinished();
   }
 
   const activeSource: '2d' | '3d' = active3d && engine3d ? '3d' : '2d';
@@ -485,6 +514,7 @@ function startTreatModeDesktop(flavor?: string): void {
     return;
   }
   closeContextMenu();
+  engine3d?.cancelHandover();
   if (tailPickerOpen) closeTailPicker();
   if (currentPeekEdge !== 'none' || (engine?.getPeekEdge() ?? 'none') !== 'none' || (engine3d?.getPeekEdge() ?? 'none') !== 'none') {
     setAllPeekEdge('none');
@@ -513,6 +543,426 @@ function startTreatModeDesktop(flavor?: string): void {
   const activeTreatEngine = getActiveTreatEngine();
   if (activeTreatEngine) {
     renderTreatHud(activeTreatEngine.getTreatStatus());
+  }
+}
+
+// ---- Desktop 3D & 2D Fishing Mode (Cats + DaFeiYu) & Typing-to-Cast Bridge ----
+const fishingHudCanvasEl = document.getElementById('fishing-hud-canvas') as HTMLCanvasElement | null;
+const fishingTopBarEl = document.getElementById('fishing-top-bar') as HTMLElement | null;
+const fishingCrownChoiceEl = document.getElementById('fishing-crown-choice') as HTMLElement | null;
+
+let fishingSnapshot: FishingSnapshot = loadFishingSnapshot();
+let fishingController: DesktopFishingLike | null = null;
+let fishingControllerKind: '3d' | '2d' | null = null;
+let fishingControllerEngine: KuroCatEngine3D | KuroCatEngine | null = null;
+let fishingLoading3dPromise: Promise<DesktopFishingController | null> | null = null;
+let fishingLoading2dPromise: Promise<DesktopFishingController2D | null> | null = null;
+let fishingPersistTimer: number | null = null;
+let fishingIdleDisposeTimer: number | null = null;
+let fishingPostTrimTimer: number | null = null;
+const IDLE_FISHING_DISPOSE_MS = 8000;
+let fishingPendingStart = false;
+let fishingPendingTestCatch: FishingCatchId | null = null;
+let requestFishingWindowDrag: (() => void) | null = null;
+
+function buildFishingCallbacks(): DesktopFishingCallbacks {
+  return {
+    onSnapshotChange(nextSnap) {
+      fishingSnapshot = cloneFishingSnapshot(nextSnap);
+      syncFishingSnapshotToBackend(true);
+    },
+    onStartTreatFeeding(flavor) {
+      stopFishingDesktop();
+      if (settings.catBreed !== 'dafeiyu') {
+        startTreatModeDesktop(flavor);
+      }
+    },
+    onExitRequested() {
+      stopFishingDesktop();
+    },
+    onWearCrownChange(wear) {
+      const visible = fishingSnapshot.crownUnlocked && wear;
+      fishingSnapshot.wearCrown = visible;
+      engine3d?.setCrownVisible(visible);
+      engine?.setCrownVisible(visible);
+      syncFishingSnapshotToBackend(true);
+    },
+    onDragWindowRequested() {
+      requestFishingWindowDrag?.();
+    },
+    isSoundMuted() {
+      return Boolean(settings.soundMuted);
+    },
+    getSoundVolume() {
+      const v = settings.soundVolume;
+      if (typeof v !== 'number' || !Number.isFinite(v)) return 1;
+      return v > 1 ? Math.max(0, Math.min(1, v / 100)) : Math.max(0, Math.min(1, v));
+    },
+  };
+}
+
+function cancelPendingFishingDispose(): void {
+  if (fishingIdleDisposeTimer !== null) {
+    window.clearTimeout(fishingIdleDisposeTimer);
+    fishingIdleDisposeTimer = null;
+  }
+  if (fishingPostTrimTimer !== null) {
+    window.clearTimeout(fishingPostTrimTimer);
+    fishingPostTrimTimer = null;
+  }
+}
+
+function scheduleFishingIdleDispose(): void {
+  cancelPendingFishingDispose();
+  if (!fishingController || fishingSnapshot.active) return;
+  fishingIdleDisposeTimer = window.setTimeout(() => {
+    fishingIdleDisposeTimer = null;
+    if (!fishingSnapshot.active && fishingController) {
+      disposeFishingController();
+      void invoke('trim_idle_memory', { force: true }).catch(() => {});
+      // Follow-up OS working-set trim once V8 GC settles freed WebGL/2D fishing buffers
+      fishingPostTrimTimer = window.setTimeout(() => {
+        fishingPostTrimTimer = null;
+        if (!fishingSnapshot.active && !fishingController) {
+          void invoke('trim_idle_memory', { force: true }).catch(() => {});
+        }
+      }, 1800);
+    }
+  }, IDLE_FISHING_DISPOSE_MS);
+}
+
+function syncFishingSnapshotToBackend(immediate = false): void {
+  const payload = cloneFishingSnapshot(fishingSnapshot);
+  void invoke('sync_fishing_state', { snapshot: payload }).catch(() => {});
+  if (immediate) {
+    if (fishingPersistTimer !== null) {
+      window.clearTimeout(fishingPersistTimer);
+      fishingPersistTimer = null;
+    }
+    saveFishingSnapshot(fishingSnapshot);
+  } else if (fishingPersistTimer === null) {
+    fishingPersistTimer = window.setTimeout(() => {
+      fishingPersistTimer = null;
+      saveFishingSnapshot(fishingSnapshot);
+    }, 300);
+  }
+}
+
+function onDesktopTreatFinished(): void {
+  fishingSnapshot.luckyCastsLeft = 3;
+  fishingController?.onTreatFeedingFinished(true);
+  syncFishingSnapshotToBackend(true);
+}
+
+function disposeFishingController(): void {
+  cancelPendingFishingDispose();
+  const prevKind = fishingControllerKind;
+  if (fishingController) {
+    try {
+      fishingController.dispose();
+    } catch {
+      // ignore dispose errors
+    }
+    fishingController = null;
+    fishingControllerKind = null;
+    fishingControllerEngine = null;
+  }
+  if (prevKind === '3d' || prevKind === null) {
+    engine3d?.setExternalRenderHook(null);
+    if (prevKind === '3d') {
+      engine3d?.onExternalResourcesDisposed();
+    }
+    canvas3d.classList.remove('fishing-mode');
+  }
+  if (prevKind === '2d' || prevKind === null) {
+    engine?.setFishing2DHook(null);
+    canvas.classList.remove('fishing-mode');
+  }
+  fishingPendingStart = false;
+  fishingPendingTestCatch = null;
+  if (fishingSnapshot.active) {
+    fishingSnapshot.active = false;
+    void invoke('set_fishing_active', { active: false }).catch(() => {});
+    syncFishingSnapshotToBackend(true);
+  }
+  agentCompanion.syncExternalActivityState();
+}
+
+function stopFishingDesktop(): void {
+  fishingPendingStart = false;
+  fishingPendingTestCatch = null;
+  if (fishingController?.isActive()) {
+    fishingController.stop();
+  }
+  engine3d?.setExternalRenderHook(null);
+  engine?.setFishing2DHook(null);
+  canvas3d.classList.remove('fishing-mode');
+  canvas.classList.remove('fishing-mode');
+  if (fishingSnapshot.active) {
+    fishingSnapshot.active = false;
+  }
+  void invoke('set_fishing_active', { active: false }).catch(() => {});
+  syncFishingSnapshotToBackend(true);
+  agentCompanion.syncExternalActivityState();
+  scheduleFishingIdleDispose();
+}
+
+async function ensureFishingController3D(): Promise<DesktopFishingController | null> {
+  if (!engine3d || !fishingHudCanvasEl || !fishingTopBarEl || !fishingCrownChoiceEl) {
+    return null;
+  }
+  if (fishingController && fishingControllerKind === '3d' && fishingControllerEngine === engine3d) {
+    return fishingController as DesktopFishingController;
+  }
+  if (fishingController) {
+    disposeFishingController();
+  }
+  if (!fishingLoading3dPromise) {
+    const targetEngine = engine3d;
+    fishingLoading3dPromise = import('./fishingDesktop')
+      .then(({ DesktopFishingController }) => {
+        if (!engine3d || engine3d !== targetEngine || engine3d.isContextLost()) {
+          return null;
+        }
+        const ctrl = new DesktopFishingController(
+          engine3d,
+          fishingHudCanvasEl,
+          fishingTopBarEl,
+          fishingCrownChoiceEl,
+          cloneFishingSnapshot(fishingSnapshot),
+          buildFishingCallbacks(),
+        );
+        fishingController = ctrl;
+        fishingControllerKind = '3d';
+        fishingControllerEngine = engine3d;
+        return ctrl;
+      })
+      .catch((err) => {
+        console.error('[KuroCat-Fishing] failed to load 3D fishing module:', err);
+        return null;
+      })
+      .finally(() => {
+        fishingLoading3dPromise = null;
+      });
+  }
+  return await fishingLoading3dPromise;
+}
+
+async function ensureFishingController2D(): Promise<DesktopFishingController2D | null> {
+  if (!engine || !fishingHudCanvasEl || !fishingTopBarEl || !fishingCrownChoiceEl) {
+    return null;
+  }
+  if (fishingController && fishingControllerKind === '2d' && fishingControllerEngine === engine) {
+    return fishingController as DesktopFishingController2D;
+  }
+  if (fishingController) {
+    disposeFishingController();
+  }
+  if (!fishingLoading2dPromise) {
+    const targetEngine = engine;
+    fishingLoading2dPromise = import('./fishingDesktop2d')
+      .then(({ DesktopFishingController2D }) => {
+        if (!engine || engine !== targetEngine) {
+          return null;
+        }
+        const ctrl = new DesktopFishingController2D(
+          engine,
+          fishingHudCanvasEl,
+          fishingTopBarEl,
+          fishingCrownChoiceEl,
+          cloneFishingSnapshot(fishingSnapshot),
+          buildFishingCallbacks(),
+        );
+        fishingController = ctrl;
+        fishingControllerKind = '2d';
+        fishingControllerEngine = engine;
+        return ctrl;
+      })
+      .catch((err) => {
+        console.error('[KuroCat-Fishing] failed to load 2D fishing module:', err);
+        return null;
+      })
+      .finally(() => {
+        fishingLoading2dPromise = null;
+      });
+  }
+  return await fishingLoading2dPromise;
+}
+
+async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> {
+  cancelPendingFishingDispose();
+  if (privacyActive) {
+    void invoke('set_fishing_active', { active: false }).catch(() => {});
+    return;
+  }
+  closeContextMenu();
+  engine3d?.cancelHandover();
+  if (tailPickerOpen) closeTailPicker();
+  if (treatModeActive) cleanupTreatModeDesktop(true);
+  if (
+    currentPeekEdge !== 'none' ||
+    (engine?.getPeekEdge() ?? 'none') !== 'none' ||
+    (engine3d?.getPeekEdge() ?? 'none') !== 'none'
+  ) {
+    setAllPeekEdge('none');
+    scheduleAgentBubbleLayout();
+    void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
+  }
+
+  const use3d = wants3DNow();
+  if (use3d) {
+    if (!engine3d || !active3d) {
+      fishingPendingStart = true;
+      fishingPendingTestCatch = testCatchId ?? null;
+      activateRenderEngine();
+      return;
+    }
+    const ctrl = await ensureFishingController3D();
+    if (!ctrl || !engine3d || !active3d) {
+      void invoke('set_fishing_active', { active: false }).catch(() => {});
+      return;
+    }
+    ctrl.applySnapshotFromStore(fishingSnapshot);
+    engine3d.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+    engine3d.setExternalRenderHook((dt) => {
+      ctrl.stepFrame(dt);
+    });
+    canvas3d.classList.add('fishing-mode');
+    ctrl.start();
+    if (testCatchId) {
+      ctrl.triggerBite(testCatchId);
+    }
+    fishingSnapshot = cloneFishingSnapshot(ctrl.getSnapshot());
+    fishingSnapshot.active = true;
+    agentCompanion.syncExternalActivityState();
+    void invoke('set_fishing_active', { active: true }).catch(() => {});
+    syncFishingSnapshotToBackend(true);
+    return;
+  }
+
+  // Native pure-2D Fishing path (works for 2D Cats, DaFeiYu, Win7, and WebGL-fallback machines!)
+  if (active3d || !engine) {
+    activateRenderEngine();
+    const loaded = await ensureEngine2D();
+    if (!loaded || wants3DNow()) {
+      void invoke('set_fishing_active', { active: false }).catch(() => {});
+      return;
+    }
+    canvas3d.classList.add('hidden');
+    canvas.classList.remove('hidden');
+    syncEngine2DState();
+    loaded.start();
+  }
+  const ctrl2d = await ensureFishingController2D();
+  if (!ctrl2d || !engine || active3d) {
+    void invoke('set_fishing_active', { active: false }).catch(() => {});
+    return;
+  }
+  ctrl2d.applySnapshotFromStore(fishingSnapshot);
+  engine.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  canvas.classList.add('fishing-mode');
+  ctrl2d.start();
+  if (testCatchId) {
+    ctrl2d.triggerBite(testCatchId);
+  }
+  fishingSnapshot = cloneFishingSnapshot(ctrl2d.getSnapshot());
+  fishingSnapshot.active = true;
+  agentCompanion.syncExternalActivityState();
+  void invoke('set_fishing_active', { active: true }).catch(() => {});
+  syncFishingSnapshotToBackend(true);
+}
+
+function handleFishingMenuCommand(cmd: FishingMenuCommand): void {
+  if (!cmd || typeof cmd.action !== 'string') return;
+  switch (cmd.action) {
+    case 'start':
+      void startFishingDesktop();
+      break;
+    case 'stop':
+      stopFishingDesktop();
+      break;
+    case 'set-reel-mode':
+      fishingSnapshot.reelMode = 'bar';
+      fishingController?.setReelMode('bar');
+      syncFishingSnapshotToBackend(true);
+      break;
+    case 'set-play-mode':
+      if (cmd.mode === 'companion' || cmd.mode === 'manual') {
+        fishingSnapshot.playMode = cmd.mode;
+        fishingController?.setPlayMode(cmd.mode);
+        syncFishingSnapshotToBackend(true);
+      }
+      break;
+    case 'set-scene':
+      fishingSnapshot.sceneId = 'boat';
+      fishingController?.setSceneId('boat');
+      syncFishingSnapshotToBackend(true);
+      break;
+    case 'set-typing-count':
+      fishingSnapshot.typingCountEnabled = Boolean(cmd.enabled);
+      fishingController?.setTypingCountEnabled(fishingSnapshot.typingCountEnabled);
+      syncFishingSnapshotToBackend(true);
+      break;
+    case 'exchange-treat': {
+      const flv: FishingTreatFlavor = normalizeFishingTreatFlavor(cmd.flavor);
+      if (fishingController) {
+        fishingController.exchangeTreat(flv);
+        fishingSnapshot = cloneFishingSnapshot(fishingController.getSnapshot());
+        syncFishingSnapshotToBackend(true);
+      } else if (fishingSnapshot.ingredients[flv] >= 1) {
+        fishingSnapshot.ingredients[flv] -= 1;
+        fishingSnapshot.treatBag[flv] += 1;
+        syncFishingSnapshotToBackend(true);
+      }
+      break;
+    }
+    case 'feed-treat': {
+      const flv: FishingTreatFlavor = normalizeFishingTreatFlavor(cmd.flavor);
+      let canFeed = false;
+      if (fishingSnapshot.treatBag[flv] >= 1) {
+        fishingSnapshot.treatBag[flv] -= 1;
+        canFeed = true;
+      } else if (fishingSnapshot.ingredients[flv] >= 1) {
+        fishingSnapshot.ingredients[flv] -= 1;
+        canFeed = true;
+      }
+      if (!canFeed) {
+        syncFishingSnapshotToBackend(true);
+        return;
+      }
+      fishingController?.applySnapshotFromStore(fishingSnapshot);
+      if (fishingSnapshot.active) {
+        stopFishingDesktop();
+      } else {
+        syncFishingSnapshotToBackend(true);
+      }
+      startTreatModeDesktop(flv);
+      break;
+    }
+    case 'toggle-crown': {
+      if (!fishingSnapshot.crownUnlocked) return;
+      const nextWear = typeof cmd.wear === 'boolean' ? cmd.wear : !fishingSnapshot.wearCrown;
+      fishingSnapshot.wearCrown = nextWear;
+      engine3d?.setCrownVisible(nextWear);
+      engine?.setCrownVisible(nextWear);
+      if (fishingController) {
+        fishingController.setWearCrown(nextWear);
+      } else {
+        syncFishingSnapshotToBackend(true);
+      }
+      break;
+    }
+    case 'toggle-gold-rod': {
+      if (!fishingSnapshot.goldRodUnlocked) return;
+      const nextUse = typeof cmd.use === 'boolean' ? cmd.use : !fishingSnapshot.useGoldRod;
+      fishingSnapshot.useGoldRod = nextUse;
+      fishingController?.setUseGoldRod(nextUse);
+      syncFishingSnapshotToBackend(true);
+      break;
+    }
+    case 'summon-test':
+      void startFishingDesktop(cmd.catchId);
+      break;
   }
 }
 
@@ -837,6 +1287,7 @@ const agentCompanion = new AgentCompanionController({
     settings.soundEnabled !== false &&
     !settings.soundMuted &&
     normalizeVolume(settings.soundVolume) > 0.001,
+  isTypingBlocked: () => Boolean(fishingSnapshot.active || fishingController?.isActive() || treatModeActive),
   onLayoutChange: () => scheduleAgentBubbleLayout(),
 });
 
@@ -938,6 +1389,9 @@ function replaceCanvas3d(): HTMLCanvasElement {
 
 function disposeEngine3D(): void {
   if (!engine3d) return;
+  if (fishingControllerKind === '3d') {
+    disposeFishingController();
+  }
   const old = engine3d;
   engine3d = null;
   active3d = false;
@@ -1056,6 +1510,7 @@ function syncEngine3DState(): void {
   engine3d.setKeyboardConfig(kbLayout, kbOrient, settings.whiteKeyboard === true);
   engine3d.setTailKeyConfig(tailMode, tailIds);
   engine3d.setPrivacyMode(privacyActive);
+  engine3d.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
   engine3d.setEyeGazeMode(settings.eyeGazeMode === 'window' ? 'window' : 'screen');
   engine3d.setFpsCap(settings.fpsCap === 30 ? 30 : settings.fpsCap === 60 ? 60 : 0);
   engine3d.setPeekEdge(currentPeekEdge);
@@ -1108,10 +1563,12 @@ function syncEngine2DState(): void {
   engine.setKeyboardConfig(kbLayout, kbOrient, settings.whiteKeyboard === true);
   engine.setTailKeyConfig(tailMode, tailIds);
   engine.setPrivacyMode(privacyActive);
+  engine.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
   engine.setEyeGazeMode(eyeGazeMode);
   engine.setFpsCap(fpsCapNum);
   engine.setPeekEdge(currentPeekEdge);
   engine.setPeekPreview(currentPeekPreviewEdge);
+  engine.setDisplaySleeping(displaySleeping);
   if (!sliderDragging) {
     engine.setRenderScale(settings.scale);
   }
@@ -1123,6 +1580,9 @@ function syncEngine2DState(): void {
 
 function disposeEngine2D(): void {
   if (!engine) return;
+  if (fishingControllerKind === '2d') {
+    disposeFishingController();
+  }
   const old = engine;
   engine = null;
   old.onDeepSleep = null;
@@ -1188,6 +1648,11 @@ function ensureEngine2D(): Promise<KuroCatEngine | null> {
 function activateRenderEngine(): void {
   const want3d = wants3DNow();
   if (!want3d) {
+    const handoffFrom3d = fishingSnapshot.active && fishingControllerKind === '3d';
+    if (handoffFrom3d) {
+      stopFishingDesktop();
+      fishingPendingStart = true;
+    }
     cancelPending2dDispose();
     if (active3d) {
       if (treatModeActive) {
@@ -1215,6 +1680,12 @@ function activateRenderEngine(): void {
       if (tailPickerOpen) {
         syncTailPickerSelection();
       }
+      if (fishingPendingStart) {
+        const pendingCatch = fishingPendingTestCatch ?? undefined;
+        fishingPendingStart = false;
+        fishingPendingTestCatch = null;
+        void startFishingDesktop(pendingCatch);
+      }
     } else {
       void ensureEngine2D().then((loaded) => {
         if (!loaded || wants3DNow()) return;
@@ -1232,12 +1703,23 @@ function activateRenderEngine(): void {
         if (tailPickerOpen) {
           syncTailPickerSelection();
         }
+        if (fishingPendingStart) {
+          const pendingCatch = fishingPendingTestCatch ?? undefined;
+          fishingPendingStart = false;
+          fishingPendingTestCatch = null;
+          void startFishingDesktop(pendingCatch);
+        }
       });
     }
     schedule3dDisposeIf2D();
     return;
   }
 
+  const handoffFrom2d = fishingSnapshot.active && fishingControllerKind === '2d';
+  if (handoffFrom2d) {
+    stopFishingDesktop();
+    fishingPendingStart = true;
+  }
   cancelPending3dDispose();
 
   if (engine3d && engine3d.isContextLost()) {
@@ -1261,7 +1743,9 @@ function activateRenderEngine(): void {
       canvas.classList.add('hidden');
       canvas3d.classList.remove('hidden', 'webgl-probe-init');
       engine3d.resize();
-      engine3d.start();
+      if (!displaySleeping) {
+        engine3d.start();
+      }
       active3d = true;
       scheduleAgentBubbleLayout();
       if (treatModeActive) {
@@ -1270,6 +1754,12 @@ function activateRenderEngine(): void {
         suppressTreatEndSync = false;
         renderTreatHud(engine3d.getTreatStatus());
       }
+    }
+    if (fishingPendingStart) {
+      const pendingCatch = fishingPendingTestCatch ?? undefined;
+      fishingPendingStart = false;
+      fishingPendingTestCatch = null;
+      void startFishingDesktop(pendingCatch);
     }
     schedule2dDisposeIf3D();
     return;
@@ -1306,6 +1796,7 @@ function activateRenderEngine(): void {
           throw new Error('WebGL context lost immediately after creation');
         }
         engine3d = created;
+        engine3d.setDisplaySleeping(displaySleeping);
         lastTreatFedCount3d = 0;
         engine3d.onDeepSleep = () => {
           void invoke('trim_idle_memory').catch(() => {});
@@ -1313,6 +1804,12 @@ function activateRenderEngine(): void {
         engine3d.onInteractionSync = syncPetInteractionToLive;
         engine3d.onTreatUpdate = (st) => handleTreatEngineUpdate('3d', st);
         activateRenderEngine();
+        if (fishingPendingStart) {
+          const pendingCatch = fishingPendingTestCatch ?? undefined;
+          fishingPendingStart = false;
+          fishingPendingTestCatch = null;
+          void startFishingDesktop(pendingCatch);
+        }
       })
       .catch((err) => {
         console.warn('[KuroCat-3D] unavailable, falling back to 2D mode:', err);
@@ -1420,13 +1917,76 @@ function updateVolumeSliderVisual(volumeVal: number | undefined, mutedFlag: bool
   }
 }
 
+function isHoverFadeSuppressedLocally(): boolean {
+  const draggingNow =
+    canvas.classList.contains('pet-dragging') || canvas3d.classList.contains('pet-dragging');
+  return (
+    privacyActive ||
+    treatModeActive ||
+    fishingSnapshot.active ||
+    tailPickerOpen ||
+    opacitySliderDragging ||
+    draggingNow ||
+    (settings.hoverFadeMode !== 'ctrl' && settings.hoverFadeMode !== 'locked')
+  );
+}
+
+function clearHoverFadeRestoreTimer(): void {
+  if (hoverFadeRestoreTimer !== null) {
+    window.clearTimeout(hoverFadeRestoreTimer);
+    hoverFadeRestoreTimer = null;
+  }
+}
+
+function setOpacityDraggingClass(dragging: boolean): void {
+  canvas.classList.toggle('opacity-dragging', dragging);
+  canvas3d.classList.toggle('opacity-dragging', dragging);
+}
+
 function applyPetOpacity(opacityVal: number | undefined): void {
   const clamped = normalizeOpacity(opacityVal);
+  const faded = hoverFadeVisualActive && !isHoverFadeSuppressedLocally();
+  const effective = faded ? Math.min(clamped, HOVER_FADE_TARGET_OPACITY) : clamped;
   // On Win7/8 ULW mode, transparency is composited natively via UpdateLayeredWindow
   // SourceConstantAlpha, so keep the offscreen 2D canvas opaque to preserve alpha precision.
-  const cssOpacity = isWin7Ulw ? '1' : clamped.toFixed(3);
+  const cssOpacity = isWin7Ulw ? '1' : effective.toFixed(3);
   canvas.style.opacity = cssOpacity;
   canvas3d.style.opacity = cssOpacity;
+  if (agentBubbleEl) {
+    agentBubbleEl.style.opacity = faded ? HOVER_FADE_TARGET_OPACITY.toFixed(3) : '';
+  }
+}
+
+function setHoverFadeState(nextActive: boolean, immediateRestore = false): void {
+  hoverFadeBackendActive = nextActive;
+  const effectiveNext = nextActive && !isHoverFadeSuppressedLocally();
+  if (effectiveNext) {
+    clearHoverFadeRestoreTimer();
+    if (!hoverFadeVisualActive) {
+      hoverFadeVisualActive = true;
+      applyPetOpacity(previewOpacityOverride ?? settings.opacity);
+    }
+    return;
+  }
+  if (!hoverFadeVisualActive) {
+    clearHoverFadeRestoreTimer();
+    return;
+  }
+  if (immediateRestore) {
+    clearHoverFadeRestoreTimer();
+    hoverFadeVisualActive = false;
+    applyPetOpacity(previewOpacityOverride ?? settings.opacity);
+    return;
+  }
+  if (hoverFadeRestoreTimer === null) {
+    hoverFadeRestoreTimer = window.setTimeout(() => {
+      hoverFadeRestoreTimer = null;
+      if (!hoverFadeBackendActive || isHoverFadeSuppressedLocally()) {
+        hoverFadeVisualActive = false;
+        applyPetOpacity(previewOpacityOverride ?? settings.opacity);
+      }
+    }, HOVER_FADE_RESTORE_DELAY_MS);
+  }
 }
 
 let adminStatus: { supported: boolean; elevated: boolean } = { supported: false, elevated: false };
@@ -1436,7 +1996,11 @@ function syncMenuUI(): void {
   applyDomTranslations();
   engine3d?.syncPrivacyLabel();
   engine?.syncPrivacyLabel();
+  fishingController?.refreshLocale?.();
 
+  if (settings.hoverFadeMode !== 'ctrl' && settings.hoverFadeMode !== 'locked') {
+    setHoverFadeState(false, true);
+  }
   if (!opacitySliderDragging) {
     applyPetOpacity(settings.opacity);
   }
@@ -1627,6 +2191,13 @@ function syncMenuUI(): void {
     menuEl.querySelectorAll<HTMLButtonElement>('[data-eyegazemode]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.eyegazemode === eyeGazeMode);
     });
+    const hoverFadeMode: 'off' | 'ctrl' | 'locked' =
+      settings.hoverFadeMode === 'ctrl' || settings.hoverFadeMode === 'locked'
+        ? settings.hoverFadeMode
+        : 'off';
+    menuEl.querySelectorAll<HTMLButtonElement>('[data-hoverfade]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.hoverfade === hoverFadeMode);
+    });
     const eyeGazeRowEl = document.getElementById('eye-gaze-row');
     if (eyeGazeRowEl) {
       eyeGazeRowEl.classList.toggle('hidden', isDafeiyu);
@@ -1662,11 +2233,13 @@ function syncMenuUI(): void {
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
     (engine3d?.getPeekEdge() ?? 'none') !== 'none';
+  const fishingNow = Boolean(fishingController?.isActive() || fishingSnapshot.active);
   const allowHandover =
     settings.laoWuHandover !== false &&
     !privacyActive &&
     !tailPickerOpen &&
     !treatModeActive &&
+    !fishingNow &&
     !draggingNow &&
     !peekingNow;
 
@@ -1716,7 +2289,6 @@ function syncMenuUI(): void {
   catAudio.setMuted(Boolean(settings.soundMuted));
   catAudio.setEnabled(settings.soundEnabled);
   catAudio.setIdlePurrEnabled(Boolean(settings.idlePurrEnabled));
-  catAudio.setTypingSoundProfile(settings.typingSoundProfile);
   catAudio.setTypingSoundEnabled(Boolean(settings.typingSoundEnabled));
   activateRenderEngine();
   if (tailPickerOpen) syncTailPickerSelection();
@@ -1787,7 +2359,10 @@ function openContextMenu(clientX: number, clientY: number): void {
     syncWindowInteractiveState();
     syncWin7OverlayFn?.(false);
   }
-  void invoke('open_context_menu').catch(() => {
+  const visualBounds = fishingController?.isActive()
+    ? (fishingController.getVisualHorizontalBounds?.() ?? null)
+    : null;
+  void invoke('open_context_menu', visualBounds ? { visualBounds } : {}).catch(() => {
     // Defensive fallback to inline menu if side-window creation ever fails on an unsupported WM
     void ensureInlineContextMenuMounted().then((el) => {
       if (!el) return;
@@ -1808,6 +2383,9 @@ async function openTailPicker(): Promise<void> {
   if (tailPickerOpen || tailPickerLoading) return;
   if (treatModeActive) {
     cleanupTreatModeDesktop(true);
+  }
+  if (fishingSnapshot.active) {
+    stopFishingDesktop();
   }
   tailPickerLoading = true;
   try {
@@ -2407,22 +2985,29 @@ async function bootstrap(): Promise<void> {
     const slider = opacitySliderEl;
     slider.addEventListener('pointerdown', () => {
       opacitySliderDragging = true;
+      setOpacityDraggingClass(true);
+      setHoverFadeState(false, true);
     });
     slider.addEventListener('input', () => {
       opacitySliderDragging = true;
+      setOpacityDraggingClass(true);
       const nextOpacity = Math.max(0.2, Math.min(1.0, Number(slider.value) / 100));
+      previewOpacityOverride = nextOpacity;
       updateOpacitySliderVisual(nextOpacity);
       applyPetOpacity(nextOpacity);
       void invoke('preview_opacity', { opacity: nextOpacity }).catch(() => {});
     });
     const commitSliderOpacity = () => {
       opacitySliderDragging = false;
+      previewOpacityOverride = null;
+      setOpacityDraggingClass(false);
       const nextOpacity = Math.max(0.2, Math.min(1.0, Number(slider.value) / 100));
       void applySettingsPatch({ opacity: nextOpacity });
     };
     slider.addEventListener('change', commitSliderOpacity);
     slider.addEventListener('pointerup', () => {
       opacitySliderDragging = false;
+      setOpacityDraggingClass(false);
     });
   }
 
@@ -2430,6 +3015,8 @@ async function bootstrap(): Promise<void> {
     opacityValueEl.addEventListener('click', (e) => {
       e.stopPropagation();
       opacitySliderDragging = false;
+      previewOpacityOverride = null;
+      setOpacityDraggingClass(false);
       updateOpacitySliderVisual(1.0);
       applyPetOpacity(1.0);
       void invoke('preview_opacity', { opacity: 1.0 }).catch(() => {});
@@ -2480,6 +3067,7 @@ async function bootstrap(): Promise<void> {
   await listen<AppSettings>('kuro-settings', (ev) => {
     const prevLock = lastKnownLockState;
     const prevRenderMode = settings.renderMode;
+    previewOpacityOverride = null;
     settings = ev.payload;
     if (prevRenderMode === '2d' && settings.renderMode !== '2d') {
       webgl3dUnavailable = false;
@@ -2510,6 +3098,7 @@ async function bootstrap(): Promise<void> {
   });
 
   await listen('kuro-open-tail-picker', () => {
+    setHoverFadeState(false, true);
     void openTailPicker();
   });
 
@@ -2517,9 +3106,15 @@ async function bootstrap(): Promise<void> {
     if (ev.payload?.action === 'stop') {
       cleanupTreatModeDesktop(true);
     } else {
+      setHoverFadeState(false, true);
       startTreatModeDesktop(ev.payload?.flavor);
     }
   });
+
+  await listen<FishingMenuCommand>('kuro-fishing-cmd', (ev) => {
+    handleFishingMenuCommand(ev.payload);
+  });
+  syncFishingSnapshotToBackend(true);
 
   window.addEventListener('mousemove', (e) => {
     if (!treatModeActive) return;
@@ -2543,6 +3138,18 @@ async function bootstrap(): Promise<void> {
 
   await listen<number>('kuro-opacity-preview', (ev) => {
     if (typeof ev.payload === 'number' && Number.isFinite(ev.payload)) {
+      previewOpacityOverride = ev.payload;
+      setHoverFadeState(false, true);
+      setOpacityDraggingClass(true);
+      if (opacityPreviewDragTimer !== null) {
+        window.clearTimeout(opacityPreviewDragTimer);
+      }
+      opacityPreviewDragTimer = window.setTimeout(() => {
+        opacityPreviewDragTimer = null;
+        if (!opacitySliderDragging) {
+          setOpacityDraggingClass(false);
+        }
+      }, 220);
       applyPetOpacity(ev.payload);
     }
   });
@@ -2620,6 +3227,7 @@ async function bootstrap(): Promise<void> {
     if (
       privacyActive ||
       treatModeActive ||
+      fishingSnapshot.active ||
       tailPickerOpen ||
       nativeDragActive ||
       dragInFlight ||
@@ -2713,7 +3321,34 @@ async function bootstrap(): Promise<void> {
   await listen<InputEvent>('kuro-input', (ev) => {
     const p = ev.payload;
     switch (p.kind) {
-      case 'keyDown':
+      case 'keyDown': {
+        const isFocusedFishingControl =
+          fishingSnapshot.active &&
+          document.hasFocus() &&
+          (p.vk === 27 || p.vk === 32 || p.vk === 38 || p.vk === 87);
+        if (
+          fishingSnapshot.typingCountEnabled &&
+          !p.repeat &&
+          !privacyActive &&
+          !isModifierVk(p.vk) &&
+          !isFocusedFishingControl
+        ) {
+          const gainedCasts = recordTypingKeyOnSnapshot(fishingSnapshot, {
+            vk: p.vk,
+            repeat: p.repeat,
+            privacyActive,
+          });
+          if (fishingController) {
+            fishingController.applySnapshotFromStore(fishingSnapshot);
+            if (gainedCasts > 0) {
+              fishingController.notifyEarnedCast(gainedCasts);
+            }
+          }
+          syncFishingSnapshotToBackend(gainedCasts > 0);
+        }
+        if (fishingSnapshot.active) {
+          break;
+        }
         agentCompanion.notifyRealUserInput();
         if (treatModeActive && p.vk === 27) {
           cleanupTreatModeDesktop(true);
@@ -2734,7 +3369,11 @@ async function bootstrap(): Promise<void> {
         if (active3d && engine3d) engine3d.onKeyDown(p.vk, p.repeat);
         else engine?.onKeyDown(p.vk, p.repeat);
         break;
+      }
       case 'keyUp':
+        if (fishingSnapshot.active) {
+          break;
+        }
         if (!tailPickerOpen && settings.typingSoundEnabled) {
           catAudio.playKeyUp(p.vk, computeKeySoundPan(p.vk));
         }
@@ -2744,11 +3383,17 @@ async function bootstrap(): Promise<void> {
         }
         break;
       case 'trackpad':
+        if (fishingSnapshot.active) {
+          break;
+        }
         lastPadPoints = p.points;
         if (active3d && engine3d) engine3d.onTrackpad(p.points);
         else engine?.onTrackpad(p.points);
         break;
       case 'mouseMove': {
+        if (fishingSnapshot.active) {
+          break;
+        }
         const moveNow = performance.now();
         lastGlobalMouseMoveAt = moveNow;
         if (moveNow - lastAgentMouseInputAt >= 180) {
@@ -2778,6 +3423,9 @@ async function bootstrap(): Promise<void> {
         break;
       }
       case 'mouseDown':
+        if (fishingSnapshot.active) {
+          break;
+        }
         agentCompanion.notifyRealUserInput();
         if (
           p.button === 'left' &&
@@ -2813,6 +3461,9 @@ async function bootstrap(): Promise<void> {
             break;
           }
         }
+        if (fishingSnapshot.active) {
+          break;
+        }
         if (settings.typingSoundEnabled) {
           catAudio.playMouseUp(p.button);
         }
@@ -2820,6 +3471,9 @@ async function bootstrap(): Promise<void> {
         else engine?.onMouseUp(p.button);
         break;
       case 'mouseWheel':
+        if (fishingSnapshot.active) {
+          break;
+        }
         agentCompanion.notifyRealUserInput();
         if (active3d && engine3d) engine3d.onMouseWheel(p.delta);
         else engine?.onMouseWheel(p.delta);
@@ -2847,6 +3501,7 @@ async function bootstrap(): Promise<void> {
   await listen<boolean>('kuro-privacy', (ev) => {
     privacyActive = Boolean(ev.payload);
     if (privacyActive) {
+      setHoverFadeState(false, true);
       releaseVirtualKey(true);
       syncKeyboardHoverCursor(false);
       if (treatModeActive) {
@@ -2859,10 +3514,14 @@ async function bootstrap(): Promise<void> {
   });
 
   const cleanupTransientPetOverlays = () => {
+    setHoverFadeState(false, true);
     releaseVirtualKey(true);
     syncKeyboardHoverCursor(false);
     if (treatModeActive) {
       cleanupTreatModeDesktop(true);
+    }
+    if (fishingSnapshot.active) {
+      stopFishingDesktop();
     }
     if (tailPickerOpen) {
       closeTailPicker();
@@ -2881,6 +3540,25 @@ async function bootstrap(): Promise<void> {
   await listen<boolean>('kuro-pause-guard', (ev) => {
     if (Boolean(ev.payload)) {
       cleanupTransientPetOverlays();
+    }
+  });
+
+  await listen<boolean>('kuro-display-sleep', (ev) => {
+    const sleeping = Boolean(ev.payload);
+    if (displaySleeping === sleeping) return;
+    displaySleeping = sleeping;
+    fishingController?.onDisplaySleep?.(sleeping);
+    engine?.setDisplaySleeping(sleeping);
+    engine3d?.setDisplaySleeping(sleeping);
+    if (active3d && engine3d) {
+      if (sleeping) {
+        engine3d.stop();
+      } else if (wants3DNow()) {
+        engine3d.start();
+      }
+    }
+    if (!sleeping) {
+      catAudio.onSystemResume();
     }
   });
 
@@ -2910,14 +3588,14 @@ async function bootstrap(): Promise<void> {
   });
 
   await listen<{ clientX?: number; clientY?: number }>('kuro-native-tap', (ev) => {
-    if (treatModeActive || tailPickerOpen || nativeDragActive || dragInFlight) return;
+    if (treatModeActive || fishingSnapshot.active || tailPickerOpen || nativeDragActive || dragInFlight) return;
     if (settings.clickThroughLocked && !altOverride) return;
     const cx = Number(ev.payload?.clientX);
     const cy = Number(ev.payload?.clientY);
     if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
     // Wait briefly so any normal DOM mousedown/mouseup runs first; deduplicated cleanly.
     window.setTimeout(() => {
-      if (treatModeActive || tailPickerOpen || nativeDragActive || dragInFlight) return;
+      if (treatModeActive || fishingSnapshot.active || tailPickerOpen || nativeDragActive || dragInFlight) return;
       if (settings.clickThroughLocked && !altOverride) return;
       if (performance.now() - lastVirtualKeyDownAt < 380) return;
       const keyHit = hitTestClickableKey(cx, cy, altOverride);
@@ -2933,6 +3611,7 @@ async function bootstrap(): Promise<void> {
     const active = Boolean(ev.payload);
     nativeDragActive = active;
     if (active) {
+      setHoverFadeState(false, true);
       // macOS unfocused first-click fallback claimed this drag directly in Rust:
       // cancel any armed JS tap detector and enter scruff-lift + velocity sway seamlessly!
       cancelPendingTapVsDrag?.();
@@ -3074,11 +3753,13 @@ async function bootstrap(): Promise<void> {
     lastBackendCursorAt = performance.now();
     const c = ev.payload;
     const nextAltOverride = Boolean(c.altOverride);
+    const nextHoverFade = Boolean(c.hoverFade);
     const altChanged = nextAltOverride !== prevAltOverride;
     altOverride = nextAltOverride;
+    setHoverFadeState(nextHoverFade, nextAltOverride);
 
     let handledInside = false;
-    if (c.insideWindow) {
+    if (c.insideWindow && !nextHoverFade) {
       const target = active3d && engine3d ? canvas3d : canvas;
       const rect = target.getBoundingClientRect();
       if (rect.width >= 4 && rect.height >= 4) {
@@ -3098,6 +3779,7 @@ async function bootstrap(): Promise<void> {
           engine3d &&
           !privacyActive &&
           !treatModeActive &&
+          !fishingSnapshot.active &&
           !tailPickerOpen &&
           !nativeDragActive &&
           !dragInFlight
@@ -3130,7 +3812,7 @@ async function bootstrap(): Promise<void> {
       altChanged ||
       nearLocalGaze ||
       prevNearLocalGaze;
-    if (needsWindowCursor) {
+    if (needsWindowCursor && !fishingSnapshot.active) {
       if (active3d && engine3d) engine3d.onWindowCursor(c.relX, c.relY, c.overCat);
       else engine?.onWindowCursor(c.relX, c.relY, c.overCat);
     }
@@ -3140,7 +3822,7 @@ async function bootstrap(): Promise<void> {
     prevAltOverride = nextAltOverride;
     prevNearLocalGaze = nearLocalGaze;
 
-    const interactive = !settings.clickThroughLocked || altOverride;
+    const interactive = (!settings.clickThroughLocked || altOverride) && !nextHoverFade;
     const petHover = c.overCat && interactive;
     if (petHover !== lastPetHover) {
       lastPetHover = petHover;
@@ -3163,7 +3845,18 @@ async function bootstrap(): Promise<void> {
         active3d && engine3d
           ? engine3d.hitTestCatZoneAtClientPoint(e.clientX, e.clientY)
           : engine?.hitTestCatZoneAtClientPoint(e.clientX, e.clientY) ?? null;
-      const interactive = !settings.clickThroughLocked || altOverride || e.altKey;
+      const mode = settings.hoverFadeMode;
+      const wantFade =
+        !e.altKey &&
+        !altOverride &&
+        !fishingSnapshot.active &&
+        (mode === 'ctrl'
+          ? e.ctrlKey
+          : mode === 'locked'
+            ? e.ctrlKey || settings.clickThroughLocked
+            : false);
+      setHoverFadeState(wantFade, e.altKey || altOverride);
+      const interactive = (!settings.clickThroughLocked || altOverride || e.altKey) && !wantFade;
       const overCat = interactive && zone !== null;
       if (active3d && engine3d) engine3d.onWindowCursor(relX, relY, overCat);
       else engine?.onWindowCursor(relX, relY, overCat);
@@ -3175,6 +3868,7 @@ async function bootstrap(): Promise<void> {
     });
     window.addEventListener('mouseleave', () => {
       if (performance.now() - lastBackendCursorAt < 500) return;
+      setHoverFadeState(false);
       if (active3d && engine3d) engine3d.onWindowCursor(-1, -1, false);
       else engine?.onWindowCursor(-1, -1, false);
       if (lastPetHover) {
@@ -3201,6 +3895,7 @@ async function bootstrap(): Promise<void> {
       engine3d &&
       !privacyActive &&
       !treatModeActive &&
+      !fishingSnapshot.active &&
       !nativeDragActive &&
       !dragInFlight
     ) {
@@ -3269,9 +3964,12 @@ async function bootstrap(): Promise<void> {
       setAllPeekEdge('none');
       scheduleAgentBubbleLayout();
     }
-    if (active3d && engine3d) engine3d.setDragging(true);
-    else engine?.setDragging(true);
-    if (!privacyActive) syncPetInteractionToLive({ kind: 'drag', active: true });
+    const isFishingDrag = fishingSnapshot.active;
+    if (!isFishingDrag) {
+      if (active3d && engine3d) engine3d.setDragging(true);
+      else engine?.setDragging(true);
+      if (!privacyActive) syncPetInteractionToLive({ kind: 'drag', active: true });
+    }
     let usedFallbackDrag = false;
     try {
       if (usesNativeDrag) {
@@ -3311,31 +4009,43 @@ async function bootstrap(): Promise<void> {
       lastDragGlobalY = null;
       canvas.classList.remove('pet-dragging');
       canvas3d.classList.remove('pet-dragging');
-      engine?.setDragging(false);
-      engine3d?.setDragging(false);
-      engine?.onMouseUp('left');
-      engine3d?.onMouseUp('left');
-      syncPetInteractionToLive({ kind: 'drag', active: false });
+      if (!isFishingDrag) {
+        engine?.setDragging(false);
+        engine3d?.setDragging(false);
+        engine?.onMouseUp('left');
+        engine3d?.onMouseUp('left');
+        syncPetInteractionToLive({ kind: 'drag', active: false });
+      }
       if (usedFallbackDrag) {
         void invoke('set_dragging', { dragging: false });
       }
-      void invoke<string>('sync_peek_edge_after_drag')
-        .then((raw) => {
-          const edge: PeekEdge = raw === 'left' || raw === 'right' ? raw : 'none';
-          setAllPeekEdge(edge);
-          scheduleAgentBubbleLayout();
-          return invoke('save_window_pos');
-        })
-        .catch(() => {
-          scheduleAgentBubbleLayout();
-          void invoke('save_window_pos').catch(() => {});
-        });
+      if (isFishingDrag || fishingSnapshot.active) {
+        setAllPeekEdge('none');
+        scheduleAgentBubbleLayout();
+        void invoke('save_window_pos').catch(() => {});
+      } else {
+        void invoke<string>('sync_peek_edge_after_drag')
+          .then((raw) => {
+            const edge: PeekEdge = raw === 'left' || raw === 'right' ? raw : 'none';
+            setAllPeekEdge(edge);
+            scheduleAgentBubbleLayout();
+            return invoke('save_window_pos');
+          })
+          .catch(() => {
+            scheduleAgentBubbleLayout();
+            void invoke('save_window_pos').catch(() => {});
+          });
+      }
     }
+  };
+  requestFishingWindowDrag = () => {
+    void runPetWindowDrag();
   };
 
   const handleCanvasMouseDown = async (e: MouseEvent) => {
     if (e.button !== 0) return;
     closeContextMenu();
+    if (fishingSnapshot.active) return;
     if (treatModeActive) {
       e.preventDefault();
       e.stopPropagation();
@@ -3355,7 +4065,7 @@ async function bootstrap(): Promise<void> {
         return;
       }
     }
-    if (settings.clickThroughLocked && !altOverride && !e.altKey) return;
+    if (settings.clickThroughLocked && !altOverride && !e.altKey && !fishingSnapshot.active) return;
     if (nativeDragActive || dragInFlight) return;
 
     const downX = e.clientX;
@@ -3588,11 +4298,12 @@ async function bootstrap(): Promise<void> {
     if (tailPickerOpen) {
       closeTailPicker();
     }
-    if (settings.clickThroughLocked && !altOverride && !e.altKey) return;
+    if (settings.clickThroughLocked && !altOverride && !e.altKey && !fishingSnapshot.active) return;
     openContextMenu(e.clientX, e.clientY);
   };
   canvas3dContextMenuListener = handleCanvasContextMenu;
   canvas.addEventListener('contextmenu', handleCanvasContextMenu);
+  fishingHudCanvasEl?.addEventListener('contextmenu', handleCanvasContextMenu);
   const handleCanvasDblClick = () => {
     if (currentPeekEdge !== 'none' || (engine?.getPeekEdge() ?? 'none') !== 'none' || (engine3d?.getPeekEdge() ?? 'none') !== 'none') {
       setAllPeekEdge('none');
@@ -3771,7 +4482,7 @@ async function bootstrap(): Promise<void> {
 
   menuEl?.addEventListener('click', (e) => {
     const target = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-action], [data-scale], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-lang]',
+      '[data-action], [data-scale], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-hoverfade], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-lang]',
     );
     if (!target) return;
 
@@ -3808,6 +4519,12 @@ async function bootstrap(): Promise<void> {
     const eyeGazeAttr = target.dataset.eyegazemode;
     if (eyeGazeAttr === 'screen' || eyeGazeAttr === 'window') {
       void applySettingsPatch({ eyeGazeMode: eyeGazeAttr });
+      return;
+    }
+
+    const hoverFadeAttr = target.dataset.hoverfade;
+    if (hoverFadeAttr === 'off' || hoverFadeAttr === 'ctrl' || hoverFadeAttr === 'locked') {
+      void applySettingsPatch({ hoverFadeMode: hoverFadeAttr });
       return;
     }
 
@@ -4095,6 +4812,22 @@ async function bootstrap(): Promise<void> {
             );
           }
         }
+        for (const el of [fishingTopBarEl, fishingCrownChoiceEl]) {
+          if (el && !el.classList.contains('hidden')) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 2 && r.height > 2) {
+              const top = Math.max(0, Math.floor(r.top * dpr));
+              const bot = Math.min(physH, Math.ceil(r.bottom * dpr));
+              rects.push(
+                Math.max(0, Math.floor(r.left * dpr)),
+                top,
+                Math.min(physW, Math.ceil(r.right * dpr)),
+                bot,
+                Math.max(8, Math.round((bot - top) / 2)),
+              );
+            }
+          }
+        }
 
         const key = rects.join(',');
         if (!focusMenu && key === lastOverlayKey) return;
@@ -4115,6 +4848,55 @@ async function bootstrap(): Promise<void> {
           lastFrameKey = '';
         }
       });
+      await listen<{
+        kind: 'down' | 'move' | 'up' | 'cancel' | 'wheel';
+        x: number;
+        y: number;
+        delta?: number | null;
+        altKey?: boolean;
+      }>('kuro-win7-fishing-pointer', (ev) => {
+        if (!fishingSnapshot.active || !fishingHudCanvasEl || fishingHudCanvasEl.classList.contains('hidden')) {
+          return;
+        }
+        const { kind, x, y, delta, altKey } = ev.payload;
+        if (kind === 'wheel') {
+          const wheelEv = new WheelEvent('wheel', {
+            bubbles: true,
+            cancelable: true,
+            clientX: x,
+            clientY: y,
+            deltaY: -(typeof delta === 'number' ? delta : 0),
+          });
+          fishingHudCanvasEl.dispatchEvent(wheelEv);
+          return;
+        }
+        const typeMap = {
+          down: 'pointerdown',
+          move: 'pointermove',
+          up: 'pointerup',
+          cancel: 'pointercancel',
+        } as const;
+        const ptrEv = new PointerEvent(typeMap[kind], {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: kind === 'down' || kind === 'move' ? 1 : 0,
+          clientX: x,
+          clientY: y,
+          altKey: Boolean(altKey),
+        });
+        if (kind === 'down') {
+          fishingHudCanvasEl.dispatchEvent(ptrEv);
+        } else {
+          window.dispatchEvent(ptrEv);
+        }
+      });
+
+      let win7CompositeCanvas: HTMLCanvasElement | null = null;
+      let win7CompositeCtx: CanvasRenderingContext2D | null = null;
 
       const presentWin7Frame = () => {
         if (!win7Visible || frameBusy || !petCtx) return;
@@ -4124,7 +4906,37 @@ async function bootstrap(): Promise<void> {
         const h = canvas.height;
         if (w < 8 || h < 8) return;
 
-        const imgData = petCtx.getImageData(0, 0, w, h);
+        const hudVisible = Boolean(
+          fishingSnapshot.active &&
+            fishingHudCanvasEl &&
+            !fishingHudCanvasEl.classList.contains('hidden') &&
+            fishingHudCanvasEl.width > 0 &&
+            fishingHudCanvasEl.height > 0,
+        );
+        let sourceCtx: CanvasRenderingContext2D = petCtx;
+        if (hudVisible && fishingHudCanvasEl) {
+          if (!win7CompositeCanvas) {
+            win7CompositeCanvas = document.createElement('canvas');
+            win7CompositeCtx = win7CompositeCanvas.getContext('2d', {
+              willReadFrequently: true,
+            });
+          }
+          if (win7CompositeCanvas && win7CompositeCtx) {
+            if (win7CompositeCanvas.width !== w || win7CompositeCanvas.height !== h) {
+              win7CompositeCanvas.width = w;
+              win7CompositeCanvas.height = h;
+            }
+            win7CompositeCtx.clearRect(0, 0, w, h);
+            win7CompositeCtx.drawImage(canvas, 0, 0, w, h);
+            win7CompositeCtx.drawImage(fishingHudCanvasEl, 0, 0, w, h);
+            sourceCtx = win7CompositeCtx;
+          }
+        } else if (win7CompositeCanvas && (win7CompositeCanvas.width > 1 || win7CompositeCanvas.height > 1)) {
+          win7CompositeCanvas.width = 1;
+          win7CompositeCanvas.height = 1;
+        }
+
+        const imgData = sourceCtx.getImageData(0, 0, w, h);
         const u32 = new Uint32Array(
           imgData.data.buffer,
           imgData.data.byteOffset,

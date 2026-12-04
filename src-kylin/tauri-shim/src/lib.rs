@@ -73,6 +73,24 @@ impl<T> LogicalSize<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Size {
+    Physical(PhysicalSize<u32>),
+    Logical(LogicalSize<f64>),
+}
+
+impl From<PhysicalSize<u32>> for Size {
+    fn from(size: PhysicalSize<u32>) -> Self {
+        Self::Physical(size)
+    }
+}
+
+impl From<LogicalSize<f64>> for Size {
+    fn from(size: LogicalSize<f64>) -> Self {
+        Self::Logical(size)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalRect {
     pub position: PhysicalPosition<i32>,
@@ -256,8 +274,11 @@ impl WebviewWindow {
         self.driver.available_monitors(&self.label)
     }
 
-    pub fn set_size(&self, size: PhysicalSize<u32>) -> Result<()> {
-        self.driver.set_size(&self.label, size)
+    pub fn set_size<S: Into<Size>>(&self, size: S) -> Result<()> {
+        match size.into() {
+            Size::Physical(phys) => self.driver.set_size(&self.label, phys),
+            Size::Logical(log) => self.driver.set_logical_size(&self.label, log),
+        }
     }
 
     pub fn set_logical_size(&self, size: LogicalSize<f64>) -> Result<()> {

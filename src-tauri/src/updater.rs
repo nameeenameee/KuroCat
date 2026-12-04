@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_os = "linux"))]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
@@ -8,6 +8,7 @@ const OFFICIAL_API_LATEST: &str = "https://kurocat.org/releases/latest.json";
 const QIANYI_API_LATEST: &str = "https://qianyi.one/kurocat/releases/latest.json";
 const REPO_API_LATEST: &str = "https://api.github.com/repos/qianyiai/KuroCat/releases/latest";
 const REPO_RELEASES_PAGE: &str = "https://github.com/qianyiai/KuroCat/releases/latest";
+const FIRST_RUN_MARKER_FILE: &str = ".first-run-pending";
 
 const BG_UPDATE_INITIAL_DELAY_SECS: u64 = 8;
 const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
@@ -17,6 +18,48 @@ const BG_UPDATE_SLEEP_STEP_SECS: u64 = 60;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static LATEST_UPDATE_CACHE: OnceLock<Mutex<Option<UpdateInfo>>> = OnceLock::new();
+static PENDING_FIRST_RUN: AtomicBool = AtomicBool::new(false);
+
+fn first_run_marker_path() -> PathBuf {
+    crate::config::app_data_dir().join(FIRST_RUN_MARKER_FILE)
+}
+
+/// Record a one-shot, zero-ID first-run activation flag for brand-new installations.
+/// Existing installations already have `settings.json`, so `is_fresh_install` is false.
+pub fn init_first_run_flag(is_fresh_install: bool) {
+    let marker = first_run_marker_path();
+    if is_fresh_install {
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&marker, b"1");
+        PENDING_FIRST_RUN.store(true, Ordering::SeqCst);
+    } else if marker.exists() {
+        PENDING_FIRST_RUN.store(true, Ordering::SeqCst);
+    }
+}
+
+fn has_pending_first_run() -> bool {
+    PENDING_FIRST_RUN.load(Ordering::SeqCst)
+}
+
+fn consume_first_run_flag() {
+    if PENDING_FIRST_RUN.swap(false, Ordering::SeqCst) {
+        let _ = std::fs::remove_file(first_run_marker_path());
+    }
+}
+
+fn user_agent_value() -> String {
+    format!("KuroCat/{} ({})", CURRENT_VERSION, std::env::consts::OS)
+}
+
+fn build_mirror_latest_url(base_url: &str, is_first_run: bool) -> String {
+    if is_first_run {
+        format!("{}?first=1", base_url)
+    } else {
+        base_url.to_string()
+    }
+}
 
 pub fn get_cached_update_info() -> Option<UpdateInfo> {
     LATEST_UPDATE_CACHE
@@ -647,7 +690,7 @@ mod winhttp_client {
 
 #[cfg(windows)]
 fn fetch_json_from_url(url: &str, accept: Option<&str>, timeout_ms: i32) -> Result<String, String> {
-    let ua = format!("KuroCat/{}", CURRENT_VERSION);
+    let ua = user_agent_value();
     let mut body = Vec::with_capacity(8192);
     winhttp_client::get_stream(url, &ua, accept, timeout_ms, |chunk| {
         if body.len() + chunk.len() > 2 * 1024 * 1024 {
@@ -667,10 +710,19 @@ fn fetch_json_from_url(url: &str, accept: Option<&str>, timeout_ms: i32) -> Resu
 #[cfg(windows)]
 fn fetch_latest_release_json() -> Result<String, String> {
     // Primary: official kurocat.org CDN mirror (zero GitHub API rate limit, fresh no-cache check)
-    let hdrs = Some("Accept: application/json\r\nCache-Control: no-cache\r\n");
+    let is_first = has_pending_first_run();
+    let hdrs = if is_first {
+        Some("Accept: application/json\r\nCache-Control: no-cache\r\nX-KuroCat-First-Run: 1\r\n")
+    } else {
+        Some("Accept: application/json\r\nCache-Control: no-cache\r\n")
+    };
     for url in [OFFICIAL_API_LATEST, QIANYI_API_LATEST] {
-        if let Ok(text) = fetch_json_from_url(url, hdrs, 8_000) {
+        let req_url = build_mirror_latest_url(url, is_first);
+        if let Ok(text) = fetch_json_from_url(&req_url, hdrs, 8_000) {
             if serde_json::from_str::<GhRelease>(&text).is_ok() {
+                if is_first {
+                    consume_first_run_flag();
+                }
                 return Ok(text);
             }
         }
@@ -684,7 +736,13 @@ fn fetch_latest_release_json() -> Result<String, String> {
 }
 
 #[cfg(not(windows))]
-fn fetch_json_from_url(url: &str, accept: &str, connect_secs: &str, max_secs: &str) -> Result<String, String> {
+fn fetch_json_from_url(
+    url: &str,
+    accept: &str,
+    connect_secs: &str,
+    max_secs: &str,
+    first_run_hdr: bool,
+) -> Result<String, String> {
     use std::process::Command;
 
     let curl_bin = if cfg!(target_os = "macos") {
@@ -692,21 +750,26 @@ fn fetch_json_from_url(url: &str, accept: &str, connect_secs: &str, max_secs: &s
     } else {
         "curl"
     };
-    let output = Command::new(curl_bin)
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            connect_secs,
-            "--max-time",
-            max_secs,
-            "-H",
-            &format!("User-Agent: KuroCat/{}", CURRENT_VERSION),
-            "-H",
-            accept,
-            "-H",
-            "Cache-Control: no-cache",
-            url,
-        ])
+    let ua_hdr = format!("User-Agent: {}", user_agent_value());
+    let mut cmd = Command::new(curl_bin);
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        connect_secs,
+        "--max-time",
+        max_secs,
+        "-H",
+        &ua_hdr,
+        "-H",
+        accept,
+        "-H",
+        "Cache-Control: no-cache",
+    ]);
+    if first_run_hdr {
+        cmd.args(["-H", "X-KuroCat-First-Run: 1"]);
+    }
+    let output = cmd
+        .arg(url)
         .output()
         .map_err(|e| format!("无法调用 curl 检查更新: {}", e))?;
 
@@ -729,15 +792,20 @@ fn fetch_json_from_url(url: &str, accept: &str, connect_secs: &str, max_secs: &s
 #[cfg(not(windows))]
 fn fetch_latest_release_json() -> Result<String, String> {
     // Primary: official kurocat.org CDN mirror (zero GitHub API rate limit, fresh no-cache check)
+    let is_first = has_pending_first_run();
     for url in [OFFICIAL_API_LATEST, QIANYI_API_LATEST] {
-        if let Ok(text) = fetch_json_from_url(url, "Accept: application/json", "5", "9") {
+        let req_url = build_mirror_latest_url(url, is_first);
+        if let Ok(text) = fetch_json_from_url(&req_url, "Accept: application/json", "5", "9", is_first) {
             if serde_json::from_str::<GhRelease>(&text).is_ok() {
+                if is_first {
+                    consume_first_run_flag();
+                }
                 return Ok(text);
             }
         }
     }
     // Fallback: official GitHub Releases API
-    fetch_json_from_url(REPO_API_LATEST, "Accept: application/vnd.github+json", "10", "20")
+    fetch_json_from_url(REPO_API_LATEST, "Accept: application/vnd.github+json", "10", "20", false)
 }
 
 pub fn check_latest_update() -> Result<UpdateInfo, String> {
@@ -1472,6 +1540,21 @@ mod tests {
         assert!(!should_notify_background_update(&mut last, "5.2.0"));
         assert!(should_notify_background_update(&mut last, "5.2.1"));
         assert!(!should_notify_background_update(&mut last, "5.2.1"));
+    }
+
+    #[test]
+    fn user_agent_and_first_run_url_are_formatted_cleanly() {
+        let ua = user_agent_value();
+        assert!(ua.starts_with(&format!("KuroCat/{} (", CURRENT_VERSION)));
+        assert!(ua.ends_with(')'));
+        assert_eq!(
+            build_mirror_latest_url(OFFICIAL_API_LATEST, false),
+            OFFICIAL_API_LATEST
+        );
+        assert_eq!(
+            build_mirror_latest_url(OFFICIAL_API_LATEST, true),
+            format!("{}?first=1", OFFICIAL_API_LATEST)
+        );
     }
 
     #[test]

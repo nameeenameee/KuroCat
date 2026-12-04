@@ -47,7 +47,27 @@
 <p align="center">
   <strong>🌐 <a href="https://kurocat.org/en/">Try Interactive 3D Playground →</a></strong> &nbsp;·&nbsp;
   <a href="https://kurocat.org/media/wake-pet-9s-en.mp4">🐈‍⬛ 9s MP4 with Audio</a> &nbsp;·&nbsp;
-  <a href="https://kurocat.org/media/whale-douyin-14s-en.mp4">🐳 BigFish 1080P 60fps</a>
+  <a href="https://kurocat.org/media/whale-douyin-14s-en.mp4">🐳 BigFish 1080P 60fps</a> &nbsp;·&nbsp;
+  <a href="https://kurocat.org/media/fishing-v519-18s-en.mp4">⛵ Sailboat Fishing 1080P 60fps</a>
+</p>
+
+---
+
+<a id="fishing"></a>
+
+## ⛵ 3D / 2D Desktop Sailboat Fishing &amp; Fresh Fish Treats (New in `v5.1.9`)
+
+<a href="https://kurocat.org/en/#fishing-demo" target="_blank" rel="noopener">
+  <img src="../fishing-demo-en.webp" alt="KuroCat v5.1.9 Sailboat Fishing Demo: Auto & Manual green-bar fishing, Fresh Fish Cat Treats with Lucky Boost, and hidden Mystery Easter Egg" width="100%" />
+</a>
+
+- **Type to Earn Casts**: Every **500 keystrokes** earns 1 fishing cast—right-click your pet to set sail in a **3D / 2D sailboat** right on your desktop with splash and reel audio.
+- **Auto &amp; Manual Dual Modes**: Let KuroCat auto-fish hands-free while you work, or hold to control the **green tension bar minigame** and reel in big catches yourself.
+- **Catch-to-Treat Lucky Boost &amp; Mystery Eggs**: Feed your catch as **Fresh Salmon / Lobster Cat Treats** for a **3-cast Lucky Drop Boost**, with rare hidden mystery collectibles waiting to be uncovered!
+
+<p align="center">
+  <strong>🎬 <a href="https://kurocat.org/media/fishing-v519-18s-en.mp4">Watch 18s 1080P 60fps Fishing Video with Audio →</a></strong> &nbsp;·&nbsp;
+  <a href="https://kurocat.org/en/#fishing-demo">⛵ View on kurocat.org</a>
 </p>
 
 ---
@@ -152,20 +172,20 @@ Custom skins are stored in `%APPDATA%\kuro-cat-pet\cats.json` (Windows) or `~/Li
 
 <a id="download"></a>
 
-## 📥 Quick Download (`v5.1.8`)
+## 📥 Quick Download (`v5.1.9`)
 
-> ✨ **New in v5.1.8**: Resident RAM cut to ~76 MB · Independent fish tag toggle ([@Perfect9s](https://github.com/Perfect9s) #180) · Zero-stutter 3A games &amp; AutoCAD · Upgraded Password Guard · Linux / KylinOS 3D WebGL fix.
+> ✨ **New in v5.1.9**: 3D/2D Desktop Sailboat Fishing + Lobster treat (with hidden mystery drops) · Hover-Fade transparency (#211) · Cross-platform 0-FPS sleep &amp; lock-screen RAM optimization (#161) · AutoCAD / Wayland / Karabiner / OBS anchor fixes (#185 #200 #208 #210 #212 #214 #218) · Community PRs by [@dofy](https://github.com/dofy) (#204 #206) &amp; [@CorN0r](https://github.com/CorN0r) (#202) · LoongArch64 build.
 
 | Platform | Build | Size | Download |
 | --- | --- | :---: | --- |
-| **🪟 Win 10/11** | x64 Installer (65%/98/108/Mac) | 3.02&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.8/KuroCat-5.1.8-x64-setup.exe) · [**kurocat.org**](https://kurocat.org/en/#download) |
-| **🍎 macOS 10.15+** | M1–M4 &amp; Intel Universal DMG | 8.09&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.8/KuroCat-v5.1.8-macos-universal.dmg) · [**kurocat.org**](https://kurocat.org/releases/v5.1.8/KuroCat-v5.1.8-macos-universal.dmg) |
-| **🐧 Linux x64** | Ubuntu 22.04+ / Debian 12+ | 3.57&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**.deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.8/KuroCat-v5.1.8-linux-amd64.deb) · [**.AppImage**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.8/KuroCat-v5.1.8-linux-amd64.AppImage) · [**kurocat.org**](https://kurocat.org/en/#linux-download) |
-| **🐧 Linux ARM64** | ARM64 / Raspberry Pi | 3.59&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**.deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.8/KuroCat-v5.1.8-linux-arm64.deb) · [**.AppImage**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.8/KuroCat-v5.1.8-linux-arm64.AppImage) · [**kurocat.org**](https://kurocat.org/en/#linux-download) |
-| **🐉 KylinOS V10** | GTK3 + WebKitGTK (GLIBC 2.31) | 2.11&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**x64 .deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.8/KuroCat-v5.1.8-kylin-v10-amd64.deb) · [**ARM64 .deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.8/KuroCat-v5.1.8-kylin-v10-arm64.deb) |
-| **🖥️ Win7 x64** | x64 Portable (offline WebView2) | 179.9&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.5/KuroCat-v5.1.5-win7-x64-portable.zip) · [**kurocat.org**](https://kurocat.org/releases/v5.1.5/KuroCat-v5.1.5-win7-x64-portable.zip) |
-| **🖥️ Win7 x86** | x86 Portable (offline WebView2) | 160.0&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.5/KuroCat-v5.1.5-win7-x86-portable.zip) · [**kurocat.org**](https://kurocat.org/releases/v5.1.5/KuroCat-v5.1.5-win7-x86-portable.zip) |
-| **📱 Android** | Android APK | 6.23&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.8/KuroCat-v5.1.8-android.apk) · [**kurocat.org**](https://kurocat.org/releases/v5.1.8/KuroCat-v5.1.8-android.apk) |
+| **🪟 Win 10/11** | x64 Installer (65%/98/108/Mac) | 3.23&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-5.1.9-x64-setup.exe) · [**kurocat.org**](https://kurocat.org/en/#download) |
+| **🍎 macOS 10.15+** | M1–M4 &amp; Intel Universal DMG | 8.53&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-macos-universal.dmg) · [**kurocat.org**](https://kurocat.org/releases/v5.1.9/KuroCat-v5.1.9-macos-universal.dmg) |
+| **🐧 Linux x64** | Ubuntu 22.04+ / Debian 12+ | 3.76&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**.deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-linux-amd64.deb) · [**.AppImage**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-linux-amd64.AppImage) · [**kurocat.org**](https://kurocat.org/en/#linux-download) |
+| **🐧 Linux ARM64** | ARM64 / Raspberry Pi | 3.78&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**.deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-linux-arm64.deb) · [**.AppImage**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-linux-arm64.AppImage) · [**kurocat.org**](https://kurocat.org/en/#linux-download) |
+| **🐉 KylinOS V10** | GTK3 + WebKitGTK (GLIBC 2.31) | 2.24&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**x64 .deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-kylin-v10-amd64.deb) · [**ARM64 .deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-kylin-v10-arm64.deb) |
+| **🖥️ Win7 x64** | x64 Portable (offline WebView2) | 180.2&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-win7-x64-portable.zip) · [**kurocat.org**](https://kurocat.org/releases/v5.1.9/KuroCat-v5.1.9-win7-x64-portable.zip) |
+| **🖥️ Win7 x86** | x86 Portable (offline WebView2) | 160.3&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-win7-x86-portable.zip) · [**kurocat.org**](https://kurocat.org/releases/v5.1.9/KuroCat-v5.1.9-win7-x86-portable.zip) |
+| **📱 Android** | Android APK | 6.40&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-android.apk) · [**kurocat.org**](https://kurocat.org/releases/v5.1.9/KuroCat-v5.1.9-android.apk) |
 
 **🍺 macOS Homebrew One-Line Install** (recommended — clears quarantine automatically, no manual `xattr`):
 

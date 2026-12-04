@@ -69,9 +69,9 @@ const RIGHT_CODING_VKS: readonly number[] = [
 type BubbleTone = 'working' | 'thinking' | 'waiting' | 'done' | 'error' | 'info';
 
 interface SessionBubble {
-  el: HTMLDivElement;
   key: string;
   label: string;
+  text: string;
   tone: BubbleTone;
   status: AgentStatusKind;
   autoType: boolean;
@@ -139,6 +139,8 @@ export interface AgentCompanionOptions {
   getTarget: () => AgentCompanionTarget | null;
   is3DTarget: () => boolean;
   allowSound: () => boolean;
+  /** Returns true when pet is busy in an exclusive activity (e.g. fishing / treat feeding) — keeps status bubble visible while pausing virtual typing & disruptive pet actions. */
+  isTypingBlocked?: () => boolean;
   onLayoutChange?: () => void;
 }
 
@@ -147,16 +149,21 @@ export class AgentCompanionController {
   private readonly getTarget: () => AgentCompanionTarget | null;
   private readonly is3DTarget: () => boolean;
   private readonly allowSound: () => boolean;
+  private readonly isTypingBlocked?: () => boolean;
   private readonly onLayoutChange?: () => void;
 
   private activeStatus: AgentStatusKind = 'idle';
   private privacyPaused = false;
-  /** Per-session stacked bubbles; Map preserves insertion order = bottom-to-top stack order (CSS column-reverse). */
+  /** Per-session live state; Map preserves insertion order for deterministic grouped stacking. */
   private readonly bubbles = new Map<string, SessionBubble>();
+  /** One DOM pill per unique (tone, label, text) group so identical sessions merge cleanly (e.g. "Antigravity ×4 · ..."). */
+  private readonly groupEls = new Map<string, HTMLDivElement>();
   /** Per-session ordering & post-done race guard (#128). */
   private readonly sessionGuards = new Map<string, SessionGuard>();
-  /** Cap concurrent on-screen bubbles so multi-session stacks never clutter the pet. */
+  /** Cap distinct on-screen bubble groups so multi-session stacks never clutter the pet. */
   private static readonly MAX_BUBBLES = 4;
+  /** Cap tracked live sessions so identical sessions still count accurately up to ×12. */
+  private static readonly MAX_SESSIONS = 12;
   private autoTyping = false;
   private realUserInputUntil = 0;
   private typeTimer: number | null = null;
@@ -174,7 +181,13 @@ export class AgentCompanionController {
     this.getTarget = opts.getTarget;
     this.is3DTarget = opts.is3DTarget;
     this.allowSound = opts.allowSound;
+    this.isTypingBlocked = opts.isTypingBlocked;
     this.onLayoutChange = opts.onLayoutChange;
+  }
+
+  /** Re-sync synthetic typing immediately when entering/leaving fishing or treat feeding. */
+  public syncExternalActivityState(): void {
+    this.syncTyping();
   }
 
   public setPrivacyMode(active: boolean): void {
@@ -241,7 +254,8 @@ export class AgentCompanionController {
       guard.lastTs = evTs;
     }
 
-    const target = this.privacyPaused ? null : this.getTarget();
+    const typingBlocked = Boolean(this.isTypingBlocked?.());
+    const target = this.privacyPaused || typingBlocked ? null : this.getTarget();
     const is3d = this.is3DTarget();
     const ttl = Math.max(1200, Math.min(300_000, ev.ttlMs ?? 6500));
 
@@ -529,7 +543,7 @@ export class AgentCompanionController {
       if (!this.autoTyping) return;
 
       const now = performance.now();
-      if (this.privacyPaused || now < this.realUserInputUntil) {
+      if (this.privacyPaused || this.isTypingBlocked?.() || now < this.realUserInputUntil) {
         this.scheduleNextVirtualKey(260);
         return;
       }
@@ -566,22 +580,21 @@ export class AgentCompanionController {
     }, delayMs);
   }
 
-  /** Reconcile orphan DOM bubble nodes that are no longer tracked in `this.bubbles`. */
+  /** Reconcile orphan DOM bubble nodes that are no longer tracked in `this.groupEls`. */
   private pruneOrphans(): void {
     const host = this.bubbleEl;
     if (!host) return;
-    const live = new Set<HTMLElement>();
-    for (const entry of this.bubbles.values()) live.add(entry.el);
+    const live = new Set<HTMLElement>(this.groupEls.values());
     for (const el of Array.from(host.querySelectorAll<HTMLElement>('.agent-bubble'))) {
       if (!live.has(el) && !el.classList.contains('leaving')) el.remove();
     }
   }
 
-  private createBubbleEl(key: string): HTMLDivElement {
+  private createBubbleEl(groupKey: string): HTMLDivElement {
     const el = document.createElement('div');
     el.className = 'agent-bubble';
     el.dataset.tone = 'info';
-    el.dataset.session = key;
+    el.dataset.session = groupKey;
     const text = document.createElement('span');
     text.className = 'agent-bubble-text';
     el.append(text);
@@ -589,7 +602,7 @@ export class AgentCompanionController {
   }
 
   private enforceCap(keepKey: string): void {
-    const max = AgentCompanionController.MAX_BUBBLES;
+    const max = AgentCompanionController.MAX_SESSIONS;
     while (this.bubbles.size > max) {
       const oldest = this.bubbles.keys().next().value as string | undefined;
       if (!oldest || oldest === keepKey) break;
@@ -609,6 +622,91 @@ export class AgentCompanionController {
     }, ttl);
   }
 
+  private renderGroupedBubbles(animateRemoved: boolean): void {
+    const host = this.bubbleEl;
+    if (!host) return;
+    this.pruneOrphans();
+
+    const groups = new Map<
+      string,
+      { groupKey: string; label: string; text: string; tone: BubbleTone; count: number }
+    >();
+    for (const b of this.bubbles.values()) {
+      const groupKey = `${b.tone}\0${b.label}\0${b.text}`;
+      const prev = groups.get(groupKey);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        groups.set(groupKey, {
+          groupKey,
+          label: b.label,
+          text: b.text,
+          tone: b.tone,
+          count: 1,
+        });
+      }
+    }
+
+    const activeList = Array.from(groups.values()).slice(-AgentCompanionController.MAX_BUBBLES);
+    const activeKeys = new Set(activeList.map((g) => g.groupKey));
+
+    for (const [gKey, el] of [...this.groupEls.entries()]) {
+      if (!activeKeys.has(gKey)) {
+        this.groupEls.delete(gKey);
+        if (animateRemoved) {
+          el.classList.add('leaving');
+          window.setTimeout(() => {
+            el.remove();
+            this.onLayoutChange?.();
+          }, 180);
+        } else {
+          el.remove();
+        }
+      }
+    }
+
+    for (const g of activeList) {
+      let el = this.groupEls.get(g.groupKey);
+      if (el) {
+        el.classList.remove('leaving');
+      } else {
+        el = this.createBubbleEl(g.groupKey);
+        host.appendChild(el);
+        this.groupEls.set(g.groupKey, el);
+      }
+
+      const icon =
+        g.tone === 'working'
+          ? '💻'
+          : g.tone === 'thinking'
+            ? '🧠'
+            : g.tone === 'waiting'
+              ? '⏳'
+              : g.tone === 'done'
+                ? '✅'
+                : g.tone === 'error'
+                  ? '❌'
+                  : '🐾';
+      const hasLabel = Boolean(g.label && g.label !== 'AI' && g.label !== 'MCP');
+      const formatted = hasLabel
+        ? `${icon} ${g.label}${g.count > 1 ? ` ×${g.count}` : ''} · ${g.text}`
+        : `${icon} ${g.count > 1 ? `×${g.count} ` : ''}${g.text}`;
+
+      el.dataset.tone = g.tone;
+      const textEl = el.querySelector('.agent-bubble-text') as HTMLSpanElement | null;
+      if (textEl && textEl.textContent !== formatted) {
+        textEl.textContent = formatted;
+      }
+    }
+
+    if (this.bubbles.size === 0 || this.privacyPaused) {
+      host.classList.add('hidden');
+    } else {
+      host.classList.remove('hidden');
+    }
+    this.onLayoutChange?.();
+  }
+
   private showBubble(
     key: string,
     label: string,
@@ -618,48 +716,23 @@ export class AgentCompanionController {
     autoType: boolean,
     ttlMs: number,
   ): void {
-    const host = this.bubbleEl;
-    if (!host) return;
-    this.pruneOrphans();
+    if (!this.bubbleEl) return;
 
     let entry = this.bubbles.get(key);
-    if (entry) {
-      entry.el.classList.remove('leaving');
-    } else {
-      const el = this.createBubbleEl(key);
-      host.appendChild(el);
-      entry = { el, key, label, tone, status, autoType, ttlTimer: null };
+    if (!entry) {
+      entry = { key, label, text, tone, status, autoType, ttlTimer: null };
       this.bubbles.set(key, entry);
       this.enforceCap(key);
+    } else {
+      entry.label = label;
+      entry.text = text;
+      entry.tone = tone;
+      entry.status = status;
+      entry.autoType = autoType;
     }
 
-    const icon =
-      tone === 'working'
-        ? '💻'
-        : tone === 'thinking'
-          ? '🧠'
-          : tone === 'waiting'
-            ? '⏳'
-            : tone === 'done'
-              ? '✅'
-              : tone === 'error'
-                ? '❌'
-                : '🐾';
-    const prefix = label && label !== 'AI' && label !== 'MCP' ? `${label} · ` : '';
-
-    entry.label = label;
-    entry.tone = tone;
-    entry.status = status;
-    entry.autoType = autoType;
-    entry.el.dataset.tone = tone;
-    const textEl = entry.el.querySelector('.agent-bubble-text') as HTMLSpanElement | null;
-    if (textEl) textEl.textContent = `${icon} ${prefix}${text}`;
-
-    if (!this.privacyPaused) {
-      host.classList.remove('hidden');
-    }
     this.armTtl(entry, ttlMs);
-    this.onLayoutChange?.();
+    this.renderGroupedBubbles(false);
   }
 
   private removeBubble(key: string, animate: boolean): void {
@@ -670,22 +743,11 @@ export class AgentCompanionController {
       entry.ttlTimer = null;
     }
     this.bubbles.delete(key);
-    const el = entry.el;
-    if (animate) {
-      el.classList.add('leaving');
-      window.setTimeout(() => {
-        el.remove();
-        this.onLayoutChange?.();
-      }, 180);
-    } else {
-      el.remove();
-    }
     if (this.bubbles.size === 0) {
-      this.bubbleEl?.classList.add('hidden');
       this.activeStatus = 'idle';
     }
     this.syncTyping();
-    this.onLayoutChange?.();
+    this.renderGroupedBubbles(animate);
   }
 
   private hideBubble(key?: string): void {
@@ -693,16 +755,25 @@ export class AgentCompanionController {
       this.removeBubble(key, true);
       return;
     }
-    for (const k of [...this.bubbles.keys()]) {
-      this.removeBubble(k, false);
+    for (const entry of this.bubbles.values()) {
+      if (entry.ttlTimer !== null) {
+        window.clearTimeout(entry.ttlTimer);
+        entry.ttlTimer = null;
+      }
     }
+    this.bubbles.clear();
+    for (const el of this.groupEls.values()) {
+      el.remove();
+    }
+    this.groupEls.clear();
+    this.activeStatus = 'idle';
     this.bubbleEl?.classList.add('hidden');
     this.onLayoutChange?.();
   }
 
   /** OR logic across live sessions: keep typing animation active as long as any session wants it. */
   private syncTyping(): void {
-    if (this.privacyPaused) {
+    if (this.privacyPaused || this.isTypingBlocked?.()) {
       this.stopAutoTyping();
       return;
     }

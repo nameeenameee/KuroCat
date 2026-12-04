@@ -692,6 +692,168 @@ impl MacWindowGeomCache {
 }
 
 #[cfg(target_os = "macos")]
+const MACOS_WINDOW_GEOM_CACHE_TTL_SECS: u64 = 30;
+
+/// Pure pacing planner for the macOS hit-test thread during user inactivity (#161).
+/// When the user has been idle and the cursor is away from the pet window with no active
+/// drag/menu/banner interaction, skips redundant `CGEventCreate(NULL)` cursor queries and
+/// backs off polling from 50 ms to 180–300 ms while preserving instant responsiveness near
+/// the pet window or immediately upon any input event.
+#[cfg(any(target_os = "macos", test))]
+fn macos_hit_test_idle_plan(
+    idle_secs: f64,
+    last_cursor_known: bool,
+    near_window: bool,
+    active_interaction: bool,
+) -> (bool, u64) {
+    if active_interaction
+        || near_window
+        || !last_cursor_known
+        || !idle_secs.is_finite()
+        || idle_secs < 3.0
+    {
+        (false, 0)
+    } else if idle_secs >= 30.0 {
+        (true, 300)
+    } else {
+        (true, 180)
+    }
+}
+
+/// Tracks independent macOS display/system sleep, fast-user-switch, and lock-screen states
+/// (`com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`) so waking the screen while still
+/// on the lock screen never resumes rendering prematurely (#161).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MacDisplaySleepTracker {
+    screen_locked: bool,
+    screens_asleep: bool,
+    system_sleeping: bool,
+    session_resigned: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacDisplaySleepTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            screen_locked: false,
+            screens_asleep: false,
+            system_sleeping: false,
+            session_resigned: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_sleeping(&self) -> bool {
+        self.screen_locked
+            || self.screens_asleep
+            || self.system_sleeping
+            || self.session_resigned
+    }
+
+    #[inline]
+    fn transition(&mut self, update: impl FnOnce(&mut Self)) -> Option<bool> {
+        let before = self.is_sleeping();
+        update(self);
+        let after = self.is_sleeping();
+        if after != before {
+            Some(after)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn on_screen_lock(&mut self) -> Option<bool> {
+        self.transition(|s| s.screen_locked = true)
+    }
+
+    pub(crate) fn on_screen_unlock(&mut self) -> Option<bool> {
+        self.transition(|s| {
+            s.screen_locked = false;
+            s.screens_asleep = false;
+            s.system_sleeping = false;
+            s.session_resigned = false;
+        })
+    }
+
+    pub(crate) fn on_screens_sleep(&mut self) -> Option<bool> {
+        self.transition(|s| s.screens_asleep = true)
+    }
+
+    pub(crate) fn on_screens_wake(&mut self) -> Option<bool> {
+        self.transition(|s| s.screens_asleep = false)
+    }
+
+    pub(crate) fn on_system_sleep(&mut self) -> Option<bool> {
+        self.transition(|s| s.system_sleeping = true)
+    }
+
+    pub(crate) fn on_system_wake(&mut self) -> Option<bool> {
+        self.transition(|s| {
+            s.system_sleeping = false;
+            s.screens_asleep = false;
+        })
+    }
+
+    pub(crate) fn on_session_resign(&mut self) -> Option<bool> {
+        self.transition(|s| s.session_resigned = true)
+    }
+
+    pub(crate) fn on_session_become_active(&mut self) -> Option<bool> {
+        self.transition(|s| {
+            s.session_resigned = false;
+            s.screens_asleep = false;
+            s.system_sleeping = false;
+        })
+    }
+}
+
+/// Decides whether `start_hit_test_loop` needs to emit a `kuro-cursor` WebView event (#161).
+/// In default `"screen"` gaze mode, `kuro-input` (`MouseMove`) already drives global eye gaze
+/// once the cursor leaves the pet's local-gaze halo (`hypot(rx-0.5, ry-0.42) > 0.95`), so
+/// suppressing off-pet `kuro-cursor` events avoids redundant WKWebView/WebView2 IPC.
+#[allow(clippy::too_many_arguments)]
+fn should_emit_kuro_cursor(
+    state_changed: bool,
+    cursor_moved: bool,
+    gap_elapsed: bool,
+    inside_pet: bool,
+    last_inside_pet: bool,
+    over_cat: bool,
+    last_over_cat: bool,
+    alt_override: bool,
+    last_alt_override: bool,
+    near_local_gaze: bool,
+    last_near_local_gaze: bool,
+    eye_gaze_is_window: bool,
+    has_recent_global_mouse: bool,
+) -> bool {
+    if state_changed {
+        return true;
+    }
+    if !cursor_moved || !gap_elapsed {
+        return false;
+    }
+    eye_gaze_is_window
+        || !has_recent_global_mouse
+        || inside_pet
+        || last_inside_pet
+        || over_cat
+        || last_over_cat
+        || alt_override
+        || last_alt_override
+        || near_local_gaze
+        || last_near_local_gaze
+}
+
+static LIVE_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn is_live_window_open() -> bool {
+    LIVE_WINDOW_OPEN.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "macos")]
 fn macos_window_geom_cache() -> &'static Mutex<MacWindowGeomCache> {
     static CACHE: std::sync::OnceLock<Mutex<MacWindowGeomCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(MacWindowGeomCache::default()))
@@ -935,6 +1097,7 @@ pub fn shutdown_pet_windows() {
 /// synchronous Tauri commands and tray menu handlers never deadlock the Windows UI message loop.
 pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
     if !enabled {
+        LIVE_WINDOW_OPEN.store(false, Ordering::Release);
         if let Some(w) = app.get_webview_window("live") {
             let _ = w.destroy();
         }
@@ -943,6 +1106,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
 
     let (lw, lh) = window_dimensions(layout, 1.0);
     if let Some(existing) = app.get_webview_window("live") {
+        LIVE_WINDOW_OPEN.store(true, Ordering::Release);
         let _ = existing.set_size(Size::Logical(LogicalSize::new(lw, lh)));
         let _ = existing.unminimize();
         let _ = existing.show();
@@ -1008,8 +1172,11 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
             Ok(w) => {
                 #[cfg(windows)]
                 win_apply_webview_low_memory(&w);
+                #[cfg(target_os = "macos")]
+                macos_window::apply_webview_low_memory(&w);
                 #[cfg(target_os = "linux")]
                 linux_webview::apply_low_memory(&w);
+                LIVE_WINDOW_OPEN.store(true, Ordering::Release);
                 w
             }
             Err(err) => {
@@ -1026,6 +1193,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
             (s.live_capture_enabled, s.keyboard_layout.clone())
         };
         if APP_SHUTTING_DOWN.load(Ordering::Acquire) || !still_enabled {
+            LIVE_WINDOW_OPEN.store(false, Ordering::Release);
             let _ = created.destroy();
             return;
         }
@@ -1037,6 +1205,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
         let app_ev = app_c.clone();
         created.on_window_event(move |event| match event {
             tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                LIVE_WINDOW_OPEN.store(false, Ordering::Release);
                 if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
                     return;
                 }
@@ -1109,6 +1278,8 @@ pub struct AppState {
     pub mcp_enabled: Arc<AtomicBool>,
     pub update_banner_open: Arc<AtomicBool>,
     pub treat_active: Arc<AtomicBool>,
+    pub fishing_active: Arc<AtomicBool>,
+    pub fishing_snapshot: Mutex<Option<serde_json::Value>>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
     pub peek_preview_edge: Arc<Mutex<String>>,
@@ -1243,7 +1414,7 @@ fn linux_trim_idle_memory(app: &AppHandle, force: bool) {
     }
 }
 
-fn trim_os_idle_memory(app: &AppHandle, force: bool) {
+pub(crate) fn trim_os_idle_memory(app: &AppHandle, force: bool) {
     #[cfg(windows)]
     {
         let _ = app;
@@ -1251,8 +1422,7 @@ fn trim_os_idle_memory(app: &AppHandle, force: bool) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = app;
-        macos_window::trim_idle_memory(force);
+        macos_window::trim_idle_memory(app, force);
     }
     #[cfg(target_os = "linux")]
     {
@@ -1335,9 +1505,10 @@ fn win_trim_process_tree_working_set(force: bool) {
 }
 
 #[tauri::command]
-async fn trim_idle_memory(app: AppHandle) {
+async fn trim_idle_memory(app: AppHandle, force: Option<bool>) {
+    let force_trim = force.unwrap_or(false);
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        trim_os_idle_memory(&app, false);
+        trim_os_idle_memory(&app, force_trim);
     })
     .await;
 }
@@ -1350,6 +1521,7 @@ struct WindowCursorInfo {
     inside_window: bool,
     over_cat: bool,
     alt_override: bool,
+    hover_fade: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -1697,6 +1869,8 @@ async fn update_settings(app: AppHandle, mut patch: AppSettings) -> Result<AppSe
         patch.tablet_mode = config::normalize_tablet_mode(&patch.tablet_mode);
         patch.gamepad_mode = config::normalize_gamepad_mode(&patch.gamepad_mode);
         patch.eye_gaze_mode = config::normalize_eye_gaze_mode(&patch.eye_gaze_mode);
+        patch.hover_fade_mode = config::normalize_hover_fade_mode(&patch.hover_fade_mode);
+        patch.obs_eye_anchor = config::normalize_obs_eye_anchor(&patch.obs_eye_anchor);
         patch.fps_cap = config::normalize_fps_cap(patch.fps_cap);
         patch.language = config::normalize_language(&patch.language);
         patch.pause_hotkey = config::normalize_pause_hotkey(&patch.pause_hotkey);
@@ -1994,8 +2168,33 @@ fn current_pet_rect_and_monitor(app: &AppHandle) -> Option<((i32, i32, i32, i32)
     Some((pet_rect, work_area, sf))
 }
 
-fn side_menu_geometry(app: &AppHandle) -> Option<(i32, i32, f64, f64, u32, u32)> {
-    let (pet_rect, work_area, sf) = current_pet_rect_and_monitor(app)?;
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+struct VisualHorizontalBounds {
+    left: f64,
+    right: f64,
+}
+
+fn side_menu_geometry(
+    app: &AppHandle,
+    visual_bounds: Option<VisualHorizontalBounds>,
+) -> Option<(i32, i32, f64, f64, u32, u32)> {
+    let (mut pet_rect, work_area, sf) = current_pet_rect_and_monitor(app)?;
+    if let Some(vb) = visual_bounds {
+        if vb.left.is_finite() && vb.right.is_finite() && vb.right > vb.left + 20.0 {
+            let (px, py, pw, ph) = pet_rect;
+            let min_w = (120.0 * sf).round() as i32;
+            let left_phys = (vb.left * sf).round().clamp(0.0, (pw - min_w).max(0) as f64) as i32;
+            let right_phys = (vb.right * sf)
+                .round()
+                .clamp((left_phys + min_w) as f64, pw as f64) as i32;
+            pet_rect = (px + left_phys, py, (right_phys - left_phys).max(min_w), ph);
+        }
+    } else if app.state::<AppState>().fishing_active.load(Ordering::Relaxed) {
+        // Fallback when opened from system tray while fishing: trim the invisible mouse/keyboard right air
+        let (px, py, pw, ph) = pet_rect;
+        let trimmed_w = (f64::from(pw) * 0.64).round().max(120.0 * sf) as i32;
+        pet_rect = (px, py, trimmed_w.min(pw), ph);
+    }
     let mon_logical_h = work_area.3 as f64 / sf.max(0.5);
     let menu_logical_h = (mon_logical_h - 24.0).clamp(360.0, 608.0);
     let mw = (SIDE_MENU_LOGICAL_W * sf).round() as i32;
@@ -2175,7 +2374,7 @@ fn reposition_context_menu_if_open(app: &AppHandle) {
     if !menu_win.is_visible().unwrap_or(false) {
         return;
     }
-    if let Some((mx, my, lw, lh, _pw, _ph)) = side_menu_geometry(app) {
+    if let Some((mx, my, lw, lh, _pw, _ph)) = side_menu_geometry(app, None) {
         let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
         let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
     }
@@ -2269,7 +2468,7 @@ pub(crate) async fn open_context_menu_from_tray(app: AppHandle) -> Result<(), St
             None
         }
     };
-    open_context_menu_with_anchor(app, anchor).await
+    open_context_menu_with_anchor(app, anchor, None).await
 }
 
 /// Toggles the floating `menu.html` panel anchored directly at the taskbar/tray icon click
@@ -2292,27 +2491,33 @@ pub(crate) async fn toggle_context_menu_from_tray(
             return Ok(());
         }
     }
-    open_context_menu_with_anchor(app, anchor).await
+    open_context_menu_with_anchor(app, anchor, None).await
 }
 
 #[tauri::command]
-async fn open_context_menu(app: AppHandle) -> Result<(), String> {
-    open_context_menu_with_anchor(app, None).await
+async fn open_context_menu(
+    app: AppHandle,
+    visual_bounds: Option<VisualHorizontalBounds>,
+) -> Result<(), String> {
+    open_context_menu_with_anchor(app, None, visual_bounds).await
 }
 
 async fn open_context_menu_with_anchor(
     app: AppHandle,
     tray_anchor: Option<(i32, i32)>,
+    visual_bounds: Option<VisualHorizontalBounds>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let geom = match tray_anchor {
         Some(_) => Some((0, 0, SIDE_MENU_LOGICAL_W, 608.0, 0u32, 0u32)),
-        None => side_menu_geometry(&app),
+        None => side_menu_geometry(&app, visual_bounds),
     };
     #[cfg(not(target_os = "macos"))]
     let geom = match tray_anchor {
-        Some(anchor) => tray_menu_geometry(&app, anchor).or_else(|| side_menu_geometry(&app)),
-        None => side_menu_geometry(&app),
+        Some(anchor) => {
+            tray_menu_geometry(&app, anchor).or_else(|| side_menu_geometry(&app, visual_bounds))
+        }
+        None => side_menu_geometry(&app, visual_bounds),
     };
     #[cfg_attr(target_os = "macos", allow(unused_variables))]
     let Some((mx, my, lw, lh, phys_w, phys_h)) = geom else {
@@ -2375,6 +2580,8 @@ async fn open_context_menu_with_anchor(
                 Ok(w) => {
                     #[cfg(windows)]
                     win_apply_webview_low_memory(&w);
+                    #[cfg(target_os = "macos")]
+                    macos_window::apply_webview_low_memory(&w);
                     #[cfg(target_os = "linux")]
                     linux_webview::apply_low_memory(&w);
                     w
@@ -2679,6 +2886,64 @@ fn set_treat_active(state: State<'_, AppState>, active: bool) {
 }
 
 #[tauri::command]
+fn set_fishing_active(app: AppHandle, state: State<'_, AppState>, active: bool) {
+    state.fishing_active.store(active, Ordering::Release);
+    if active {
+        handover_stage::cancel(&app);
+    } else {
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            win7_layered::release_fishing_capture();
+        }
+    }
+}
+
+#[tauri::command]
+fn sync_fishing_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    snapshot: serde_json::Value,
+) {
+    *state.fishing_snapshot.lock().unwrap() = Some(snapshot.clone());
+    let _ = app.emit("kuro-fishing-state", snapshot);
+}
+
+#[tauri::command]
+fn get_fishing_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
+    state.fishing_snapshot.lock().unwrap().clone()
+}
+
+#[tauri::command]
+async fn fishing_command_from_menu(app: AppHandle, cmd: serde_json::Value) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let action = cmd.get("action").and_then(|v| v.as_str());
+        if matches!(action, Some("start" | "feed-treat" | "summon-test")) {
+            close_context_menu_inner(&app);
+            if !state.paused_guard.load(Ordering::Relaxed) {
+                set_pet_visible(&app, true);
+            }
+            handover_stage::cancel(&app);
+        }
+        match action {
+            Some("start") => {
+                state.fishing_active.store(true, Ordering::Release);
+            }
+            Some("stop") => {
+                state.fishing_active.store(false, Ordering::Release);
+                #[cfg(windows)]
+                if win_needs_win7_ulw() {
+                    win7_layered::release_fishing_capture();
+                }
+            }
+            _ => {}
+        }
+        let _ = app.emit("kuro-fishing-cmd", cmd);
+    })
+    .await;
+}
+
+#[tauri::command]
 async fn record_treat_fed(
     app: AppHandle,
     flavor: Option<String>,
@@ -2814,6 +3079,21 @@ static WIN_NATIVE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WIN_FALLBACK_FINALIZED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
+pub(crate) fn is_win_native_drag_active() -> bool {
+    WIN_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub(crate) fn start_win7_native_drag(app: AppHandle) {
+    if WIN_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = run_windows_native_drag(app, None);
+    });
+}
+
+#[cfg(windows)]
 struct WinDragGuard {
     dragging: Arc<AtomicBool>,
     app: Option<AppHandle>,
@@ -2930,7 +3210,12 @@ fn run_windows_native_drag(app: AppHandle, initial_cursor: Option<(i32, i32)>) -
 
     let async_initial = input_hook::win_async_primary_button_down();
     let hook_initial = input_hook::win_hook_left_button_down();
-    if !async_initial && !hook_initial {
+    let middle_initial = unsafe {
+        (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x04) as u16 & 0x8000)
+            != 0
+    };
+    let drag_via_middle = middle_initial && !async_initial && !hook_initial;
+    if !async_initial && !hook_initial && !middle_initial {
         WIN_NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
         return win_native_drag_handled_when_buttons_up(
             from_fallback,
@@ -2939,19 +3224,24 @@ fn run_windows_native_drag(app: AppHandle, initial_cursor: Option<(i32, i32)>) -
         );
     }
 
+    if is_win7 {
+        win7_layered::release_fishing_capture();
+    }
+
     let ins = bubble_headroom::insets_phys(&app);
     let pet_win_w = (win_w - ins.left - ins.right).max(1);
     let pet_win_h = (win_h - ins.top).max(1);
     let offset_x = start_cx - start_wx;
     let offset_y = start_cy - start_wy;
 
-    let (dragging_flag, paused_guard, peek_edge_state, peek_preview_state) = {
+    let (dragging_flag, paused_guard, peek_edge_state, peek_preview_state, fishing_active_state) = {
         let state = app.state::<AppState>();
         (
             state.dragging.clone(),
             state.paused_guard.clone(),
             state.peek_edge.clone(),
             state.peek_preview_edge.clone(),
+            state.fishing_active.clone(),
         )
     };
     dragging_flag.store(true, Ordering::Release);
@@ -3019,14 +3309,22 @@ fn run_windows_native_drag(app: AppHandle, initial_cursor: Option<(i32, i32)>) -
         if paused_guard.load(Ordering::Relaxed) {
             break;
         }
-        let async_down = input_hook::win_async_primary_button_down();
-        if async_down {
-            use_async_only = true;
-        }
-        let btn_down = if use_async_only {
-            async_down
+        let btn_down = if drag_via_middle {
+            unsafe {
+                (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x04) as u16
+                    & 0x8000)
+                    != 0
+            }
         } else {
-            async_down || input_hook::win_hook_left_button_down()
+            let async_down = input_hook::win_async_primary_button_down();
+            if async_down {
+                use_async_only = true;
+            }
+            if use_async_only {
+                async_down
+            } else {
+                async_down || input_hook::win_hook_left_button_down()
+            }
         };
         if !btn_down {
             break;
@@ -3105,18 +3403,22 @@ fn run_windows_native_drag(app: AppHandle, initial_cursor: Option<(i32, i32)>) -
                 .map(|(_, work)| work)
                 .or_else(|| monitor_areas.first().map(|(_, work)| *work))
                 .unwrap_or((v_left, v_top, v_w, v_h));
-            let detected_edge = detect_corner_safe_peek_edge(
-                pt.x,
-                pt.y,
-                last_x + ins.left,
-                last_y + ins.top,
-                pet_win_w,
-                pet_win_h,
-                active_mon.0,
-                active_mon.1,
-                active_mon.2,
-                active_mon.3,
-            );
+            let detected_edge = if fishing_active_state.load(Ordering::Relaxed) {
+                "none"
+            } else {
+                detect_corner_safe_peek_edge(
+                    pt.x,
+                    pt.y,
+                    last_x + ins.left,
+                    last_y + ins.top,
+                    pet_win_w,
+                    pet_win_h,
+                    active_mon.0,
+                    active_mon.1,
+                    active_mon.2,
+                    active_mon.3,
+                )
+            };
             if suppress_edge != "none" && detected_edge == "none" {
                 suppress_edge = "none";
             }
@@ -3203,7 +3505,9 @@ impl Drop for MacosDragGuard {
 #[cfg(target_os = "macos")]
 fn run_macos_native_drag(app: AppHandle, initial_cursor_pts: Option<(f64, f64)>) -> bool {
     let from_fallback = initial_cursor_pts.is_some();
-    if !from_fallback && !input_hook::macos_hook::is_left_mouse_down() {
+    let left_initial = input_hook::macos_hook::is_left_mouse_down();
+    let middle_initial = input_hook::macos_hook::is_middle_mouse_down();
+    if !from_fallback && !left_initial && !middle_initial {
         // Short click already released before JS `start_pet_drag` reached Rust: do not tear down
         // handover stage, collapse bubble headroom, or clear Edge-Peek (matching Windows parity).
         return true;
@@ -3225,19 +3529,23 @@ fn run_macos_native_drag(app: AppHandle, initial_cursor_pts: Option<(f64, f64)>)
     }
 
     MACOS_FALLBACK_FINALIZED.store(false, Ordering::Release);
-    if !from_fallback && !input_hook::macos_hook::is_left_mouse_down() {
+    let left_down_now = input_hook::macos_hook::is_left_mouse_down();
+    let middle_down_now = input_hook::macos_hook::is_middle_mouse_down();
+    if !from_fallback && !left_down_now && !middle_down_now {
         MACOS_NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
         return true;
     }
+    let drag_via_middle = !from_fallback && middle_down_now && !left_down_now;
     handover_stage::cancel(&app);
     bubble_headroom::collapse(&app);
-    let (dragging_flag, paused_guard, peek_edge_state, peek_preview_state) = {
+    let (dragging_flag, paused_guard, peek_edge_state, peek_preview_state, fishing_active_state) = {
         let state = app.state::<AppState>();
         (
             state.dragging.clone(),
             state.paused_guard.clone(),
             state.peek_edge.clone(),
             state.peek_preview_edge.clone(),
+            state.fishing_active.clone(),
         )
     };
     dragging_flag.store(true, Ordering::Release);
@@ -3305,7 +3613,11 @@ fn run_macos_native_drag(app: AppHandle, initial_cursor_pts: Option<(f64, f64)>)
     let mut emitted_preview: &'static str = "none";
     let mut suppress_edge: &'static str = pulled_from_edge;
 
-    while input_hook::macos_hook::is_left_mouse_down() {
+    while if drag_via_middle {
+        input_hook::macos_hook::is_middle_mouse_down()
+    } else {
+        input_hook::macos_hook::is_left_mouse_down()
+    } {
         if paused_guard.load(Ordering::Relaxed) {
             break;
         }
@@ -3327,18 +3639,22 @@ fn run_macos_native_drag(app: AppHandle, initial_cursor_pts: Option<(f64, f64)>)
             let (ak_cx, ak_cy) = macos_quartz_to_appkit_point(cur_x, cur_y, snap.primary_height);
             let active_vis =
                 macos_active_visible_frame(&screen_pairs, ak_cx, ak_cy).unwrap_or(fallback_vis);
-            let detected_edge = detect_corner_safe_peek_edge(
-                ak_cx.round() as i32,
-                ak_cy.round() as i32,
-                last_x.round() as i32,
-                last_y.round() as i32,
-                snap.width.round() as i32,
-                snap.height.round() as i32,
-                active_vis.0.round() as i32,
-                active_vis.1.round() as i32,
-                active_vis.2.round() as i32,
-                active_vis.3.round() as i32,
-            );
+            let detected_edge = if fishing_active_state.load(Ordering::Relaxed) {
+                "none"
+            } else {
+                detect_corner_safe_peek_edge(
+                    ak_cx.round() as i32,
+                    ak_cy.round() as i32,
+                    last_x.round() as i32,
+                    last_y.round() as i32,
+                    snap.width.round() as i32,
+                    snap.height.round() as i32,
+                    active_vis.0.round() as i32,
+                    active_vis.1.round() as i32,
+                    active_vis.2.round() as i32,
+                    active_vis.3.round() as i32,
+                )
+            };
             if suppress_edge != "none" && detected_edge == "none" {
                 suppress_edge = "none";
             }
@@ -3557,6 +3873,14 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
         })
         .unwrap_or_else(|_| "none".to_string());
     let _ = app.emit("kuro-peek-preview", "none");
+
+    if state.fishing_active.load(Ordering::Relaxed) {
+        if let Ok(mut guard) = state.peek_edge.lock() {
+            *guard = "none".to_string();
+        }
+        let _ = app.emit("kuro-peek-edge", "none");
+        return "none".to_string();
+    }
 
     #[cfg(target_os = "macos")]
     let detected = {
@@ -3789,26 +4113,27 @@ impl Drop for LinuxDragFlagGuard {
 
 #[cfg(target_os = "linux")]
 fn run_linux_x11_native_drag(app: AppHandle) -> bool {
-    let Some(mut initial_ptr) = input_hook::linux_hook::query_pointer_state() else {
+    let Some(mut initial_ptr) = input_hook::linux_hook::query_pointer_buttons() else {
         LINUX_LIVE_PREVIEW_RAN.store(false, Ordering::Release);
         return false;
     };
-    if !initial_ptr.2 {
+    if !initial_ptr.2 && !initial_ptr.3 {
         for _ in 0..2 {
             std::thread::sleep(Duration::from_millis(8));
-            if let Some(p) = input_hook::linux_hook::query_pointer_state() {
+            if let Some(p) = input_hook::linux_hook::query_pointer_buttons() {
                 initial_ptr = p;
-                if p.2 {
+                if p.2 || p.3 {
                     break;
                 }
             } else {
                 break;
             }
         }
-        if !initial_ptr.2 {
+        if !initial_ptr.2 && !initial_ptr.3 {
             return true;
         }
     }
+    let drag_via_middle = initial_ptr.3 && !initial_ptr.2;
 
     let Some(win) = app.get_webview_window("main") else {
         return true;
@@ -3818,6 +4143,8 @@ fn run_linux_x11_native_drag(app: AppHandle) -> bool {
     };
 
     let state = app.state::<AppState>();
+    let paused_guard = state.paused_guard.clone();
+    let fishing_active_state = state.fishing_active.clone();
     state.dragging.store(true, Ordering::Release);
     let _drag_guard = LinuxDragFlagGuard(state.dragging.clone());
 
@@ -3880,7 +4207,7 @@ fn run_linux_x11_native_drag(app: AppHandle) -> bool {
     let pet_w = (win_w - ins.left - ins.right).max(1);
     let pet_h = (win_h - ins.top).max(1);
 
-    let (start_cx, start_cy, _) = initial_ptr;
+    let (start_cx, start_cy, _, _) = initial_ptr;
     let started = Instant::now();
     let mut suppress_edge: Option<String> =
         if pulled_from_edge == "left" || pulled_from_edge == "right" {
@@ -3894,10 +4221,20 @@ fn run_linux_x11_native_drag(app: AppHandle) -> bool {
     let mut last_pos: Option<(i32, i32)> = None;
 
     while started.elapsed() < Duration::from_secs(60) {
-        let Some((cur_x, cur_y, left_down)) = input_hook::linux_hook::query_pointer_state() else {
+        if paused_guard.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some((cur_x, cur_y, left_down, middle_down)) =
+            input_hook::linux_hook::query_pointer_buttons()
+        else {
             break;
         };
-        if !left_down {
+        let btn_down = if drag_via_middle {
+            middle_down
+        } else {
+            left_down
+        };
+        if !btn_down {
             break;
         }
         let raw_tx = start_x + (cur_x - start_cx);
@@ -3936,18 +4273,22 @@ fn run_linux_x11_native_drag(app: AppHandle) -> bool {
                 let ms = mon.size();
                 (mp.x, mp.y, ms.width as i32, ms.height as i32)
             };
-            let detected_edge = detect_linux_edge_peek_after_drag(
-                cur_x,
-                cur_y,
-                tx + ins.left,
-                ty + ins.top,
-                pet_w,
-                pet_h,
-                wx,
-                wy,
-                ww,
-                wh,
-            );
+            let detected_edge = if fishing_active_state.load(Ordering::Relaxed) {
+                "none"
+            } else {
+                detect_linux_edge_peek_after_drag(
+                    cur_x,
+                    cur_y,
+                    tx + ins.left,
+                    ty + ins.top,
+                    pet_w,
+                    pet_h,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                )
+            };
             if detected_edge == "none" {
                 suppress_edge = None;
             }
@@ -4041,13 +4382,15 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
             let _ = app.emit("kuro-peek-edge", "none");
         }
         let peek_preview_state = state.peek_preview_edge.clone();
+        let fishing_active_state = state.fishing_active.clone();
         if let Ok(mut g) = peek_preview_state.lock() {
             *g = "none".to_string();
         }
-        if input_hook::linux_hook::query_pointer_state().is_none() {
+        let Some(initial_btn_ptr) = input_hook::linux_hook::query_pointer_buttons() else {
             LINUX_LIVE_PREVIEW_RAN.store(false, Ordering::Release);
             return false;
-        }
+        };
+        let drag_via_middle = initial_btn_ptr.3 && !initial_btn_ptr.2;
         LINUX_LIVE_PREVIEW_RAN.store(true, Ordering::Release);
 
         let drag_app = app.clone();
@@ -4062,7 +4405,7 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
             let mut candidate_edge: &'static str = "none";
             let mut candidate_since = Instant::now();
             let mut emitted_preview: &'static str = "none";
-            let start_cursor = input_hook::linux_hook::query_pointer_state().map(|(x, y, _)| (x, y));
+            let start_cursor = Some((initial_btn_ptr.0, initial_btn_ptr.1));
             let start_pos = drag_app
                 .get_webview_window("main")
                 .and_then(|w| linux_window_client_rect(&w))
@@ -4072,11 +4415,17 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
             let mut last_manual_pos: Option<(i32, i32)> = None;
 
             while started.elapsed() < Duration::from_secs(60) {
-                let Some((cur_x, cur_y, left_down)) = input_hook::linux_hook::query_pointer_state()
+                let Some((cur_x, cur_y, left_down, middle_down)) =
+                    input_hook::linux_hook::query_pointer_buttons()
                 else {
                     break;
                 };
-                if !left_down {
+                let btn_down = if drag_via_middle {
+                    middle_down
+                } else {
+                    left_down
+                };
+                if !btn_down {
                     break;
                 }
                 if let Some(win) = drag_app.get_webview_window("main") {
@@ -4173,9 +4522,13 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
                                 let ms = mon.size();
                                 (mp.x, mp.y, ms.width as i32, ms.height as i32)
                             };
-                            let detected_edge = detect_linux_edge_peek_after_drag(
-                                cur_x, cur_y, eff_x, eff_y, win_w, win_h, wx, wy, ww, wh,
-                            );
+                            let detected_edge = if fishing_active_state.load(Ordering::Relaxed) {
+                                "none"
+                            } else {
+                                detect_linux_edge_peek_after_drag(
+                                    cur_x, cur_y, eff_x, eff_y, win_w, win_h, wx, wy, ww, wh,
+                                )
+                            };
                             if detected_edge == "none" {
                                 suppress_edge = None;
                             }
@@ -6952,6 +7305,52 @@ pub(crate) fn linux_is_remote_desktop_wm_class(wm_class: &str) -> bool {
         .any(|tok| RDP_CLASSES.iter().any(|&c| tok == c || tok.contains(c)))
 }
 
+/// Determines whether hover-peek transparency & temporary click-through should activate
+/// for the current hit-test tick (#211):
+/// - `"off"`: disabled.
+/// - `"ctrl"`: active while cursor is over the pet stage and `Ctrl` (macOS `Control`) is held;
+///   normal clicks/drags/right-click menu remain 100% intact when `Ctrl` is not held.
+/// - `"locked"`: active while cursor is over the pet stage if `click_through_locked` is enabled
+///   OR `Ctrl` is held.
+/// Holding `Alt`/`Option` (`alt_override`) or performing an active interaction always suppresses
+/// fade so users can reliably interact with or drag the pet.
+fn compute_hover_fade_active(
+    mode: &str,
+    inside_pet: bool,
+    click_through_locked: bool,
+    alt_override: bool,
+    ctrl_pressed: bool,
+    suppressed_by_interaction: bool,
+) -> bool {
+    if !inside_pet || alt_override || suppressed_by_interaction {
+        return false;
+    }
+    match mode {
+        "ctrl" => ctrl_pressed,
+        "locked" => ctrl_pressed || click_through_locked,
+        _ => false,
+    }
+}
+
+/// Decides whether Linux's static `cairo::Region` input shape should collapse to empty while
+/// `Ctrl` is held for hover-fade (#211): only collapse when cursor coordinates are unknown
+/// (pure Wayland without X11 pointer queries) or the cursor is near/over the pet stage, so
+/// pressing `Ctrl+C`/`Ctrl+S` in another app never churns GTK `input_shape_combine_region`.
+#[cfg(any(target_os = "linux", test))]
+fn should_linux_ctrl_click_through(
+    hover_fade_mode: &str,
+    cursor_unknown_or_near: bool,
+    alt_override: bool,
+    ctrl_pressed: bool,
+    suppressed_by_interaction: bool,
+) -> bool {
+    matches!(hover_fade_mode, "ctrl" | "locked")
+        && cursor_unknown_or_near
+        && ctrl_pressed
+        && !alt_override
+        && !suppressed_by_interaction
+}
+
 fn start_hit_test_loop(
     app: AppHandle,
     settings: Arc<Mutex<AppSettings>>,
@@ -6963,6 +7362,7 @@ fn start_hit_test_loop(
     let tail_picker_bounds = app.state::<AppState>().tail_picker_bounds.clone();
     let peek_edge_state = app.state::<AppState>().peek_edge.clone();
     let treat_active = app.state::<AppState>().treat_active.clone();
+    let fishing_active = app.state::<AppState>().fishing_active.clone();
     std::thread::spawn(move || {
         #[cfg(not(target_os = "linux"))]
         let mut last_ignore: Option<bool> = None;
@@ -6971,6 +7371,8 @@ fn start_hit_test_loop(
         let mut last_inside_pet = false;
         let mut last_alt_override = false;
         let mut last_effective_locked = false;
+        let mut last_hover_fade = false;
+        let mut last_near_local_gaze = false;
         let mut last_cursor_emit = Instant::now() - Duration::from_secs(1);
         let mut sleep_ms: u64 = 25;
         #[cfg(windows)]
@@ -7004,6 +7406,10 @@ fn start_hit_test_loop(
         #[cfg(target_os = "macos")]
         let mut mac_press_start: Option<(f64, f64, Instant)> = None;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let mut last_near_window = false;
+        #[cfg(target_os = "linux")]
+        let mut linux_cursor_known = false;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let mut unix_last_rdp_check = Instant::now() - Duration::from_secs(5);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let mut unix_yielded_rdp = false;
@@ -7011,15 +7417,25 @@ fn start_hit_test_loop(
         let mut last_linux_region_spec: Option<linux_webview::LinuxInputRegionSpec> = None;
         #[cfg(target_os = "linux")]
         let mut last_linux_mon_sync = Instant::now() - Duration::from_secs(10);
+        // Cache the main `WebviewWindow` handle across loop iterations so macOS avoids
+        // cloning `tao::EventLoopProxy` (which locks and wakes the main `CFRunLoop`) 20–40×/sec (#161).
+        let mut cached_main_win: Option<tauri::WebviewWindow> = None;
 
         loop {
             std::thread::sleep(Duration::from_millis(sleep_ms));
+
+            if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
+                break;
+            }
 
             if paused_guard.load(Ordering::Relaxed) {
                 #[cfg(windows)]
                 {
                     win_press_start = None;
                     win_lbtn_was_down = true;
+                    if win_needs_win7_ulw() {
+                        win7_layered::set_hover_fade(false);
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -7029,7 +7445,32 @@ fn start_hit_test_loop(
                 sleep_ms = 120;
                 continue;
             }
-            let Some(win) = app.get_webview_window("main") else {
+            #[cfg(windows)]
+            if input_hook::is_windows_display_sleeping() {
+                win_press_start = None;
+                win_lbtn_was_down = true;
+                if win_needs_win7_ulw() {
+                    win7_layered::set_hover_fade(false);
+                }
+                sleep_ms = 500;
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if macos_window::is_display_sleeping() {
+                mac_press_start = None;
+                mac_lbtn_was_down = true;
+                sleep_ms = 500;
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if input_hook::is_linux_display_sleeping() {
+                sleep_ms = 500;
+                continue;
+            }
+            if cached_main_win.is_none() {
+                cached_main_win = app.get_webview_window("main");
+            }
+            let Some(win) = cached_main_win.as_ref() else {
                 #[cfg(windows)]
                 {
                     win_press_start = None;
@@ -7076,7 +7517,12 @@ fn start_hit_test_loop(
                 macos_window_geom_cache()
                     .lock()
                     .ok()
-                    .and_then(|g| g.get_fresh(Instant::now(), Duration::from_millis(400)))
+                    .and_then(|g| {
+                        g.get_fresh(
+                            Instant::now(),
+                            Duration::from_secs(MACOS_WINDOW_GEOM_CACHE_TTL_SECS),
+                        )
+                    })
             } else {
                 None
             };
@@ -7095,42 +7541,22 @@ fn start_hit_test_loop(
                         Some((snap.x, snap.y, snap.w.max(1) as f64, snap.h.max(1) as f64)),
                     )
                 } else {
-                    if !win.is_visible().unwrap_or(false) {
-                        mac_press_start = None;
-                        mac_lbtn_was_down = true;
-                        if let Ok(mut g) = macos_window_geom_cache().lock() {
-                            g.store_full(false, 1.0, 0, 0, 1, 1, Instant::now());
-                        }
+                    let Some((visible, sf, px, py, pw, ph)) =
+                        macos_window::query_main_window_geom(win)
+                    else {
                         sleep_ms = 120;
-                        continue;
-                    }
-                    let sf = win.scale_factor().unwrap_or(1.0);
-                    let Ok(pos) = win.outer_position() else {
-                        continue;
-                    };
-                    let Ok(size) = win.outer_size() else {
                         continue;
                     };
                     if let Ok(mut g) = macos_window_geom_cache().lock() {
-                        g.store_full(
-                            true,
-                            sf,
-                            pos.x,
-                            pos.y,
-                            size.width,
-                            size.height,
-                            Instant::now(),
-                        );
+                        g.store_full(visible, sf, px, py, pw, ph, Instant::now());
                     }
-                    (
-                        sf,
-                        Some((
-                            pos.x,
-                            pos.y,
-                            size.width.max(1) as f64,
-                            size.height.max(1) as f64,
-                        )),
-                    )
+                    if !visible {
+                        mac_press_start = None;
+                        mac_lbtn_was_down = true;
+                        sleep_ms = 120;
+                        continue;
+                    }
+                    (sf, Some((px, py, pw.max(1) as f64, ph.max(1) as f64)))
                 }
                 #[cfg(windows)]
                 {
@@ -7138,6 +7564,7 @@ fn start_hit_test_loop(
                         if !win7_layered::is_visible() {
                             win_press_start = None;
                             win_lbtn_was_down = true;
+                            win7_layered::set_hover_fade(false);
                             sleep_ms = 120;
                             continue;
                         }
@@ -7241,29 +7668,50 @@ fn start_hit_test_loop(
                         }
                     }
                 }
-                if let Some((_, _, raw_w, raw_h)) = linux_window_client_rect(&win) {
+                if let Some((_, _, raw_w, raw_h)) = linux_window_client_rect(win) {
                     let win_log_w = ((raw_w.max(1) as f64) / sf).round() as i32;
                     let win_log_h = ((raw_h.max(1) as f64) / sf).round() as i32;
-                    let (locked_l, layout_l, scale_l, is_2d_stage_l) = {
+                    let (locked_l, hover_fade_mode_l, layout_l, scale_l, is_2d_stage_l) = {
                         let s = settings.lock().unwrap();
                         let layout: &'static str = match s.keyboard_layout.as_str() {
                             "108" => "108",
                             "98" => "98",
                             _ => "65",
                         };
+                        let hf_mode: &'static str = match s.hover_fade_mode.as_str() {
+                            "ctrl" => "ctrl",
+                            "locked" => "locked",
+                            _ => "off",
+                        };
                         let use_2d = s.render_mode == "2d" || s.cat_breed == "dafeiyu";
                         (
                             s.click_through_locked,
+                            hf_mode,
                             layout,
                             s.scale.clamp(0.20, 1.50),
                             use_2d,
                         )
                     };
-                    let effective_locked_l = locked_l && !input_hook::is_alt_pressed();
+                    let alt_override_l = input_hook::is_alt_pressed();
+                    let effective_locked_l = locked_l && !alt_override_l;
                     let is_drag_l = dragging.load(Ordering::Relaxed);
+                    let is_menu_l = menu_open.load(Ordering::Relaxed);
                     let is_banner_l = update_banner_open.load(Ordering::Relaxed);
                     let is_treat_l = treat_active.load(Ordering::Relaxed);
+                    let is_fishing_l = fishing_active.load(Ordering::Relaxed);
                     let picker_l = *tail_picker_bounds.lock().unwrap();
+                    let ctrl_click_through_l = should_linux_ctrl_click_through(
+                        hover_fade_mode_l,
+                        !linux_cursor_known || last_near_window || last_inside_pet || last_hover_fade,
+                        alt_override_l,
+                        input_hook::is_ctrl_pressed(),
+                        is_drag_l
+                            || is_menu_l
+                            || is_banner_l
+                            || is_treat_l
+                            || is_fishing_l
+                            || picker_l.is_some(),
+                    );
                     let peek_l: &'static str = peek_edge_state
                         .lock()
                         .map(|g| match g.as_str() {
@@ -7333,8 +7781,8 @@ fn start_hit_test_loop(
                     let spec = linux_webview::LinuxInputRegionSpec {
                         win_log_w,
                         win_log_h,
-                        full_capture: is_drag_l || is_treat_l,
-                        locked: effective_locked_l && !is_treat_l,
+                        full_capture: is_drag_l || is_treat_l || is_fishing_l,
+                        locked: (effective_locked_l || ctrl_click_through_l) && !(is_treat_l || is_fishing_l),
                         layout: layout_l,
                         scale_millis: (scale_l * 1000.0).round() as u16,
                         peek_edge: peek_l,
@@ -7358,8 +7806,37 @@ fn start_hit_test_loop(
                 }
             }
 
-            let Some((cx, cy)) = get_cursor_pos(sf) else {
-                continue;
+            #[cfg(target_os = "macos")]
+            let (mac_idle_skip_poll, mac_idle_sleep_ms) = {
+                let active_interaction = mac_press_start.is_some()
+                    || mac_lbtn_was_down
+                    || dragging.load(Ordering::Acquire)
+                    || MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire)
+                    || menu_open.load(Ordering::Relaxed)
+                    || update_banner_open.load(Ordering::Relaxed)
+                    || treat_active.load(Ordering::Relaxed)
+                    || fishing_active.load(Ordering::Relaxed)
+                    || input_hook::is_alt_pressed()
+                    || last_hover_fade
+                    || tail_picker_bounds.lock().map(|g| g.is_some()).unwrap_or(false);
+                let idle_secs = input_hook::macos_hook::seconds_since_last_input();
+                macos_hit_test_idle_plan(
+                    idle_secs,
+                    last_cursor.0 != i32::MIN,
+                    last_near_window,
+                    active_interaction,
+                )
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (mac_idle_skip_poll, mac_idle_sleep_ms) = (false, 0u64);
+
+            let (cx, cy) = if mac_idle_skip_poll {
+                last_cursor
+            } else {
+                let Some(pos) = get_cursor_pos(sf) else {
+                    continue;
+                };
+                pos
             };
 
             let (win_x, win_y, w, h) = if let Some(rect) = cached_win_rect {
@@ -7367,7 +7844,7 @@ fn start_hit_test_loop(
             } else {
                 #[cfg(target_os = "linux")]
                 {
-                    let Some((lx, ly, lw, lh)) = linux_window_client_rect(&win) else {
+                    let Some((lx, ly, lw, lh)) = linux_window_client_rect(win) else {
                         continue;
                     };
                     (lx, ly, lw.max(1) as f64, lh.max(1) as f64)
@@ -7401,22 +7878,39 @@ fn start_hit_test_loop(
             let rx = (cx - pet_x) as f64 / w;
             let ry = (cy - pet_y) as f64 / h;
             let inside = rx >= 0.0 && rx <= 1.0 && ry >= 0.0 && ry <= 1.0;
-            let (locked, always_on_top, yield_on_fullscreen, layout_str, cur_scale, is_2d_stage, is_custom_model) = {
+            let (
+                locked,
+                hover_fade_mode,
+                always_on_top,
+                yield_on_fullscreen,
+                layout_str,
+                cur_scale,
+                is_2d_stage,
+                eye_gaze_is_window,
+                is_custom_model,
+            ) = {
                 let s = settings.lock().unwrap();
                 let layout = match s.keyboard_layout.as_str() {
                     "108" => "108",
                     "98" => "98",
                     _ => "65",
                 };
+                let hf_mode: &'static str = match s.hover_fade_mode.as_str() {
+                    "ctrl" => "ctrl",
+                    "locked" => "locked",
+                    _ => "off",
+                };
                 let use_2d = is_win7_ulw || s.render_mode == "2d" || s.cat_breed == "dafeiyu";
                 let custom_model = custom_model::is_custom_model_breed(&s.cat_breed);
                 (
                     s.click_through_locked,
+                    hf_mode,
                     s.always_on_top,
                     s.yield_on_fullscreen,
                     layout,
                     s.scale.clamp(0.20, 1.50),
                     use_2d,
+                    s.eye_gaze_mode == "window",
                     custom_model,
                 )
             };
@@ -7435,10 +7929,9 @@ fn start_hit_test_loop(
                 dragging.load(Ordering::Acquire) || MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire);
             #[cfg(all(not(windows), not(target_os = "macos")))]
             let is_drag = dragging.load(Ordering::Relaxed);
-            #[cfg(not(target_os = "linux"))]
             let is_banner = update_banner_open.load(Ordering::Relaxed);
-            #[cfg(not(target_os = "linux"))]
             let is_treat = treat_active.load(Ordering::Relaxed);
+            let is_fishing = fishing_active.load(Ordering::Relaxed);
 
             // Continuous ADR-0096-style Windows Z-order guard with #40 yield & D3D exclusive safety:
             // - Always yields safely below true Direct3D/Vulkan exclusive-fullscreen games
@@ -7679,12 +8172,12 @@ fn start_hit_test_loop(
                         || macos_window::frontmost_is_fullscreen_game();
                     if should_yield != unix_yielded_rdp {
                         unix_yielded_rdp = should_yield;
-                        macos_window::set_yielded_below_remote_desktop(&win, should_yield);
+                        macos_window::set_yielded_below_remote_desktop(win, should_yield);
                     }
                 }
             } else if !always_on_top && unix_yielded_rdp {
                 unix_yielded_rdp = false;
-                macos_window::set_yielded_below_remote_desktop(&win, false);
+                macos_window::set_yielded_below_remote_desktop(win, false);
             }
             // Cross-platform #40 Remote Desktop & fullscreen game yield for Linux X11: yield
             // beneath fullscreen Remote Desktop sessions, active fullscreen games (enabling
@@ -7737,6 +8230,38 @@ fn start_hit_test_loop(
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "none".to_string());
+            let inside_pet_area = if cur_peek == "left" || cur_peek == "right" {
+                inside
+            } else {
+                inside_pet
+            };
+            let ctrl_pressed = if hover_fade_mode != "off" {
+                input_hook::is_ctrl_pressed()
+            } else {
+                false
+            };
+            #[cfg(windows)]
+            let pointer_press_armed = win_press_start.is_some();
+            #[cfg(target_os = "macos")]
+            let pointer_press_armed = mac_press_start.is_some();
+            #[cfg(all(not(windows), not(target_os = "macos")))]
+            let pointer_press_armed = false;
+            let hover_fade_suppressed = is_drag
+                || pointer_press_armed
+                || is_menu
+                || is_banner
+                || is_treat
+                || is_fishing
+                || picker_bounds.is_some();
+            let hover_fade_active = compute_hover_fade_active(
+                hover_fade_mode,
+                inside_pet_area,
+                locked,
+                alt_override,
+                ctrl_pressed,
+                hover_fade_suppressed,
+            );
+
             let (over_interactive, raw_over_cat) = if cur_peek == "left" || cur_peek == "right" {
                 if inside {
                     is_over_interactive_silhouette_for_breed(rx, ry, layout_str, &cur_peek, is_custom_model)
@@ -7750,13 +8275,18 @@ fn start_hit_test_loop(
             };
             #[cfg(target_os = "linux")]
             let _ = over_interactive;
-            // While click-through is locked (and Alt is not held), suppress petting hover so users
-            // aren't misled by squinting eyes when the cat is intentionally click-through.
-            let over_cat = if effective_locked { false } else { raw_over_cat };
+            // While click-through is locked (and Alt is not held) or hover-peek fade is active,
+            // suppress petting hover so users aren't misled by squinting eyes during pass-through.
+            let over_cat = if effective_locked || hover_fade_active {
+                false
+            } else {
+                raw_over_cat
+            };
 
             #[cfg(windows)]
             if is_win7_ulw {
                 win7_layered::set_over_cat(over_cat);
+                win7_layered::set_hover_fade(hover_fade_active);
             }
 
             #[cfg(not(target_os = "linux"))]
@@ -7781,9 +8311,11 @@ fn start_hit_test_loop(
                 if is_drag
                     || is_win7_ulw
                     || effective_locked
+                    || hover_fade_active
                     || is_menu
                     || is_banner
                     || is_treat
+                    || is_fishing
                     || picker_bounds.is_some()
                 {
                     win_press_start = None;
@@ -7832,7 +8364,8 @@ fn start_hit_test_loop(
                             if dist < 6.0 {
                                 let client_x = (px - win_x) as f64 / sf.max(0.1);
                                 let client_y = (py - win_y) as f64 / sf.max(0.1);
-                                let _ = app.emit(
+                                let _ = app.emit_to(
+                                    "main",
                                     "kuro-native-tap",
                                     serde_json::json!({
                                         "clientX": client_x,
@@ -7850,9 +8383,15 @@ fn start_hit_test_loop(
             let win_drag_armed = false;
 
             #[cfg(not(target_os = "linux"))]
-            let should_ignore = if is_drag || win_drag_armed || over_banner || over_tail_picker || is_treat {
+            let should_ignore = if is_drag
+                || win_drag_armed
+                || over_banner
+                || over_tail_picker
+                || is_treat
+                || is_fishing
+            {
                 false
-            } else if effective_locked {
+            } else if effective_locked || hover_fade_active {
                 true
             } else if is_win7_ulw {
                 false
@@ -7894,7 +8433,7 @@ fn start_hit_test_loop(
                                 if is_win7_ulw {
                                     win7_layered::set_click_through(should_ignore);
                                 } else {
-                                    win_force_click_through(&win, should_ignore);
+                                    win_force_click_through(win, should_ignore);
                                     let _ = win.set_ignore_cursor_events(should_ignore);
                                 }
                                 drift_ticks = 0;
@@ -7912,9 +8451,17 @@ fn start_hit_test_loop(
             // and quick taps (< 6pt, <= 320ms) directly via CoreGraphics after confirming the press
             // landed on KuroCat's own window (`point_belongs_to_pet`), matching Windows parity.
             #[cfg(target_os = "macos")]
-            {
+            if !mac_idle_skip_poll {
                 let lbtn = input_hook::macos_hook::is_left_mouse_down();
-                if is_drag || effective_locked || is_menu || is_banner || is_treat || picker_bounds.is_some() {
+                if is_drag
+                    || effective_locked
+                    || hover_fade_active
+                    || is_menu
+                    || is_banner
+                    || is_treat
+                    || is_fishing
+                    || picker_bounds.is_some()
+                {
                     mac_press_start = None;
                 } else if !mac_lbtn_was_down && lbtn {
                     mac_press_start = if over_interactive {
@@ -7954,7 +8501,8 @@ fn start_hit_test_loop(
                             let inv_sf = 1.0 / sf.max(0.1);
                             let client_x = px - (win_x as f64 * inv_sf);
                             let client_y = py - (win_y as f64 * inv_sf);
-                            let _ = app.emit(
+                            let _ = app.emit_to(
+                                "main",
                                 "kuro-native-tap",
                                 serde_json::json!({
                                     "clientX": client_x,
@@ -7970,7 +8518,8 @@ fn start_hit_test_loop(
             let state_changed = over_cat != last_over_cat
                 || inside_pet != last_inside_pet
                 || alt_override != last_alt_override
-                || effective_locked != last_effective_locked;
+                || effective_locked != last_effective_locked
+                || hover_fade_active != last_hover_fade;
             let cursor_moved = last_cursor.0 == i32::MIN
                 || (cx - last_cursor.0).abs() > 1
                 || (cy - last_cursor.1).abs() > 1;
@@ -7982,19 +8531,43 @@ fn start_hit_test_loop(
             } else {
                 Duration::from_millis(45)
             };
+            let gap_elapsed = last_cursor_emit.elapsed() >= min_emit_gap;
+            let near_local_gaze = (pet_rx - 0.5).hypot(pet_ry - 0.42) <= 0.95;
+            let has_recent_global_mouse = input_hook::has_recent_global_mouse_emit(1_500);
 
-            if state_changed || (cursor_moved && last_cursor_emit.elapsed() >= min_emit_gap) {
+            #[cfg(target_os = "linux")]
+            if cursor_moved
+                && gap_elapsed
+                && !input_hook::linux_hook::has_recent_motion_event(300)
+            {
+                input_hook::linux_hook::emit_polled_mouse_move(cx, cy);
+            }
+
+            if should_emit_kuro_cursor(
+                state_changed,
+                cursor_moved,
+                gap_elapsed,
+                inside_pet,
+                last_inside_pet,
+                over_cat,
+                last_over_cat,
+                alt_override,
+                last_alt_override,
+                near_local_gaze,
+                last_near_local_gaze,
+                eye_gaze_is_window,
+                has_recent_global_mouse,
+            ) {
                 last_cursor = (cx, cy);
                 last_over_cat = over_cat;
                 last_inside_pet = inside_pet;
                 last_alt_override = alt_override;
                 last_effective_locked = effective_locked;
+                last_hover_fade = hover_fade_active;
+                last_near_local_gaze = near_local_gaze;
                 last_cursor_emit = Instant::now();
-                #[cfg(target_os = "linux")]
-                if cursor_moved && !input_hook::linux_hook::has_recent_motion_event(300) {
-                    input_hook::linux_hook::emit_polled_mouse_move(cx, cy);
-                }
-                let _ = app.emit(
+                let _ = app.emit_to(
+                    "main",
                     "kuro-cursor",
                     WindowCursorInfo {
                         rel_x: pet_rx,
@@ -8002,12 +8575,22 @@ fn start_hit_test_loop(
                         inside_window: inside_pet,
                         over_cat,
                         alt_override,
+                        hover_fade: hover_fade_active,
                     },
                 );
             }
 
-            // Adaptive polling interval: fast 25ms near/over pet window, low-overhead 50-80ms elsewhere!
+            // Adaptive polling interval: fast 25ms near/over pet window, low-overhead 50-80ms elsewhere,
+            // and 180-300ms idle backoff on macOS when cursor is away and input is quiet (#161).
             let near_window = rx >= -0.15 && rx <= 1.15 && ry >= -0.15 && ry <= 1.15;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                last_near_window = near_window;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                linux_cursor_known = true;
+            }
             #[cfg(target_os = "macos")]
             let mac_drag_armed = mac_press_start.is_some();
             #[cfg(not(target_os = "macos"))]
@@ -8019,8 +8602,11 @@ fn start_hit_test_loop(
                 || is_menu
                 || picker_bounds.is_some()
                 || alt_override
+                || hover_fade_active
             {
                 25
+            } else if mac_idle_skip_poll && mac_idle_sleep_ms > 0 {
+                mac_idle_sleep_ms
             } else if game_now {
                 80
             } else {
@@ -8904,6 +9490,7 @@ pub fn run() {
     }
 
     let is_first_run = !config::config_path().exists();
+    updater::init_first_run_flag(is_first_run);
     let mut initial_settings = load_settings();
     if is_first_run && initial_settings.autostart {
         // Fresh install: enable standard (non-admin, zero-UAC) OS autostart by default and
@@ -8946,6 +9533,8 @@ pub fn run() {
             mcp_enabled,
             update_banner_open,
             treat_active: Arc::new(AtomicBool::new(false)),
+            fishing_active: Arc::new(AtomicBool::new(false)),
+            fishing_snapshot: Mutex::new(None),
             paused_guard,
             peek_edge: Arc::new(Mutex::new("none".to_string())),
             peek_preview_edge: Arc::new(Mutex::new("none".to_string())),
@@ -9120,6 +9709,8 @@ pub fn run() {
 
                 #[cfg(windows)]
                 win_apply_webview_low_memory(&win);
+                #[cfg(target_os = "macos")]
+                macos_window::apply_webview_low_memory(&win);
                 #[cfg(target_os = "linux")]
                 linux_webview::apply_low_memory(&win);
 
@@ -9454,6 +10045,10 @@ pub fn run() {
             open_tail_picker_from_menu,
             start_treat_feed_from_menu,
             set_treat_active,
+            set_fishing_active,
+            sync_fishing_state,
+            get_fishing_state,
+            fishing_command_from_menu,
             record_treat_fed,
             preview_scale,
             preview_opacity,
@@ -11241,5 +11836,134 @@ mod side_menu_layout_tests {
         assert!(!super::win_native_drag_handled_when_buttons_up(
             true, true, true
         ));
+    }
+
+    #[test]
+    fn macos_hit_test_idle_plan_backs_off_only_when_quiet_and_away_from_pet() {
+        // Active user input (< 3s) or NaN -> never skip cursor polling
+        assert_eq!(super::macos_hit_test_idle_plan(0.0, true, false, false), (false, 0));
+        assert_eq!(super::macos_hit_test_idle_plan(2.9, true, false, false), (false, 0));
+        assert_eq!(super::macos_hit_test_idle_plan(f64::NAN, true, false, false), (false, 0));
+        // Unknown initial cursor -> must poll at least once
+        assert_eq!(super::macos_hit_test_idle_plan(60.0, false, false, false), (false, 0));
+        // Near pet window or active interaction -> keep responsive polling
+        assert_eq!(super::macos_hit_test_idle_plan(60.0, true, true, false), (false, 0));
+        assert_eq!(super::macos_hit_test_idle_plan(60.0, true, false, true), (false, 0));
+        // Moderate idle (3s..30s) away from pet -> skip CGEventCreate and sleep 180ms
+        assert_eq!(super::macos_hit_test_idle_plan(3.0, true, false, false), (true, 180));
+        assert_eq!(super::macos_hit_test_idle_plan(29.9, true, false, false), (true, 180));
+        // Deep idle (>= 30s) away from pet -> skip CGEventCreate and sleep 300ms
+        assert_eq!(super::macos_hit_test_idle_plan(30.0, true, false, false), (true, 300));
+        assert_eq!(super::macos_hit_test_idle_plan(36000.0, true, false, false), (true, 300));
+    }
+
+    #[test]
+    fn kuro_cursor_emit_skips_far_off_pet_noise_in_screen_gaze_mode() {
+        // Far from pet in default screen gaze mode with active global mouse hook -> suppress IPC
+        assert!(!super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, false, true
+        ));
+        // Entering or leaving local-gaze halo -> must emit
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, true, false, false, true
+        ));
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, true, false, true
+        ));
+        // Inside pet or state transition -> always emit
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, true, false, false, false, false, false, true, false, false, true
+        ));
+        assert!(super::should_emit_kuro_cursor(
+            true, false, false, false, false, false, false, false, false, false, false, false, true
+        ));
+        // Window eye-gaze mode or missing global mouse hook -> emit so eye gaze stays responsive
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, true, true
+        ));
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, false, false
+        ));
+        // Rate-limited when no state change
+        assert!(!super::should_emit_kuro_cursor(
+            false, true, false, true, true, true, true, false, false, true, true, true, false
+        ));
+    }
+
+    #[test]
+    fn hover_fade_active_respects_all_three_modes_and_interaction_guards() {
+        assert!(!super::compute_hover_fade_active("off", true, false, false, true, false));
+        assert!(!super::compute_hover_fade_active("off", true, true, false, true, false));
+
+        assert!(!super::compute_hover_fade_active("ctrl", true, false, false, false, false));
+        assert!(super::compute_hover_fade_active("ctrl", true, false, false, true, false));
+        assert!(super::compute_hover_fade_active("ctrl", true, true, false, true, false));
+        assert!(!super::compute_hover_fade_active("ctrl", false, false, false, true, false));
+        assert!(!super::compute_hover_fade_active("ctrl", true, false, true, true, false));
+        assert!(!super::compute_hover_fade_active("ctrl", true, false, false, true, true));
+
+        assert!(!super::compute_hover_fade_active("locked", true, false, false, false, false));
+        assert!(super::compute_hover_fade_active("locked", true, false, false, true, false));
+        assert!(super::compute_hover_fade_active("locked", true, true, false, false, false));
+        assert!(!super::compute_hover_fade_active("locked", true, true, true, false, false));
+        assert!(!super::compute_hover_fade_active("locked", true, true, true, true, false));
+        assert!(!super::compute_hover_fade_active("locked", false, true, false, false, false));
+        assert!(!super::compute_hover_fade_active("locked", true, true, false, false, true));
+    }
+
+    #[test]
+    fn macos_display_sleep_tracker_prevents_premature_wake_while_locked() {
+        let mut tr = super::MacDisplaySleepTracker::new();
+        assert!(!tr.is_sleeping());
+
+        // Lock screen -> sleep
+        assert_eq!(tr.on_screen_lock(), Some(true));
+        assert!(tr.is_sleeping());
+        // Display then turns off -> still sleeping, no duplicate transition
+        assert_eq!(tr.on_screens_sleep(), None);
+        assert!(tr.is_sleeping());
+        // User taps a key to wake display while still on lock screen -> MUST stay sleeping!
+        assert_eq!(tr.on_screens_wake(), None);
+        assert!(tr.is_sleeping());
+        // Unlocking screen wakes cleanly
+        assert_eq!(tr.on_screen_unlock(), Some(false));
+        assert!(!tr.is_sleeping());
+
+        // Lid close + system wake (without lock) wakes cleanly even if ScreensDidWake is skipped
+        assert_eq!(tr.on_system_sleep(), Some(true));
+        assert_eq!(tr.on_screens_sleep(), None);
+        assert_eq!(tr.on_system_wake(), Some(false));
+        assert!(!tr.is_sleeping());
+
+        // Lid close + screen lock + system wake -> stays sleeping until screenIsUnlocked
+        assert_eq!(tr.on_system_sleep(), Some(true));
+        assert_eq!(tr.on_screen_lock(), None);
+        assert_eq!(tr.on_system_wake(), None);
+        assert!(tr.is_sleeping());
+        assert_eq!(tr.on_screen_unlock(), Some(false));
+        assert!(!tr.is_sleeping());
+
+        // Fast user switch resign / become active
+        assert_eq!(tr.on_session_resign(), Some(true));
+        assert_eq!(tr.on_session_become_active(), Some(false));
+        assert!(!tr.is_sleeping());
+    }
+
+    #[test]
+    fn linux_ctrl_click_through_avoids_churn_away_from_pet_and_respects_fishing() {
+        // Off mode -> never collapses input region
+        assert!(!super::should_linux_ctrl_click_through("off", true, false, true, false));
+        // Cursor known & away from pet -> pressing Ctrl+C in another app must NOT churn GTK region
+        assert!(!super::should_linux_ctrl_click_through("ctrl", false, false, true, false));
+        assert!(!super::should_linux_ctrl_click_through("locked", false, false, true, false));
+        // Cursor near/over pet (or pure Wayland unknown) + Ctrl -> collapse for click-through
+        assert!(super::should_linux_ctrl_click_through("ctrl", true, false, true, false));
+        assert!(super::should_linux_ctrl_click_through("locked", true, false, true, false));
+        // Without Ctrl -> do not trigger ctrl-click-through
+        assert!(!super::should_linux_ctrl_click_through("ctrl", true, false, false, false));
+        // Alt override or active fishing/drag/menu/treat/banner/picker suppresses Ctrl click-through
+        assert!(!super::should_linux_ctrl_click_through("ctrl", true, true, true, false));
+        assert!(!super::should_linux_ctrl_click_through("ctrl", true, false, true, true));
+        assert!(!super::should_linux_ctrl_click_through("locked", true, false, true, true));
     }
 }

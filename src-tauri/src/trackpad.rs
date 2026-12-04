@@ -42,9 +42,20 @@ pub fn watch(app: AppHandle) {
         let mut bound_devices: i32 = -1;
         let mut last_wall = SystemTime::now();
         let mut last_hotplug_check = Instant::now();
+        let mut last_touch_at: Option<Instant> = None;
         let mut previous = Vec::new();
         let mut sample = [PadPoint::default(); 16];
         loop {
+            if crate::macos_window::is_display_sleeping() {
+                match recv.recv_timeout(Duration::from_millis(500)) {
+                    Ok(value) => {
+                        enabled = value;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
             let now = Instant::now();
             let wall_now = SystemTime::now();
             // Recover seamlessly after macOS sleep/wake (Instant pauses during sleep, SystemTime advances).
@@ -62,10 +73,11 @@ pub fn watch(app: AppHandle) {
 
             let wanted = enabled && !input_hook::trackpad_suspended();
             // Periodically detect Bluetooth/USB Magic Trackpad connect/disconnect while idle.
+            // Keep polling infrequent (20s) to minimize private `MTDeviceCreateList` IOKit churn (#161).
             if wanted
                 && active
                 && previous.is_empty()
-                && now.saturating_duration_since(last_hotplug_check) >= Duration::from_secs(4)
+                && now.saturating_duration_since(last_hotplug_check) >= Duration::from_secs(20)
             {
                 last_hotplug_check = now;
                 let current_devices = unsafe { kc_pad_device_count() };
@@ -99,6 +111,9 @@ pub fn watch(app: AppHandle) {
                 0
             };
             let frame = &sample[..count.min(sample.len())];
+            if !frame.is_empty() {
+                last_touch_at = Some(now);
+            }
             if previous.as_slice() != frame {
                 previous.clear();
                 previous.extend_from_slice(frame);
@@ -106,11 +121,24 @@ pub fn watch(app: AppHandle) {
                     points: previous.clone(),
                 };
                 crate::obs::broadcast_input(&event);
-                let _ = app.emit("kuro-input", event);
+                if crate::is_live_window_open() {
+                    let _ = app.emit_to("main", "kuro-input", event.clone());
+                    let _ = app.emit_to("live", "kuro-input", event);
+                } else {
+                    let _ = app.emit_to("main", "kuro-input", event);
+                }
             }
             if enabled {
                 let delay = if active {
-                    16
+                    if !previous.is_empty()
+                        || last_touch_at.is_some_and(|t| {
+                            now.saturating_duration_since(t) < Duration::from_secs(2)
+                        })
+                    {
+                        16
+                    } else {
+                        40
+                    }
                 } else if unavailable {
                     3000
                 } else {

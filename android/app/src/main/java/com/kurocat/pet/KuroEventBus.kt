@@ -17,6 +17,8 @@ interface KuroPetListener {
     fun onSettingsChanged() {}
     fun onOverlayStateChanged(running: Boolean) {}
     fun onPetVisibilityChanged(visible: Boolean) {}
+    fun onFishingStateChanged(state: KuroFishingState, source: String) {}
+    fun onOverlayFishingCommand(action: String, arg: String? = null) {}
 }
 
 object KuroEventBus {
@@ -25,6 +27,8 @@ object KuroEventBus {
 
     val overlayRunning = AtomicBoolean(false)
     val overlayHidden = AtomicBoolean(false)
+    val overlayFishingActive = AtomicBoolean(false)
+    val previewFishingActive = AtomicBoolean(false)
     val mainActivityResumed = AtomicBoolean(false)
     val accessibilityConnected = AtomicBoolean(false)
     val privacyActive = AtomicBoolean(false)
@@ -40,6 +44,9 @@ object KuroEventBus {
 
     fun isAnyPetVisible(): Boolean =
         (overlayRunning.get() && !overlayHidden.get()) || mainActivityResumed.get()
+
+    fun isAnyFishingActive(): Boolean =
+        overlayFishingActive.get() || previewFishingActive.get()
 
     private fun recomputeImeVisibility() {
         val next = systemImeVisible.get() || inAppImeVisible.get()
@@ -147,10 +154,23 @@ object KuroEventBus {
         overlayRunning.set(running)
         if (!running) {
             overlayHidden.set(false)
+            overlayFishingActive.set(false)
         }
         mainHandler.post {
             listeners.forEach { it.onOverlayStateChanged(running) }
         }
         notifyPetVisibility()
+    }
+
+    fun postFishingStateChanged(state: KuroFishingState, source: String) {
+        mainHandler.post {
+            listeners.forEach { it.onFishingStateChanged(state, source) }
+        }
+    }
+
+    fun postOverlayFishingCommand(action: String, arg: String? = null) {
+        mainHandler.post {
+            listeners.forEach { it.onOverlayFishingCommand(action, arg) }
+        }
     }
 }

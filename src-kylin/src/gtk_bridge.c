@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <gdk/gdk.h>
 #include <gdk/gdkkeysyms.h>
+#include <gio/gio.h>
 #include <gtk/gtk.h>
 #include <malloc.h>
 #include <pthread.h>
@@ -25,6 +26,8 @@ typedef void (*KuroTrayActionFn)(const char *item_id);
 enum {
     KURO_WIN_EVENT_FOCUS_OUT = 1,
     KURO_WIN_EVENT_CLOSE_REQUESTED = 2,
+    KURO_WIN_EVENT_DISPLAY_SLEEP = 3,
+    KURO_WIN_EVENT_DISPLAY_WAKE = 4,
 };
 
 enum {
@@ -101,6 +104,190 @@ static gboolean g_gtk_initialized = FALSE;
 static KuroWindowEventFn g_window_event_cb = NULL;
 static KuroTrayActionFn g_tray_action_cb = NULL;
 
+/* Async D-Bus session-lock & suspend monitor for 0-FPS display sleep freeze */
+static gboolean g_screensaver_active = FALSE;
+static gboolean g_system_sleeping = FALSE;
+static gboolean g_last_display_sleeping = FALSE;
+static GDBusConnection *g_session_bus = NULL;
+static GDBusConnection *g_system_bus = NULL;
+
+static void update_display_sleep_state(void) {
+    gboolean sleeping = (g_screensaver_active || g_system_sleeping) ? TRUE : FALSE;
+    if (sleeping == g_last_display_sleeping) {
+        return;
+    }
+    g_last_display_sleeping = sleeping;
+    if (g_window_event_cb) {
+        g_window_event_cb(
+            "main",
+            sleeping ? KURO_WIN_EVENT_DISPLAY_SLEEP : KURO_WIN_EVENT_DISPLAY_WAKE
+        );
+    }
+}
+
+static gboolean extract_first_bool_param(GVariant *params, gboolean *out) {
+    if (!params || !out) {
+        return FALSE;
+    }
+    if (!g_variant_is_container(params) || g_variant_n_children(params) < 1) {
+        return FALSE;
+    }
+    GVariant *child = g_variant_get_child_value(params, 0);
+    if (!child) {
+        return FALSE;
+    }
+    gboolean ok = FALSE;
+    if (g_variant_is_of_type(child, G_VARIANT_TYPE_BOOLEAN)) {
+        *out = g_variant_get_boolean(child);
+        ok = TRUE;
+    }
+    g_variant_unref(child);
+    return ok;
+}
+
+static void on_dbus_screensaver_active_changed(
+    GDBusConnection *connection,
+    const gchar *sender_name,
+    const gchar *object_path,
+    const gchar *interface_name,
+    const gchar *signal_name,
+    GVariant *parameters,
+    gpointer user_data
+) {
+    gboolean active = FALSE;
+    if (extract_first_bool_param(parameters, &active)) {
+        g_screensaver_active = active;
+        update_display_sleep_state();
+    }
+}
+
+static void on_dbus_ukui_lock(
+    GDBusConnection *connection,
+    const gchar *sender_name,
+    const gchar *object_path,
+    const gchar *interface_name,
+    const gchar *signal_name,
+    GVariant *parameters,
+    gpointer user_data
+) {
+    g_screensaver_active = TRUE;
+    update_display_sleep_state();
+}
+
+static void on_dbus_ukui_unlock(
+    GDBusConnection *connection,
+    const gchar *sender_name,
+    const gchar *object_path,
+    const gchar *interface_name,
+    const gchar *signal_name,
+    GVariant *parameters,
+    gpointer user_data
+) {
+    g_screensaver_active = FALSE;
+    update_display_sleep_state();
+}
+
+static void on_dbus_prepare_for_sleep(
+    GDBusConnection *connection,
+    const gchar *sender_name,
+    const gchar *object_path,
+    const gchar *interface_name,
+    const gchar *signal_name,
+    GVariant *parameters,
+    gpointer user_data
+) {
+    gboolean going_to_sleep = FALSE;
+    if (extract_first_bool_param(parameters, &going_to_sleep)) {
+        g_system_sleeping = going_to_sleep;
+        update_display_sleep_state();
+    }
+}
+
+static void on_session_bus_ready(GObject *source, GAsyncResult *res, gpointer user_data) {
+    GError *err = NULL;
+    GDBusConnection *bus = g_bus_get_finish(res, &err);
+    if (err) {
+        g_error_free(err);
+    }
+    if (!bus) {
+        return;
+    }
+    g_session_bus = bus;
+    const char *ifaces[4] = {
+        "org.ukui.ScreenSaver",
+        "org.freedesktop.ScreenSaver",
+        "org.gnome.ScreenSaver",
+        "org.mate.ScreenSaver",
+    };
+    for (int i = 0; i < 4; i++) {
+        g_dbus_connection_signal_subscribe(
+            bus,
+            NULL,
+            ifaces[i],
+            "ActiveChanged",
+            NULL,
+            NULL,
+            G_DBUS_SIGNAL_FLAGS_NONE,
+            on_dbus_screensaver_active_changed,
+            NULL,
+            NULL
+        );
+    }
+    g_dbus_connection_signal_subscribe(
+        bus,
+        NULL,
+        "org.ukui.ScreenSaver",
+        "lock",
+        NULL,
+        NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        on_dbus_ukui_lock,
+        NULL,
+        NULL
+    );
+    g_dbus_connection_signal_subscribe(
+        bus,
+        NULL,
+        "org.ukui.ScreenSaver",
+        "unlock",
+        NULL,
+        NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        on_dbus_ukui_unlock,
+        NULL,
+        NULL
+    );
+}
+
+static void on_system_bus_ready(GObject *source, GAsyncResult *res, gpointer user_data) {
+    GError *err = NULL;
+    GDBusConnection *bus = g_bus_get_finish(res, &err);
+    if (err) {
+        g_error_free(err);
+    }
+    if (!bus) {
+        return;
+    }
+    g_system_bus = bus;
+    g_dbus_connection_signal_subscribe(
+        bus,
+        "org.freedesktop.login1",
+        "org.freedesktop.login1.Manager",
+        "PrepareForSleep",
+        "/org/freedesktop/login1",
+        NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        on_dbus_prepare_for_sleep,
+        NULL,
+        NULL
+    );
+}
+
+static void start_display_sleep_watchers(void) {
+    g_bus_get(G_BUS_TYPE_SESSION, NULL, on_session_bus_ready, NULL);
+    g_bus_get(G_BUS_TYPE_SYSTEM, NULL, on_system_bus_ready, NULL);
+}
+
 /* =========================================================================
  * Thread dispatch helper
  * ========================================================================= */
@@ -137,6 +324,7 @@ int32_t kuro_gtk_init(KuroWindowEventFn win_cb, KuroTrayActionFn tray_cb) {
     if (ctx) {
         webkit_web_context_set_cache_model(ctx, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
     }
+    start_display_sleep_watchers();
     return 1;
 }
 
@@ -171,6 +359,14 @@ void kuro_gtk_run_main(void) {
 }
 
 void kuro_gtk_quit_main(void) {
+    if (g_session_bus) {
+        g_object_unref(g_session_bus);
+        g_session_bus = NULL;
+    }
+    if (g_system_bus) {
+        g_object_unref(g_system_bus);
+        g_system_bus = NULL;
+    }
     if (g_gtk_initialized) {
         gtk_main_quit();
     }
@@ -797,7 +993,7 @@ void kuro_win_set_always_on_top(void *raw, int32_t on_top) {
 void kuro_win_set_opacity(void *raw, double opacity) {
     KuroWindowHandle *h = (KuroWindowHandle *)raw;
     if (!h || !h->window) return;
-    if (opacity < 0.2) opacity = 0.2;
+    if (opacity < 0.10) opacity = 0.10;
     if (opacity > 1.0) opacity = 1.0;
     gtk_widget_set_opacity(h->window, opacity);
 }
@@ -894,6 +1090,27 @@ void kuro_win_begin_drag(void *raw) {
     gint rx = 0, ry = 0;
     gdk_device_get_position(pointer, NULL, &rx, &ry);
     gtk_window_begin_move_drag(GTK_WINDOW(h->window), 1, rx, ry, GDK_CURRENT_TIME);
+}
+
+int32_t kuro_get_pointer_button_mask(void) {
+    if (!g_gtk_initialized) return 0;
+    GdkDisplay *display = gdk_display_get_default();
+    if (!display) return 0;
+    GdkSeat *seat = gdk_display_get_default_seat(display);
+    if (!seat) return 0;
+    GdkDevice *pointer = gdk_seat_get_pointer(seat);
+    if (!pointer) return 0;
+    GdkScreen *screen = NULL;
+    gdk_device_get_position(pointer, &screen, NULL, NULL);
+    GdkWindow *root = screen ? gdk_screen_get_root_window(screen) : gdk_get_default_root_window();
+    if (!root) return 0;
+    GdkModifierType mask = 0;
+    gdk_window_get_device_position(root, pointer, NULL, NULL, &mask);
+    int32_t bits = 0;
+    if (mask & GDK_BUTTON1_MASK) bits |= 1;
+    if (mask & GDK_BUTTON2_MASK) bits |= 2;
+    if (mask & GDK_BUTTON3_MASK) bits |= 4;
+    return bits;
 }
 
 void kuro_win_set_input_region(void *raw, int32_t mode, const int32_t *rects_xywh, int32_t count) {

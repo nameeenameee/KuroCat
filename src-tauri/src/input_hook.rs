@@ -80,6 +80,7 @@ enum RawHookMsg {
 static HOOK_TX: OnceLock<mpsc::SyncSender<RawHookMsg>> = OnceLock::new();
 static KEY_EVENTS_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static ALT_HELD: AtomicBool = AtomicBool::new(false);
+static CTRL_HELD: AtomicBool = AtomicBool::new(false);
 static HOOKS_PAUSED: AtomicBool = AtomicBool::new(false);
 static PASSWORD_PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static EXPRESSION_HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -97,6 +98,235 @@ static WIN_PAUSE_HOTKEY_PACKED: AtomicU32 = AtomicU32::new(PAUSE_HOTKEY_UNSET);
 static PASSIVE_RAW_INPUT_REQUESTED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static RAW_MOUSE_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static WIN_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+#[cfg(windows)]
+static WIN_DISPLAY_SLEEPING: AtomicBool = AtomicBool::new(false);
+
+/// Tracks independent Windows display/session sleep signals (lock screen, monitor power off,
+/// and system suspend) so KuroCat freezes 2D/3D WebGL rendering to 0 FPS and trims WebView2
+/// working set whenever the screen is off or locked, and wakes cleanly on unlock/resume.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+struct WindowsDisplaySleepTracker {
+    session_locked: bool,
+    system_suspended: bool,
+    monitor_off: bool,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsDisplaySleepTracker {
+    const fn new() -> Self {
+        Self {
+            session_locked: false,
+            system_suspended: false,
+            monitor_off: false,
+        }
+    }
+
+    #[inline]
+    fn is_sleeping(&self) -> bool {
+        self.session_locked || self.system_suspended || self.monitor_off
+    }
+
+    fn apply_transition(&mut self, update: impl FnOnce(&mut Self)) -> Option<bool> {
+        let before = self.is_sleeping();
+        update(self);
+        let after = self.is_sleeping();
+        if after != before {
+            Some(after)
+        } else {
+            None
+        }
+    }
+
+    fn on_session_lock(&mut self) -> Option<bool> {
+        self.apply_transition(|s| s.session_locked = true)
+    }
+
+    fn on_session_unlock(&mut self) -> Option<bool> {
+        self.apply_transition(|s| {
+            s.session_locked = false;
+            s.monitor_off = false;
+        })
+    }
+
+    fn on_system_suspend(&mut self) -> Option<bool> {
+        self.apply_transition(|s| s.system_suspended = true)
+    }
+
+    fn on_system_resume(&mut self) -> Option<bool> {
+        self.apply_transition(|s| {
+            s.system_suspended = false;
+            s.monitor_off = false;
+        })
+    }
+
+    fn on_monitor_power(&mut self, off: bool) -> Option<bool> {
+        self.apply_transition(|s| s.monitor_off = off)
+    }
+}
+
+#[cfg(windows)]
+static WIN_DISPLAY_SLEEP_TRACKER: std::sync::Mutex<WindowsDisplaySleepTracker> =
+    std::sync::Mutex::new(WindowsDisplaySleepTracker::new());
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn is_windows_display_sleeping() -> bool {
+    WIN_DISPLAY_SLEEPING.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn notify_windows_display_sleep_transition(next: Option<bool>) {
+    let Some(sleeping) = next else {
+        return;
+    };
+    WIN_DISPLAY_SLEEPING.store(sleeping, Ordering::Release);
+    if let Some(app) = WIN_APP_HANDLE.get() {
+        let _ = app.emit_to("main", "kuro-display-sleep", sleeping);
+        if sleeping {
+            let app_c = app.clone();
+            let _ = std::thread::Builder::new()
+                .name("kuro-win-sleep-trim".to_string())
+                .spawn(move || {
+                    crate::trim_os_idle_memory(&app_c, true);
+                });
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static LINUX_DISPLAY_SLEEPING: AtomicBool = AtomicBool::new(false);
+
+/// Tracks independent Linux display/session sleep signals (`org.freedesktop.ScreenSaver`,
+/// `org.gnome.ScreenSaver`, `systemd-logind` `Lock`/`Unlock`/`LockedHint`, and `PrepareForSleep`)
+/// so KuroCat freezes 2D/3D WebGL rendering to 0 FPS, pauses hit-test polling, and trims
+/// WebKitGTK/glibc caches while locked or suspended, then wakes cleanly on unlock/resume.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+struct LinuxDisplaySleepTracker {
+    screensaver_active: bool,
+    logind_locked: bool,
+    system_suspended: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxDisplaySleepTracker {
+    const fn new() -> Self {
+        Self {
+            screensaver_active: false,
+            logind_locked: false,
+            system_suspended: false,
+        }
+    }
+
+    #[inline]
+    fn is_locked(&self) -> bool {
+        self.screensaver_active || self.logind_locked
+    }
+
+    #[inline]
+    fn is_sleeping(&self) -> bool {
+        self.is_locked() || self.system_suspended
+    }
+
+    fn apply_transition(&mut self, update: impl FnOnce(&mut Self)) -> Option<bool> {
+        let before = self.is_sleeping();
+        update(self);
+        let after = self.is_sleeping();
+        if after != before {
+            Some(after)
+        } else {
+            None
+        }
+    }
+
+    fn on_initial_locked(&mut self, locked: bool) -> Option<bool> {
+        self.apply_transition(|s| {
+            s.screensaver_active = locked;
+            s.logind_locked = locked;
+        })
+    }
+
+    fn on_screensaver_active(&mut self, active: bool) -> Option<bool> {
+        self.apply_transition(|s| {
+            if active {
+                s.screensaver_active = true;
+            } else {
+                s.screensaver_active = false;
+                s.logind_locked = false;
+            }
+        })
+    }
+
+    fn on_logind_lock(&mut self) -> Option<bool> {
+        self.apply_transition(|s| s.logind_locked = true)
+    }
+
+    fn on_logind_unlock(&mut self) -> Option<bool> {
+        self.apply_transition(|s| {
+            s.logind_locked = false;
+            s.screensaver_active = false;
+        })
+    }
+
+    fn on_logind_locked_hint(&mut self, locked: bool) -> Option<bool> {
+        self.apply_transition(|s| {
+            if locked {
+                s.logind_locked = true;
+            } else {
+                s.logind_locked = false;
+                s.screensaver_active = false;
+            }
+        })
+    }
+
+    fn on_prepare_for_sleep(&mut self, going_to_sleep: bool) -> Option<bool> {
+        self.apply_transition(|s| s.system_suspended = going_to_sleep)
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_DISPLAY_SLEEP_TRACKER: std::sync::Mutex<LinuxDisplaySleepTracker> =
+    std::sync::Mutex::new(LinuxDisplaySleepTracker::new());
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn is_linux_display_sleeping() -> bool {
+    LINUX_DISPLAY_SLEEPING.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_display_sleep_update(
+    update: impl FnOnce(&mut LinuxDisplaySleepTracker) -> Option<bool>,
+) {
+    let outcome = LINUX_DISPLAY_SLEEP_TRACKER.lock().ok().map(|mut guard| {
+        let next = update(&mut guard);
+        (guard.is_locked(), next)
+    });
+    let Some((locked_now, next)) = outcome else {
+        return;
+    };
+    linux_hook::set_session_locked_flag(locked_now);
+    let Some(sleeping) = next else {
+        return;
+    };
+    LINUX_DISPLAY_SLEEPING.store(sleeping, Ordering::Release);
+    if let Some(app) = LINUX_APP_HANDLE.get() {
+        let _ = app.emit_to("main", "kuro-display-sleep", sleeping);
+        if sleeping {
+            let app_c = app.clone();
+            let _ = std::thread::Builder::new()
+                .name("kuro-linux-sleep-trim".to_string())
+                .spawn(move || {
+                    crate::trim_os_idle_memory(&app_c, true);
+                });
+        }
+    }
+}
 
 #[cfg(windows)]
 #[inline]
@@ -203,6 +433,24 @@ pub fn set_passive_raw_input_mode(enabled: bool) {
     }
 }
 
+/// Returns the latest 32-bit `GetTickCount()` timestamp recorded by `WH_KEYBOARD_LL` on Windows
+/// (`0` if no keyboard hook event has been observed yet). Zero-cost atomic read (#185).
+#[cfg(windows)]
+pub fn last_windows_kb_hook_tick() -> u32 {
+    LAST_KB_HOOK_TICK.load(Ordering::Relaxed)
+}
+
+/// Requests an atomic `WH_KEYBOARD_LL` re-registration on Windows so KuroCat moves back to the
+/// head of the LIFO low-level keyboard hook chain when a heavy CAD app (e.g. AutoCAD 2020 + ARX
+/// plugins started *after* KuroCat) installs a swallowing hook ahead of ours (#185).
+#[cfg(windows)]
+pub fn request_windows_kb_rehook() {
+    if HOOKS_PAUSED.load(Ordering::SeqCst) {
+        return;
+    }
+    post_windows_thread_msg(&WIN_HOOK_TID, WM_KURO_REHOOK_KB, 0, 0);
+}
+
 #[cfg(target_os = "macos")]
 pub fn trackpad_suspended() -> bool {
     HOOKS_PAUSED.load(Ordering::Relaxed) || PASSWORD_PRIVACY_ACTIVE.load(Ordering::Relaxed)
@@ -281,6 +529,7 @@ static PEN_EPOCH: OnceLock<Instant> = OnceLock::new();
 static PEN_LAST_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_LAST_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static FOCUS_TRIGGER_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_MOUSE_EMIT_MS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn monotonic_ms() -> u64 {
@@ -298,6 +547,17 @@ pub(crate) fn record_focus_trigger_input() {
 /// moving the cursor/reading, yet react instantly the moment they click or press Tab/type.
 pub fn has_recent_key_or_click(window_ms: u64) -> bool {
     let ts = FOCUS_TRIGGER_INPUT_MS.load(Ordering::Relaxed);
+    if ts == 0 {
+        return false;
+    }
+    monotonic_ms().saturating_sub(ts) <= window_ms
+}
+
+/// Returns `true` when the global input hook has emitted a `MouseMove` event within `window_ms`.
+/// Used by `start_hit_test_loop` to avoid redundant off-pet `kuro-cursor` WebView IPC while
+/// `kuro-input` (`MouseMove`) is already driving screen-mode eye gaze (#161).
+pub fn has_recent_global_mouse_emit(window_ms: u64) -> bool {
+    let ts = GLOBAL_MOUSE_EMIT_MS.load(Ordering::Relaxed);
     if ts == 0 {
         return false;
     }
@@ -424,6 +684,10 @@ fn is_alt_vk(vk: u32) -> bool {
     matches!(vk, 0x12 | 0xA4 | 0xA5)
 }
 
+fn is_ctrl_vk(vk: u32) -> bool {
+    matches!(vk, 0x11 | 0xA2 | 0xA3)
+}
+
 fn resolve_expression_hotkey(vk: u32) -> Option<&'static str> {
     match vk {
         0x31 | 0x61 => Some("happy"), // 1 / Num1
@@ -547,10 +811,35 @@ pub fn is_alt_pressed() -> bool {
     ALT_HELD.load(Ordering::Relaxed)
 }
 
+pub fn is_ctrl_pressed() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+        let async_down = unsafe { (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 };
+        if async_down {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if macos_hook::is_ctrl_pressed() {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if linux_hook::is_ctrl_pressed() {
+            return true;
+        }
+    }
+    CTRL_HELD.load(Ordering::Relaxed)
+}
+
 pub fn set_hooks_paused(paused: bool) {
     HOOKS_PAUSED.store(paused, Ordering::SeqCst);
     if paused {
         ALT_HELD.store(false, Ordering::Relaxed);
+        CTRL_HELD.store(false, Ordering::Relaxed);
         #[cfg(windows)]
         WIN_HOOK_LEFT_DOWN.store(false, Ordering::Release);
     }
@@ -784,6 +1073,10 @@ pub fn linux_evdev_to_vk(code: u16) -> Option<u32> {
 pub fn start_global_hooks(app: AppHandle) {
     let (tx, rx) = mpsc::sync_channel::<RawHookMsg>(512);
     let _ = HOOK_TX.set(tx);
+    #[cfg(windows)]
+    let _ = WIN_APP_HANDLE.set(app.clone());
+    #[cfg(target_os = "linux")]
+    let _ = LINUX_APP_HANDLE.set(app.clone());
     #[cfg(target_os = "macos")]
     let app_for_mac = app.clone();
 
@@ -829,8 +1122,18 @@ pub fn start_global_hooks(app: AppHandle) {
         };
 
         let emit_input = |app: &AppHandle, ev: InputEvent| {
+            if matches!(ev, InputEvent::MouseMove { .. }) {
+                GLOBAL_MOUSE_EMIT_MS.store(monotonic_ms(), Ordering::Relaxed);
+            }
             crate::obs::broadcast_input(&ev);
-            let _ = app.emit("kuro-input", ev);
+            // Target `"main"` (and `"live"` only when Live Capture is open) instead of broadcasting
+            // to hidden auxiliary WebViews like `"menu"`, cutting macOS WKWebView IPC churn (#161).
+            if crate::is_live_window_open() {
+                let _ = app.emit_to("main", "kuro-input", ev.clone());
+                let _ = app.emit_to("live", "kuro-input", ev);
+            } else {
+                let _ = app.emit_to("main", "kuro-input", ev);
+            }
         };
 
         let release_all_held =
@@ -858,6 +1161,8 @@ pub fn start_global_hooks(app: AppHandle) {
                         );
                     }
                 }
+                ALT_HELD.store(false, Ordering::Relaxed);
+                CTRL_HELD.store(false, Ordering::Relaxed);
             };
 
         #[cfg(windows)]
@@ -915,8 +1220,19 @@ pub fn start_global_hooks(app: AppHandle) {
                         unsafe { (GetAsyncKeyState(os_vk) as u16 & 0x8000) != 0 };
                     if !physically_down {
                         dedup.logical_pressed[vk] = false;
-                        if is_alt_vk(vk as u32) {
+                        if is_alt_vk(vk as u32)
+                            && !(dedup.logical_pressed[0x12]
+                                || dedup.logical_pressed[0xA4]
+                                || dedup.logical_pressed[0xA5])
+                        {
                             ALT_HELD.store(false, Ordering::Relaxed);
+                        }
+                        if is_ctrl_vk(vk as u32)
+                            && !(dedup.logical_pressed[0x11]
+                                || dedup.logical_pressed[0xA2]
+                                || dedup.logical_pressed[0xA3])
+                        {
+                            CTRL_HELD.store(false, Ordering::Relaxed);
                         }
                         emit_input(
                             app,
@@ -931,6 +1247,14 @@ pub fn start_global_hooks(app: AppHandle) {
 
         loop {
             let mouse_min_gap = if crate::game_detect::is_heavy_gpu_app_active() {
+                if cfg!(target_os = "macos") {
+                    Duration::from_millis(66)
+                } else {
+                    Duration::from_millis(50)
+                }
+            } else if cfg!(target_os = "macos") {
+                // Spring-smoothed eye gaze & desk mouse motion look identical at 20 Hz while
+                // cutting macOS WKWebView evaluateJavaScript IPC churn by ~35% (#161).
                 Duration::from_millis(50)
             } else {
                 Duration::from_millis(33)
@@ -1023,6 +1347,9 @@ pub fn start_global_hooks(app: AppHandle) {
                         if is_alt_vk(vk) {
                             ALT_HELD.store(true, Ordering::Relaxed);
                         }
+                        if is_ctrl_vk(vk) {
+                            CTRL_HELD.store(true, Ordering::Relaxed);
+                        }
                         if PASSWORD_PRIVACY_ACTIVE.load(Ordering::Relaxed) {
                             // Zero password keystrokes leave Rust — only emit a content-less privacy pulse!
                             if let Some(repeat) = dedup.on_key_down(vk, source, Instant::now()) {
@@ -1080,6 +1407,13 @@ pub fn start_global_hooks(app: AppHandle) {
                             {
                                 ALT_HELD.store(false, Ordering::Relaxed);
                             }
+                            if is_ctrl_vk(vk)
+                                && !(dedup.logical_pressed[0x11]
+                                    || dedup.logical_pressed[0xA2]
+                                    || dedup.logical_pressed[0xA3])
+                            {
+                                CTRL_HELD.store(false, Ordering::Relaxed);
+                            }
                             continue;
                         }
                         if idx < suppressed_hotkey_vks.len() && suppressed_hotkey_vks[idx] {
@@ -1094,6 +1428,13 @@ pub fn start_global_hooks(app: AppHandle) {
                                 || dedup.logical_pressed[0xA5])
                         {
                             ALT_HELD.store(false, Ordering::Relaxed);
+                        }
+                        if is_ctrl_vk(vk)
+                            && !(dedup.logical_pressed[0x11]
+                                || dedup.logical_pressed[0xA2]
+                                || dedup.logical_pressed[0xA3])
+                        {
+                            CTRL_HELD.store(false, Ordering::Relaxed);
                         }
                         if emitted {
                             emit_input(&app, InputEvent::KeyUp { vk, scan });
@@ -1198,7 +1539,8 @@ pub fn start_global_hooks(app: AppHandle) {
             }
             #[cfg(target_os = "macos")]
             {
-                let secure_now = macos_hook::is_secure_event_input_enabled();
+                let secure_now = macos_hook::is_secure_event_input_enabled()
+                    || crate::macos_window::is_display_sleeping();
                 let wake_now = macos_hook::wake_gen();
                 if (secure_now && !mac_was_secure) || wake_now != mac_last_wake_gen {
                     release_all_held(&app, &mut dedup, &mut mouse_down);
@@ -1225,12 +1567,13 @@ pub fn start_global_hooks(app: AppHandle) {
             #[cfg(target_os = "linux")]
             {
                 let _ = &mut last_reconcile;
-                let locked_now = linux_hook::is_session_locked();
+                let sleeping_now =
+                    linux_hook::is_session_locked() || is_linux_display_sleeping();
                 let wake_now = linux_hook::wake_gen();
-                if (locked_now && !linux_was_locked) || wake_now != linux_last_wake_gen {
+                if (sleeping_now && !linux_was_locked) || wake_now != linux_last_wake_gen {
                     release_all_held(&app, &mut dedup, &mut mouse_down);
                 }
-                linux_was_locked = locked_now;
+                linux_was_locked = sleeping_now;
                 linux_last_wake_gen = wake_now;
             }
             #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
@@ -1295,7 +1638,23 @@ fn normalize_screen_point(x: i32, y: i32) -> (f64, f64) {
 
 #[cfg(target_os = "macos")]
 fn normalize_screen_point(x: i32, y: i32) -> (f64, f64) {
-    let (w, h) = macos_hook::main_display_size();
+    use std::cell::Cell;
+
+    thread_local! {
+        static CACHE: Cell<(Instant, f64, f64)> =
+            Cell::new((Instant::now() - Duration::from_secs(10), 1440.0, 900.0));
+    }
+
+    let (w, h) = CACHE.with(|c| {
+        let (ts, cw, ch) = c.get();
+        if ts.elapsed() >= Duration::from_secs(2) {
+            let (nw, nh) = macos_hook::main_display_size();
+            c.set((Instant::now(), nw, nh));
+            (nw, nh)
+        } else {
+            (cw, ch)
+        }
+    });
     let nx = (x as f64 / w.max(1.0)).clamp(0.0, 1.0);
     let ny = (y as f64 / h.max(1.0)).clamp(0.0, 1.0);
     (nx, ny)
@@ -1782,13 +2141,35 @@ pub(crate) fn map_raw_keyboard_event(
     Some((mapped_vk, make_code as u32, is_down))
 }
 
+/// `GUID_CONSOLE_DISPLAY_STATE` (`{6FE69556-704A-47A0-8F24-C28D936FDA47}`, Win8/10/11)
+/// in little-endian Win32 GUID layout: `Data[0] == 0` when display is off, `1` on, `2` dim.
+#[cfg(any(windows, test))]
+const GUID_CONSOLE_DISPLAY_STATE: [u8; 16] = [
+    0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47, 0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47,
+];
+
+/// `GUID_MONITOR_POWER_ON` (`{02731015-4510-4526-99E6-E5A17EBD1AEA}`, Vista / Win7 SP1 / Win8)
+/// in little-endian Win32 GUID layout: `Data[0] == 0` when monitor is off, `1` when on.
+#[cfg(any(windows, test))]
+const GUID_MONITOR_POWER_ON: [u8; 16] = [
+    0x15, 0x10, 0x73, 0x02, 0x10, 0x45, 0x26, 0x45, 0x99, 0xE6, 0xE5, 0xA1, 0x7E, 0xBD, 0x1A, 0xEA,
+];
+
+#[cfg(any(windows, test))]
+#[inline]
+fn is_display_power_setting_guid(guid: &[u8; 16]) -> bool {
+    *guid == GUID_CONSOLE_DISPLAY_STATE || *guid == GUID_MONITOR_POWER_ON
+}
+
 #[cfg(windows)]
 mod win_raw_input {
     use super::{
-        is_windows_pen_extra_info, post_windows_thread_msg, record_pen_input,
+        is_display_power_setting_guid, is_windows_pen_extra_info,
+        notify_windows_display_sleep_transition, post_windows_thread_msg, record_pen_input,
         record_regular_mouse_input, win_nonzero_tick32, win_tick_count_u32, RawHookMsg,
         HOOKS_PAUSED, HOOK_TX, LAST_HOOK_MOUSE_MS, LAST_HOOK_MOUSE_X, LAST_HOOK_MOUSE_Y,
-        LAST_MS_HOOK_TICK, WIN_HOOK_LEFT_DOWN, WIN_HOOK_TID, WM_KURO_REHOOK_KB,
+        LAST_MS_HOOK_TICK, WIN_DISPLAY_SLEEP_TRACKER, WIN_HOOK_LEFT_DOWN, WIN_HOOK_TID,
+        WM_KURO_REHOOK_KB,
     };
     use std::cell::Cell;
     use std::ffi::c_void;
@@ -1799,12 +2180,20 @@ mod win_raw_input {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, GetCursorPos, GetSystemMetrics, KillTimer, SetTimer,
-        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND,
-        RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-        RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
-        RI_MOUSE_WHEEL, SM_SWAPBUTTON, WM_INPUT, WM_POWERBROADCAST, WM_TIMER,
-        WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
+        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+        PBT_POWERSETTINGCHANGE, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+        RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
+        RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SM_SWAPBUTTON, WM_INPUT, WM_POWERBROADCAST,
+        WM_TIMER, WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
+        WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
+
+    #[repr(C)]
+    struct PowerBroadcastSetting {
+        power_setting: [u8; 16],
+        data_length: u32,
+        data: [u8; 1],
+    }
 
     pub(super) const TIMER_ID_LIFECYCLE_REHOOK: usize = 0x4B52; // 'KR'
     const LIFECYCLE_REHOOK_DEBOUNCE_MS: u32 = 800;
@@ -2122,23 +2511,58 @@ mod win_raw_input {
             }
         } else if msg == WM_POWERBROADCAST {
             let event = wparam as u32;
-            if matches!(
+            if event == PBT_APMSUSPEND {
+                if let Ok(mut guard) = WIN_DISPLAY_SLEEP_TRACKER.lock() {
+                    let next = guard.on_system_suspend();
+                    drop(guard);
+                    notify_windows_display_sleep_transition(next);
+                }
+            } else if matches!(
                 event,
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
             ) {
+                if let Ok(mut guard) = WIN_DISPLAY_SLEEP_TRACKER.lock() {
+                    let next = guard.on_system_resume();
+                    drop(guard);
+                    notify_windows_display_sleep_transition(next);
+                }
                 let _ = SetTimer(
                     hwnd,
                     TIMER_ID_LIFECYCLE_REHOOK,
                     LIFECYCLE_REHOOK_DEBOUNCE_MS,
                     None,
                 );
+            } else if event == PBT_POWERSETTINGCHANGE && lparam != 0 {
+                let pbs = &*(lparam as *const PowerBroadcastSetting);
+                if is_display_power_setting_guid(&pbs.power_setting) && pbs.data_length >= 1 {
+                    let monitor_off = pbs.data[0] == 0;
+                    if let Ok(mut guard) = WIN_DISPLAY_SLEEP_TRACKER.lock() {
+                        let next = guard.on_monitor_power(monitor_off);
+                        drop(guard);
+                        notify_windows_display_sleep_transition(next);
+                    }
+                }
             }
         } else if msg == WM_WTSSESSION_CHANGE {
             let event = wparam as u32;
             if matches!(
                 event,
+                WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT
+            ) {
+                if let Ok(mut guard) = WIN_DISPLAY_SLEEP_TRACKER.lock() {
+                    let next = guard.on_session_lock();
+                    drop(guard);
+                    notify_windows_display_sleep_transition(next);
+                }
+            } else if matches!(
+                event,
                 WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
             ) {
+                if let Ok(mut guard) = WIN_DISPLAY_SLEEP_TRACKER.lock() {
+                    let next = guard.on_session_unlock();
+                    drop(guard);
+                    notify_windows_display_sleep_transition(next);
+                }
                 let _ = SetTimer(
                     hwnd,
                     TIMER_ID_LIFECYCLE_REHOOK,
@@ -2455,15 +2879,18 @@ fn run_windows_hook_loop() {
                     let plan = plan_windows_capture_mode(false, want_passive, raw_ready);
 
                     if plan.use_kb_hook {
-                        if !kb_hook.is_null() {
-                            UnhookWindowsHookEx(kb_hook);
-                        }
-                        kb_hook =
+                        // Install the fresh WH_KEYBOARD_LL at the head of Windows' LIFO hook chain
+                        // BEFORE removing the old handle so zero keystrokes are lost in flight and
+                        // a transient failure never leaves us unhooked (#185).
+                        let fresh_kb =
                             SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
-                        KB_HOOK_INSTALLED_MS.store(
-                            if kb_hook.is_null() { 0 } else { monotonic_ms() },
-                            Ordering::Relaxed,
-                        );
+                        if !fresh_kb.is_null() {
+                            if !kb_hook.is_null() {
+                                UnhookWindowsHookEx(kb_hook);
+                            }
+                            kb_hook = fresh_kb;
+                            KB_HOOK_INSTALLED_MS.store(monotonic_ms(), Ordering::Relaxed);
+                        }
                     }
 
                     // On OS power/session resume (wParam == 1), also refresh WH_MOUSE_LL if active.
@@ -2519,10 +2946,19 @@ fn run_windows_raw_mouse_and_lifecycle_loop() {
 
     type WtsRegisterSessionNotificationFn = unsafe extern "system" fn(HWND, u32) -> BOOL;
     type WtsUnRegisterSessionNotificationFn = unsafe extern "system" fn(HWND) -> BOOL;
+    type RegisterPowerSettingNotificationFn =
+        unsafe extern "system" fn(HWND, *const [u8; 16], u32) -> *mut std::ffi::c_void;
+    type UnregisterPowerSettingNotificationFn =
+        unsafe extern "system" fn(*mut std::ffi::c_void) -> BOOL;
     const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+    const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
     const WTSAPI32_DLL: [u16; 13] = [
         b'w' as u16, b't' as u16, b's' as u16, b'a' as u16, b'p' as u16, b'i' as u16, b'3' as u16,
         b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    const USER32_DLL: [u16; 11] = [
+        b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16, b'2' as u16, b'.' as u16,
+        b'd' as u16, b'l' as u16, b'l' as u16, 0,
     ];
 
     unsafe {
@@ -2574,6 +3010,8 @@ fn run_windows_raw_mouse_and_lifecycle_loop() {
         let mut h_wts: HMODULE = std::ptr::null_mut();
         let mut wts_unregister: Option<WtsUnRegisterSessionNotificationFn> = None;
         let mut wts_registered = false;
+        let mut power_notify_handle: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut power_unregister: Option<UnregisterPowerSettingNotificationFn> = None;
         if !lifecycle_hwnd.is_null() {
             h_wts = LoadLibraryW(WTSAPI32_DLL.as_ptr());
             if !h_wts.is_null() {
@@ -2588,6 +3026,41 @@ fn run_windows_raw_mouse_and_lifecycle_loop() {
                     if register_fn(lifecycle_hwnd, NOTIFY_FOR_THIS_SESSION) != 0 {
                         wts_registered = true;
                         wts_unregister = Some(unregister_fn);
+                    }
+                }
+            }
+            let h_user32 = GetModuleHandleW(USER32_DLL.as_ptr());
+            if !h_user32.is_null() {
+                if let (Some(reg_pow), Some(unreg_pow)) = (
+                    GetProcAddress(h_user32, b"RegisterPowerSettingNotification\0".as_ptr()),
+                    GetProcAddress(h_user32, b"UnregisterPowerSettingNotification\0".as_ptr()),
+                ) {
+                    let reg_fn: RegisterPowerSettingNotificationFn =
+                        std::mem::transmute(reg_pow as *const std::ffi::c_void);
+                    let unreg_fn: UnregisterPowerSettingNotificationFn =
+                        std::mem::transmute(unreg_pow as *const std::ffi::c_void);
+                    // Win7 SP1/Vista uses GUID_MONITOR_POWER_ON; Win8/10/11 uses
+                    // GUID_CONSOLE_DISPLAY_STATE (falling back to GUID_MONITOR_POWER_ON if null).
+                    let primary_guid = if crate::win_needs_win7_ulw() {
+                        &GUID_MONITOR_POWER_ON
+                    } else {
+                        &GUID_CONSOLE_DISPLAY_STATE
+                    };
+                    let mut h_reg = reg_fn(
+                        lifecycle_hwnd,
+                        primary_guid,
+                        DEVICE_NOTIFY_WINDOW_HANDLE,
+                    );
+                    if h_reg.is_null() && primary_guid == &GUID_CONSOLE_DISPLAY_STATE {
+                        h_reg = reg_fn(
+                            lifecycle_hwnd,
+                            &GUID_MONITOR_POWER_ON,
+                            DEVICE_NOTIFY_WINDOW_HANDLE,
+                        );
+                    }
+                    if !h_reg.is_null() {
+                        power_notify_handle = h_reg;
+                        power_unregister = Some(unreg_fn);
                     }
                 }
             }
@@ -2659,6 +3132,11 @@ fn run_windows_raw_mouse_and_lifecycle_loop() {
         RAW_MOUSE_READY.store(false, Ordering::SeqCst);
         if !lifecycle_hwnd.is_null() {
             let _ = KillTimer(lifecycle_hwnd, win_raw_input::TIMER_ID_LIFECYCLE_REHOOK);
+            if !power_notify_handle.is_null() {
+                if let Some(unreg_pow) = power_unregister {
+                    let _ = unreg_pow(power_notify_handle);
+                }
+            }
             if wts_registered {
                 if let Some(unreg) = wts_unregister {
                     let _ = unreg(lifecycle_hwnd);
@@ -2993,6 +3471,7 @@ pub mod macos_hook {
     const K_HID_PAGE_KEYBOARD_OR_KEYPAD: u32 = 0x07;
 
     // CGEventFlags modifier masks
+    const FLAG_CONTROL: u64 = 0x00040000;
     const FLAG_OPTION: u64 = 0x00080000;
 
     type CGEventTapCallBack = extern "C" fn(
@@ -3029,6 +3508,7 @@ pub mod macos_hook {
         fn CGRequestListenEventAccess() -> bool;
         fn CGEventSourceFlagsState(state_id: i32) -> u64;
         fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+        fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
         fn CGEventTapCreate(
             tap: u32,
             place: u32,
@@ -3485,7 +3965,7 @@ pub mod macos_hook {
     }
 
     pub fn cursor_pos_points() -> Option<(f64, f64)> {
-        unsafe {
+        objc2::rc::autoreleasepool(|_| unsafe {
             let ev = CGEventCreate(std::ptr::null());
             if ev.is_null() {
                 return None;
@@ -3493,7 +3973,7 @@ pub mod macos_hook {
             let pt = CGEventGetLocation(ev);
             CFRelease(ev as *const c_void);
             Some((pt.x, pt.y))
-        }
+        })
     }
 
     const MACOS_BUNDLE_ID: &str = "com.kurocat.pet";
@@ -4142,13 +4622,35 @@ pub mod macos_hook {
     // kCGEventSourceStateCombinedSessionState = 0; works without Accessibility / Input Monitoring
     // permissions so macOS users can always hold Option or drag the pet reliably.
     const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+    const K_CG_ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
     const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
     const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
     const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 
+    /// Zero-allocation CoreGraphics idle time since the last keyboard/mouse/scroll/trackpad event
+    /// across the combined session (works without Accessibility or Input Monitoring permissions).
+    pub fn seconds_since_last_input() -> f64 {
+        let secs = unsafe {
+            CGEventSourceSecondsSinceLastEventType(
+                K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                K_CG_ANY_INPUT_EVENT_TYPE,
+            )
+        };
+        if secs.is_finite() && secs >= 0.0 {
+            secs
+        } else {
+            0.0
+        }
+    }
+
     pub fn is_alt_pressed() -> bool {
         let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
         (flags & FLAG_OPTION) != 0
+    }
+
+    pub fn is_ctrl_pressed() -> bool {
+        let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
+        (flags & FLAG_CONTROL) != 0
     }
 
     pub fn is_left_mouse_down() -> bool {
@@ -4156,6 +4658,15 @@ pub mod macos_hook {
             CGEventSourceButtonState(
                 K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
                 K_CG_MOUSE_BUTTON_LEFT,
+            )
+        }
+    }
+
+    pub fn is_middle_mouse_down() -> bool {
+        unsafe {
+            CGEventSourceButtonState(
+                K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                K_CG_MOUSE_BUTTON_CENTER,
             )
         }
     }
@@ -4675,6 +5186,7 @@ pub mod linux_hook {
     const RTLD_LOCAL: c_int = 0x00000;
     const X_RECORD_ALL_CLIENTS: c_ulong = 3;
     const X_RECORD_FROM_SERVER: c_int = 0;
+    const CONTROL_MASK: c_uint = 1 << 2; // Control key in X11 modifier mask
     const MOD1_MASK: c_uint = 1 << 3; // Alt key in X11 modifier mask
 
     #[link(name = "dl")]
@@ -4818,6 +5330,7 @@ pub mod linux_hook {
     static LAST_CURSOR_Y: AtomicI32 = AtomicI32::new(0);
     static HAS_CURSOR: AtomicBool = AtomicBool::new(false);
     static X11_ALT_HELD: AtomicBool = AtomicBool::new(false);
+    static X11_CTRL_HELD: AtomicBool = AtomicBool::new(false);
     static EVDEV_ACTIVE: AtomicBool = AtomicBool::new(false);
     static WAYLAND_NEEDS_INPUT_GROUP: AtomicBool = AtomicBool::new(false);
     static HAS_X11_RAW: AtomicBool = AtomicBool::new(false);
@@ -5043,10 +5556,12 @@ pub mod linux_hook {
         static QUERY_CONN: RefCell<Option<Option<X11QueryConn>>> = const { RefCell::new(None) };
     }
 
-    /// Queries X11 root pointer coordinates and live left-mouse-button state (`Button1Mask`).
-    /// Returns `None` on pure Wayland sessions where X11 display connection is unavailable.
-    pub fn query_pointer_state() -> Option<(i32, i32, bool)> {
+    /// Queries X11 root pointer coordinates and live left/middle mouse button states
+    /// (`Button1Mask` and `Button2Mask`). Returns `None` on pure Wayland sessions where
+    /// an X11 display connection is unavailable.
+    pub fn query_pointer_buttons() -> Option<(i32, i32, bool, bool)> {
         const BUTTON1_MASK: c_uint = 1 << 8;
+        const BUTTON2_MASK: c_uint = 1 << 9;
         if let Some(api) = x11_api() {
             return QUERY_CONN.with(|cell| {
                 let mut borrow = cell.borrow_mut();
@@ -5113,18 +5628,30 @@ pub mod linux_hook {
                         if should_store {
                             if !evdev_active {
                                 X11_ALT_HELD.store((mask & MOD1_MASK) != 0, Ordering::Relaxed);
+                                X11_CTRL_HELD.store((mask & CONTROL_MASK) != 0, Ordering::Relaxed);
                             }
                             LAST_CURSOR_X.store(eff_x, Ordering::Relaxed);
                             LAST_CURSOR_Y.store(eff_y, Ordering::Relaxed);
                             HAS_CURSOR.store(true, Ordering::Relaxed);
                         }
-                        return Some((eff_x, eff_y, (mask & BUTTON1_MASK) != 0));
+                        return Some((
+                            eff_x,
+                            eff_y,
+                            (mask & BUTTON1_MASK) != 0,
+                            (mask & BUTTON2_MASK) != 0,
+                        ));
                     }
                 }
                 None
             });
         }
         None
+    }
+
+    /// Queries X11 root pointer coordinates and live left-mouse-button state (`Button1Mask`).
+    /// Returns `None` on pure Wayland sessions where X11 display connection is unavailable.
+    pub fn query_pointer_state() -> Option<(i32, i32, bool)> {
+        query_pointer_buttons().map(|(x, y, left, _)| (x, y, left))
     }
 
     /// Active X11 window metadata queried read-only via the already-`dlopen`ed `libX11.so.6`.
@@ -5386,6 +5913,14 @@ pub mod linux_hook {
         }
     }
 
+    pub fn is_ctrl_pressed() -> bool {
+        if EVDEV_ACTIVE.load(Ordering::Relaxed) {
+            super::CTRL_HELD.load(Ordering::Relaxed)
+        } else {
+            X11_CTRL_HELD.load(Ordering::Relaxed) || super::CTRL_HELD.load(Ordering::Relaxed)
+        }
+    }
+
     unsafe extern "C" fn record_callback(
         _closure: *mut c_void,
         intercept: *mut XRecordInterceptData,
@@ -5488,6 +6023,8 @@ pub mod linux_hook {
                             LAST_HOOK_MOTION_MS.store(mono_ms(), Ordering::Relaxed);
                             X11_ALT_HELD
                                 .store((state & (MOD1_MASK as u16)) != 0, Ordering::Relaxed);
+                            X11_CTRL_HELD
+                                .store((state & (CONTROL_MASK as u16)) != 0, Ordering::Relaxed);
                             let _ = tx.try_send(RawHookMsg::MouseMove { x, y });
                         }
                         _ => {}
@@ -5607,6 +6144,10 @@ pub mod linux_hook {
 
     pub(super) fn is_session_locked() -> bool {
         LINUX_SESSION_LOCKED.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_session_locked_flag(locked: bool) {
+        LINUX_SESSION_LOCKED.store(locked, Ordering::Relaxed);
     }
 
     pub(super) fn wake_gen() -> u64 {
@@ -5840,7 +6381,9 @@ pub mod linux_hook {
                     if !c0.is_null() {
                         if (api.var_is_type)(c0, b"b\0".as_ptr() as *const c_char) != 0 {
                             let active = (api.var_get_bool)(c0) != 0;
-                            LINUX_SESSION_LOCKED.store(active, Ordering::Relaxed);
+                            super::apply_linux_display_sleep_update(|tr| {
+                                tr.on_screensaver_active(active)
+                            });
                         }
                         (api.var_unref)(c0);
                     }
@@ -5855,7 +6398,7 @@ pub mod linux_hook {
                     _parameters: *mut c_void,
                     _user_data: *mut c_void,
                 ) {
-                    LINUX_SESSION_LOCKED.store(true, Ordering::Relaxed);
+                    super::apply_linux_display_sleep_update(|tr| tr.on_logind_lock());
                 }
 
                 unsafe extern "C" fn on_logind_unlock(
@@ -5867,7 +6410,7 @@ pub mod linux_hook {
                     _parameters: *mut c_void,
                     _user_data: *mut c_void,
                 ) {
-                    LINUX_SESSION_LOCKED.store(false, Ordering::Relaxed);
+                    super::apply_linux_display_sleep_update(|tr| tr.on_logind_unlock());
                 }
 
                 unsafe extern "C" fn on_logind_props_changed(
@@ -5885,7 +6428,9 @@ pub mod linux_hook {
                     let api = &*(user_data as *const LockGioApi);
                     if let Some(ref spath) = api.logind_session_path {
                         if let Some(locked) = query_logind_locked_hint(api, conn, spath) {
-                            LINUX_SESSION_LOCKED.store(locked, Ordering::Relaxed);
+                            super::apply_linux_display_sleep_update(|tr| {
+                                tr.on_logind_locked_hint(locked)
+                            });
                         }
                     }
                 }
@@ -5910,6 +6455,9 @@ pub mod linux_hook {
                     if !c0.is_null() {
                         if (api.var_is_type)(c0, b"b\0".as_ptr() as *const c_char) != 0 {
                             let going_to_sleep = (api.var_get_bool)(c0) != 0;
+                            super::apply_linux_display_sleep_update(|tr| {
+                                tr.on_prepare_for_sleep(going_to_sleep)
+                            });
                             if !going_to_sleep {
                                 LINUX_WAKE_GEN.fetch_add(1, Ordering::Release);
                             }
@@ -6057,7 +6605,9 @@ pub mod linux_hook {
                         }
                     }
                 }
-                LINUX_SESSION_LOCKED.store(initially_locked, Ordering::Relaxed);
+                super::apply_linux_display_sleep_update(|tr| {
+                    tr.on_initial_locked(initially_locked)
+                });
 
                 let api_box = Box::into_raw(Box::new(api));
                 if !session_bus.is_null() {
@@ -7403,5 +7953,97 @@ mod tests {
         inp.now_tick32 = 250_000;
         assert!(wd.evaluate(inp));
         assert_eq!(wd.current_cooldown_ms(), 15_000);
+    }
+
+    #[test]
+    fn ctrl_and_alt_vk_classifiers_cover_generic_left_and_right_keys() {
+        assert!(is_ctrl_vk(0x11));
+        assert!(is_ctrl_vk(0xA2));
+        assert!(is_ctrl_vk(0xA3));
+        assert!(!is_ctrl_vk(0x12));
+        assert!(!is_ctrl_vk(0x41));
+
+        assert!(is_alt_vk(0x12));
+        assert!(is_alt_vk(0xA4));
+        assert!(is_alt_vk(0xA5));
+        assert!(!is_alt_vk(0x11));
+    }
+
+    #[test]
+    fn windows_display_sleep_tracker_handles_lock_monitor_off_and_suspend_transitions() {
+        let mut tr = WindowsDisplaySleepTracker::new();
+        assert!(!tr.is_sleeping());
+
+        // Lock screen triggers sleep once; monitor turning off while locked does not double-fire
+        assert_eq!(tr.on_session_lock(), Some(true));
+        assert!(tr.is_sleeping());
+        assert_eq!(tr.on_monitor_power(true), None);
+        assert!(tr.is_sleeping());
+
+        // Monitor wakes on lock screen (still locked -> stay sleeping)
+        assert_eq!(tr.on_monitor_power(false), None);
+        assert!(tr.is_sleeping());
+
+        // User unlocks -> wakes cleanly
+        assert_eq!(tr.on_session_unlock(), Some(false));
+        assert!(!tr.is_sleeping());
+
+        // Idle monitor timeout off -> sleeps; monitor back on -> wakes
+        assert_eq!(tr.on_monitor_power(true), Some(true));
+        assert_eq!(tr.on_monitor_power(false), Some(false));
+
+        // System suspend + resume cycle
+        assert_eq!(tr.on_system_suspend(), Some(true));
+        assert_eq!(tr.on_system_resume(), Some(false));
+        assert!(!tr.is_sleeping());
+    }
+
+    #[test]
+    fn windows_display_power_guid_accepts_win7_and_win10_guids() {
+        assert!(is_display_power_setting_guid(&GUID_CONSOLE_DISPLAY_STATE));
+        assert!(is_display_power_setting_guid(&GUID_MONITOR_POWER_ON));
+        assert!(!is_display_power_setting_guid(&[0u8; 16]));
+    }
+
+    #[test]
+    fn linux_display_sleep_tracker_handles_screensaver_logind_and_suspend() {
+        let mut tr = LinuxDisplaySleepTracker::new();
+        assert!(!tr.is_locked());
+        assert!(!tr.is_sleeping());
+
+        // Initial lock detection
+        assert_eq!(tr.on_initial_locked(false), None);
+        assert!(!tr.is_sleeping());
+
+        // Lock via GNOME/freedesktop ScreenSaver, then logind Lock & system suspend (no duplicate sleep emit)
+        assert_eq!(tr.on_screensaver_active(true), Some(true));
+        assert!(tr.is_locked());
+        assert!(tr.is_sleeping());
+        assert_eq!(tr.on_logind_lock(), None);
+        assert_eq!(tr.on_prepare_for_sleep(true), None);
+
+        // Resume directly onto lock screen -> stays sleeping & locked until unlock!
+        assert_eq!(tr.on_prepare_for_sleep(false), None);
+        assert!(tr.is_locked());
+        assert!(tr.is_sleeping());
+
+        // Unlock via ScreenSaver ActiveChanged(false) -> clears both lock flags & wakes cleanly
+        assert_eq!(tr.on_screensaver_active(false), Some(false));
+        assert!(!tr.is_locked());
+        assert!(!tr.is_sleeping());
+
+        // Suspend without lock screen -> sleeps on PrepareForSleep(true), wakes on PrepareForSleep(false)
+        assert_eq!(tr.on_prepare_for_sleep(true), Some(true));
+        assert!(!tr.is_locked());
+        assert!(tr.is_sleeping());
+        assert_eq!(tr.on_prepare_for_sleep(false), Some(false));
+        assert!(!tr.is_sleeping());
+
+        // Hyprlock / swaylock via logind LockedHint
+        assert_eq!(tr.on_logind_locked_hint(true), Some(true));
+        assert!(tr.is_locked());
+        assert_eq!(tr.on_logind_unlock(), Some(false));
+        assert!(!tr.is_locked());
+        assert!(!tr.is_sleeping());
     }
 }

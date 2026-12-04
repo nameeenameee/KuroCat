@@ -1,6 +1,18 @@
 import type { KuroCatEngine } from './catEngine';
 import type { CollarColorId, KuroCatEngine3D } from './catEngine3d';
 import { buildNameTagConfigForCat, type CatNameTagMap } from './catNameTag';
+import type { DesktopFishingController } from './fishingDesktop';
+import type { DesktopFishingController2D } from './fishingDesktop2d';
+import {
+  cloneFishingSnapshot,
+  loadFishingSnapshot,
+  recordTypingKeyOnSnapshot,
+  saveFishingSnapshot,
+  type DesktopFishingCallbacks,
+  type DesktopFishingLike,
+  type FishingPlayMode,
+  type FishingSnapshot,
+} from './fishingTypes';
 import { getActiveLocale, onLocaleLoaded, setActiveLocale } from './i18n';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
 import type { GamepadInputState } from './gamepadTypes';
@@ -15,11 +27,21 @@ import {
 import type { TreatFlavor, TreatStatusSnapshot } from './treatTypes';
 
 function normalizeTreatFlavor(raw: unknown): TreatFlavor {
-  return raw === 'chicken' || raw === 'salmon' || raw === 'bonito' ? raw : 'tuna';
+  if (
+    raw === 'chicken' ||
+    raw === 'salmon' ||
+    raw === 'lobster' ||
+    raw === 'bonito' ||
+    raw === 'tuna'
+  ) {
+    return raw;
+  }
+  return 'chicken';
 }
 
 type RenderMode = '2d' | '3d' | '3d-flat';
 type ToggleAutoMode = 'auto' | 'on' | 'off';
+type AndroidHostRole = 'preview' | 'overlay';
 
 interface AndroidSettingsPayload {
   catBreed?: string;
@@ -35,6 +57,7 @@ interface AndroidSettingsPayload {
   showKeyBubbles?: boolean;
   soundEnabled?: boolean;
   typingSoundEnabled?: boolean;
+  audioMuted?: boolean;
   privacyMode?: boolean;
   headphones?: boolean;
   tabletMode?: 'on' | 'off';
@@ -43,10 +66,17 @@ interface AndroidSettingsPayload {
   fpsCap?: number;
   showMouse?: boolean;
   treatFlavor?: TreatFlavor;
+  hostRole?: AndroidHostRole;
+  countTypingKeys?: boolean;
+  fishingState?: Partial<FishingSnapshot>;
 }
 
 const canvas = document.getElementById('pet-canvas') as HTMLCanvasElement;
 let canvas3d = document.getElementById('pet-canvas-3d') as HTMLCanvasElement;
+const fishingHudCanvasEl = document.getElementById('fishing-hud-canvas') as HTMLCanvasElement | null;
+const fishingTopBarEl = document.getElementById('fishing-top-bar') as HTMLElement | null;
+const fishingCrownChoiceEl = document.getElementById('fishing-crown-choice') as HTMLElement | null;
+
 let engine: KuroCatEngine | null = null;
 let loading2dPromise: Promise<KuroCatEngine | null> | null = null;
 let engine3d: KuroCatEngine3D | null = null;
@@ -58,6 +88,7 @@ let dispose2dTimer: number | null = null;
 let dispose3dTimer: number | null = null;
 let initialSettingsReceived = false;
 let memoryTrimmedOffscreen = false;
+let displaySleeping = false;
 
 const IDLE_2D_DISPOSE_MS = 12_000;
 const IDLE_3D_DISPOSE_MS = 8_000;
@@ -90,13 +121,31 @@ let currentShowMouse = true;
 let currentFpsCap = 0;
 let currentPrivacyMode = false;
 let currentShowBubbles = true;
-let currentTreatFlavor: TreatFlavor = 'tuna';
+let currentSoundEnabled = true;
+let currentAudioMuted = false;
+let currentHostRole: AndroidHostRole = 'preview';
+let currentCountTypingKeys = true;
+let currentTreatFlavor: TreatFlavor = 'chicken';
 let treatActive = false;
 let suppressTreatEndSync = false;
 let treatSessionId = 0;
+let lastTreatFedCount2d = 0;
+let lastTreatFedCount3d = 0;
 let previewPettingActive = false;
 let previewTouchStartedInTreat = false;
 let currentSkin = BUILTIN_WEB_CATS[0];
+
+// ---- 3D & 2D Sailboat Fishing State & Zero-Leak Controller Management ----
+let fishingSnapshot: FishingSnapshot = loadFishingSnapshot();
+let fishingController: DesktopFishingLike | null = null;
+let fishingControllerKind: '3d' | '2d' | null = null;
+let fishingControllerEngine: KuroCatEngine3D | KuroCatEngine | null = null;
+let fishingLoading3dPromise: Promise<DesktopFishingController | null> | null = null;
+let fishingLoading2dPromise: Promise<DesktopFishingController2D | null> | null = null;
+let fishingPendingStart = false;
+let fishingPersistTimer: number | null = null;
+let suppressFishingHostSync = false;
+let initialFishingSyncedFromHost = false;
 
 function shouldUseGamepadNow(): boolean {
   if (currentSkin.id === 'dafeiyu') return false;
@@ -140,6 +189,8 @@ interface KuroAndroidHostBridge {
   onTreatEnded?: () => void;
   onTreatEndedWithSession?: (sessionId: number) => void;
   onTreatSyncActive?: (active: boolean, sessionId: number) => void;
+  onFishingStateChanged?: (json: string) => void;
+  onFishingDragRequested?: () => void;
   onMemoryTrimHint?: () => void;
 }
 
@@ -184,6 +235,77 @@ function notifyHostTreatSyncActive(active: boolean, sessionId?: number): void {
   }
 }
 
+function notifyHostFishingState(snap: FishingSnapshot): void {
+  try {
+    const host = getAndroidHost();
+    if (!host || typeof host.onFishingStateChanged !== 'function') return;
+    host.onFishingStateChanged(JSON.stringify(snap));
+  } catch {
+    // optional host bridge
+  }
+}
+
+function syncFishingSnapshotToHost(immediate = false): void {
+  const payload = cloneFishingSnapshot(fishingSnapshot);
+  if (immediate) {
+    if (fishingPersistTimer !== null) {
+      window.clearTimeout(fishingPersistTimer);
+      fishingPersistTimer = null;
+    }
+    saveFishingSnapshot(payload);
+    notifyHostFishingState(payload);
+  } else if (fishingPersistTimer === null) {
+    fishingPersistTimer = window.setTimeout(() => {
+      fishingPersistTimer = null;
+      const latest = cloneFishingSnapshot(fishingSnapshot);
+      saveFishingSnapshot(latest);
+      notifyHostFishingState(latest);
+    }, 450);
+  }
+}
+
+function applyCrownVisibilityToEngines(): void {
+  const visible = Boolean(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  engine3d?.setCrownVisible(visible);
+  engine?.setCrownVisible(visible);
+}
+
+function mergeExternalFishingSnapshot(raw: Partial<FishingSnapshot> | null | undefined): void {
+  if (!raw || typeof raw !== 'object') return;
+  const keepActive = Boolean(fishingController?.isActive() || fishingSnapshot.active);
+  const merged = cloneFishingSnapshot({
+    ...fishingSnapshot,
+    ...raw,
+    active: keepActive,
+    ingredients: {
+      chicken: raw.ingredients?.chicken ?? fishingSnapshot.ingredients.chicken,
+      salmon: raw.ingredients?.salmon ?? fishingSnapshot.ingredients.salmon,
+      lobster: raw.ingredients?.lobster ?? fishingSnapshot.ingredients.lobster,
+    },
+    treatBag: {
+      chicken: raw.treatBag?.chicken ?? fishingSnapshot.treatBag.chicken,
+      salmon: raw.treatBag?.salmon ?? fishingSnapshot.treatBag.salmon,
+      lobster: raw.treatBag?.lobster ?? fishingSnapshot.treatBag.lobster,
+    },
+    dexCounts: {
+      drumstick: raw.dexCounts?.drumstick ?? fishingSnapshot.dexCounts.drumstick,
+      salmon: raw.dexCounts?.salmon ?? fishingSnapshot.dexCounts.salmon,
+      lobster: raw.dexCounts?.lobster ?? fishingSnapshot.dexCounts.lobster,
+      crown: raw.dexCounts?.crown ?? fishingSnapshot.dexCounts.crown,
+    },
+  });
+  fishingSnapshot = merged;
+  saveFishingSnapshot(fishingSnapshot);
+  applyCrownVisibilityToEngines();
+  fishingController?.applySnapshotFromStore(fishingSnapshot);
+}
+
+function onAndroidTreatFinished(): void {
+  fishingSnapshot.luckyCastsLeft = 3;
+  fishingController?.onTreatFeedingFinished(true);
+  syncFishingSnapshotToHost(true);
+}
+
 function stopTreatEnginesSilently(): void {
   suppressTreatEndSync = true;
   try {
@@ -195,12 +317,305 @@ function stopTreatEnginesSilently(): void {
 }
 
 function handleTreatUpdate(source: '2d' | '3d', st: TreatStatusSnapshot): void {
+  if (source === '2d' && st.fedCount > lastTreatFedCount2d) {
+    lastTreatFedCount2d = st.fedCount;
+    onAndroidTreatFinished();
+  } else if (source === '3d' && st.fedCount > lastTreatFedCount3d) {
+    lastTreatFedCount3d = st.fedCount;
+    onAndroidTreatFinished();
+  }
+
   if (suppressTreatEndSync) return;
   const isActiveSource = source === '3d' ? Boolean(active3d && engine3d) : !(active3d && engine3d);
   if (!isActiveSource) return;
   if (!st.active && treatActive) {
     treatActive = false;
     notifyHostTreatEnded(treatSessionId);
+  }
+}
+
+function buildFishingCallbacks(): DesktopFishingCallbacks {
+  return {
+    onSnapshotChange(nextSnap) {
+      fishingSnapshot = cloneFishingSnapshot(nextSnap);
+      if (!suppressFishingHostSync) {
+        syncFishingSnapshotToHost(true);
+      }
+    },
+    onStartTreatFeeding(flavor) {
+      stopFishingAndroid();
+      if (currentSkin.id !== 'dafeiyu') {
+        bridge.startTreat(flavor);
+      }
+    },
+    onExitRequested() {
+      stopFishingAndroid();
+    },
+    onWearCrownChange(wear) {
+      const visible = Boolean(fishingSnapshot.crownUnlocked && wear);
+      fishingSnapshot.wearCrown = visible;
+      applyCrownVisibilityToEngines();
+      syncFishingSnapshotToHost(true);
+    },
+    onDragWindowRequested() {
+      if (currentHostRole !== 'overlay') return;
+      try {
+        getAndroidHost()?.onFishingDragRequested?.();
+      } catch {
+        // optional host bridge
+      }
+    },
+    isSoundMuted() {
+      return currentAudioMuted || !currentSoundEnabled;
+    },
+    getSoundVolume() {
+      return 1.0;
+    },
+  };
+}
+
+function disposeFishingController(handoff = false): void {
+  const prevKind = fishingControllerKind;
+  const wasActive = Boolean(fishingController?.isActive() || fishingSnapshot.active);
+  if (fishingController) {
+    suppressFishingHostSync = handoff;
+    try {
+      fishingController.dispose();
+    } catch {
+      // ignore dispose errors
+    } finally {
+      suppressFishingHostSync = false;
+    }
+    fishingController = null;
+    fishingControllerKind = null;
+    fishingControllerEngine = null;
+  }
+  if (prevKind === '3d' || prevKind === null) {
+    engine3d?.setExternalRenderHook(null);
+    if (prevKind === '3d') {
+      engine3d?.onExternalResourcesDisposed();
+    }
+    canvas3d.classList.remove('fishing-mode');
+  }
+  if (prevKind === '2d' || prevKind === null) {
+    engine?.setFishing2DHook(null);
+    canvas.classList.remove('fishing-mode');
+  }
+  if (handoff) {
+    fishingPendingStart = true;
+    return;
+  }
+  fishingPendingStart = false;
+  if (wasActive || fishingSnapshot.active) {
+    fishingSnapshot.active = false;
+    syncFishingSnapshotToHost(true);
+  }
+  if (prevKind !== null) {
+    notifyHostMemoryTrimHint();
+  }
+}
+
+function stopFishingAndroid(): void {
+  disposeFishingController(false);
+}
+
+async function ensureFishingController3D(): Promise<DesktopFishingController | null> {
+  if (!engine3d || !fishingHudCanvasEl || !fishingTopBarEl || !fishingCrownChoiceEl) {
+    return null;
+  }
+  if (fishingController && fishingControllerKind === '3d' && fishingControllerEngine === engine3d) {
+    return fishingController as DesktopFishingController;
+  }
+  if (fishingController) {
+    disposeFishingController(false);
+  }
+  if (!fishingLoading3dPromise) {
+    const targetEngine = engine3d;
+    fishingLoading3dPromise = import('./fishingDesktop')
+      .then(({ DesktopFishingController: Fishing3DCtor }) => {
+        if (!engine3d || engine3d !== targetEngine || engine3d.isContextLost()) {
+          return null;
+        }
+        const ctrl = new Fishing3DCtor(
+          engine3d,
+          fishingHudCanvasEl,
+          fishingTopBarEl,
+          fishingCrownChoiceEl,
+          cloneFishingSnapshot(fishingSnapshot),
+          buildFishingCallbacks(),
+        );
+        fishingController = ctrl;
+        fishingControllerKind = '3d';
+        fishingControllerEngine = engine3d;
+        return ctrl;
+      })
+      .catch((err) => {
+        console.error('[KuroCat-Android] failed to load 3D fishing module:', err);
+        return null;
+      })
+      .finally(() => {
+        fishingLoading3dPromise = null;
+      });
+  }
+  return await fishingLoading3dPromise;
+}
+
+async function ensureFishingController2D(): Promise<DesktopFishingController2D | null> {
+  if (!engine || !fishingHudCanvasEl || !fishingTopBarEl || !fishingCrownChoiceEl) {
+    return null;
+  }
+  if (fishingController && fishingControllerKind === '2d' && fishingControllerEngine === engine) {
+    return fishingController as DesktopFishingController2D;
+  }
+  if (fishingController) {
+    disposeFishingController(false);
+  }
+  if (!fishingLoading2dPromise) {
+    const targetEngine = engine;
+    fishingLoading2dPromise = import('./fishingDesktop2d')
+      .then(({ DesktopFishingController2D: Fishing2DCtor }) => {
+        if (!engine || engine !== targetEngine) {
+          return null;
+        }
+        const ctrl = new Fishing2DCtor(
+          engine,
+          fishingHudCanvasEl,
+          fishingTopBarEl,
+          fishingCrownChoiceEl,
+          cloneFishingSnapshot(fishingSnapshot),
+          buildFishingCallbacks(),
+        );
+        fishingController = ctrl;
+        fishingControllerKind = '2d';
+        fishingControllerEngine = engine;
+        return ctrl;
+      })
+      .catch((err) => {
+        console.error('[KuroCat-Android] failed to load 2D fishing module:', err);
+        return null;
+      })
+      .finally(() => {
+        fishingLoading2dPromise = null;
+      });
+  }
+  return await fishingLoading2dPromise;
+}
+
+async function startFishingAndroid(): Promise<void> {
+  if (currentPrivacyMode || memoryTrimmedOffscreen) {
+    fishingPendingStart = false;
+    if (fishingSnapshot.active) {
+      fishingSnapshot.active = false;
+      syncFishingSnapshotToHost(true);
+    }
+    return;
+  }
+  cancelPetBurst();
+  engine3d?.cancelHandover();
+  if (treatActive) {
+    stopTreatEnginesSilently();
+    treatActive = false;
+    notifyHostTreatEnded(treatSessionId);
+  }
+
+  const use3d = wants3DNow();
+  if (use3d) {
+    if (!engine3d || !active3d) {
+      fishingPendingStart = true;
+      activateRenderEngine();
+      return;
+    }
+    const ctrl = await ensureFishingController3D();
+    if (!ctrl || !engine3d || !active3d || currentPrivacyMode || memoryTrimmedOffscreen) {
+      fishingSnapshot.active = false;
+      syncFishingSnapshotToHost(true);
+      return;
+    }
+    ctrl.applySnapshotFromStore(fishingSnapshot);
+    applyCrownVisibilityToEngines();
+    engine3d.setExternalRenderHook((dt) => {
+      ctrl.stepFrame(dt);
+    });
+    canvas3d.classList.add('fishing-mode');
+    ctrl.start();
+    fishingSnapshot = cloneFishingSnapshot(ctrl.getSnapshot());
+    fishingSnapshot.active = true;
+    syncFishingSnapshotToHost(true);
+    return;
+  }
+
+  if (active3d || !engine) {
+    fishingPendingStart = true;
+    activateRenderEngine();
+    const loaded = await ensureEngine2D();
+    if (!loaded || wants3DNow() || currentPrivacyMode || memoryTrimmedOffscreen) {
+      fishingPendingStart = false;
+      fishingSnapshot.active = false;
+      syncFishingSnapshotToHost(true);
+      return;
+    }
+    canvas3d.classList.add('hidden');
+    canvas.classList.remove('hidden');
+    syncEngine2DState();
+    if (!displaySleeping) {
+      loaded.start();
+    }
+  }
+  const ctrl2d = await ensureFishingController2D();
+  if (!ctrl2d || !engine || active3d || currentPrivacyMode || memoryTrimmedOffscreen) {
+    fishingSnapshot.active = false;
+    syncFishingSnapshotToHost(true);
+    return;
+  }
+  fishingPendingStart = false;
+  ctrl2d.applySnapshotFromStore(fishingSnapshot);
+  applyCrownVisibilityToEngines();
+  canvas.classList.add('fishing-mode');
+  ctrl2d.start();
+  fishingSnapshot = cloneFishingSnapshot(ctrl2d.getSnapshot());
+  fishingSnapshot.active = true;
+  syncFishingSnapshotToHost(true);
+}
+
+function recordAndroidTypingKeys(count: number, vk?: number, repeat = false): void {
+  if (!currentCountTypingKeys || !fishingSnapshot.typingCountEnabled) return;
+  const prevProgress = fishingSnapshot.typingProgress;
+  const prevTotal = fishingSnapshot.typingTotalKeys;
+  const gained = recordTypingKeyOnSnapshot(fishingSnapshot, {
+    vk,
+    repeat,
+    privacyActive: currentPrivacyMode,
+    count,
+  });
+  if (gained > 0) {
+    fishingController?.applySnapshotFromStore(fishingSnapshot);
+    fishingController?.notifyEarnedCast(gained);
+    syncFishingSnapshotToHost(true);
+  } else if (
+    fishingSnapshot.typingProgress !== prevProgress ||
+    fishingSnapshot.typingTotalKeys !== prevTotal
+  ) {
+    fishingController?.applySnapshotFromStore(fishingSnapshot);
+    syncFishingSnapshotToHost(false);
+  }
+}
+
+function setDisplaySleeping(sleeping: boolean): void {
+  const next = Boolean(sleeping);
+  if (displaySleeping === next) return;
+  displaySleeping = next;
+  fishingController?.onDisplaySleep?.(next);
+  engine?.setDisplaySleeping(next);
+  engine3d?.setDisplaySleeping(next);
+  if (active3d && engine3d) {
+    if (next) {
+      engine3d.stop();
+    } else if (wants3DNow() && !memoryTrimmedOffscreen) {
+      engine3d.start();
+    }
+  }
+  if (!next) {
+    catAudio.onSystemResume();
   }
 }
 
@@ -236,10 +651,14 @@ function cancelPending3dDispose(): void {
 
 function disposeEngine3D(): void {
   cancelPending3dDispose();
+  if (fishingControllerKind === '3d') {
+    disposeFishingController(false);
+  }
   if (!engine3d) return;
   const old = engine3d;
   engine3d = null;
   active3d = false;
+  lastTreatFedCount3d = 0;
   old.onDeepSleep = null;
   old.onTreatUpdate = null;
   old.dispose();
@@ -268,9 +687,13 @@ function cancelPending2dDispose(): void {
 
 function disposeEngine2D(): void {
   cancelPending2dDispose();
+  if (fishingControllerKind === '2d') {
+    disposeFishingController(false);
+  }
   if (!engine) return;
   const old = engine;
   engine = null;
+  lastTreatFedCount2d = 0;
   old.onDeepSleep = null;
   old.onTreatUpdate = null;
   old.stop();
@@ -298,6 +721,7 @@ function syncEngine2DState(): void {
   engine.syncPrivacyLabel();
   engine.setCatAppearance(currentSkin.id, currentSkin);
   engine.setNameTag(buildCurrentNameTagConfig());
+  engine.setCrownVisible(Boolean(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown));
   engine.setKeyboardConfig(lastLayout ?? '65', lastOrient ?? 'cat');
   engine.showKeyBubbles = currentShowBubbles;
   engine.setPrivacyMode(currentPrivacyMode);
@@ -307,6 +731,7 @@ function syncEngine2DState(): void {
   engine.setTailKeyConfig(currentTailKeyMode, DEFAULT_TAIL_KEY_IDS);
   engine.setFpsCap(currentFpsCap === 30 ? 30 : 0);
   engine.setMouseVisible(currentShowMouse);
+  engine.setDisplaySleeping(displaySleeping);
   engine.resize();
 }
 
@@ -318,7 +743,8 @@ function ensureEngine2D(): Promise<KuroCatEngine | null> {
       loading2dPromise = null;
       if (engine) return engine;
       if (memoryTrimmedOffscreen || (wants3DNow() && engine3d)) return null;
-      const created = new Engine2DCtor(canvas, { embedded: true });
+      const created = new Engine2DCtor(canvas, { embedded: true, allowDeepSleepFreeze: true });
+      lastTreatFedCount2d = 0;
       created.onTreatUpdate = (st) => handleTreatUpdate('2d', st);
       created.onDeepSleep = () => {
         notifyHostMemoryTrimHint();
@@ -344,6 +770,7 @@ function syncEngine3DState(prevSkinForHandover?: typeof currentSkin): void {
     prevSkinForHandover.id !== currentSkin.id &&
     currentLaoWuHandover &&
     style === '3d' &&
+    !fishingSnapshot.active &&
     currentSkin.id !== 'dafeiyu' &&
     prevSkinForHandover.id !== 'dafeiyu'
   ) {
@@ -353,6 +780,7 @@ function syncEngine3DState(prevSkinForHandover?: typeof currentSkin): void {
   }
   engine3d.setCollar(currentSkin.id === 'dafeiyu' ? 'none' : currentCollar);
   engine3d.setNameTag(buildCurrentNameTagConfig());
+  engine3d.setCrownVisible(Boolean(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown));
   engine3d.setKeyboardConfig(lastLayout ?? '65', lastOrient ?? 'cat', false);
   engine3d.showKeyBubbles = currentShowBubbles;
   engine3d.setPrivacyMode(currentPrivacyMode);
@@ -361,6 +789,7 @@ function syncEngine3DState(prevSkinForHandover?: typeof currentSkin): void {
   engine3d.setGamepadActive(shouldUseGamepadNow());
   engine3d.setTailKeyConfig(currentTailKeyMode, DEFAULT_TAIL_KEY_IDS);
   engine3d.setFpsCap(currentFpsCap === 30 ? 30 : 0);
+  engine3d.setDisplaySleeping(displaySleeping);
   engine3d.resize();
 }
 
@@ -374,6 +803,10 @@ function activateRenderEngine(prevSkinForHandover?: typeof currentSkin): void {
 
   const want3d = wants3DNow();
   if (want3d) {
+    const handoffFrom2d = fishingSnapshot.active && fishingControllerKind === '2d';
+    if (handoffFrom2d) {
+      disposeFishingController(true);
+    }
     cancelPending3dDispose();
     if (engine3d && engine3d.isContextLost()) {
       disposeEngine3D();
@@ -389,8 +822,11 @@ function activateRenderEngine(prevSkinForHandover?: typeof currentSkin): void {
                 replaceCanvas3d();
               }
               canvas3dDirty = true;
-              engine3d = new Engine3DCtor(canvas3d, { embedded: true });
+              // Use embedded: false so 3D engine enables 10-min progressive 0-FPS deep sleep on mobile too!
+              engine3d = new Engine3DCtor(canvas3d, { embedded: false });
+              lastTreatFedCount3d = 0;
               engine3d.setRenderScale(1.0);
+              engine3d.setDisplaySleeping(displaySleeping);
               engine3d.onTreatUpdate = (st) => handleTreatUpdate('3d', st);
               engine3d.onDeepSleep = () => {
                 notifyHostMemoryTrimHint();
@@ -443,7 +879,9 @@ function activateRenderEngine(prevSkinForHandover?: typeof currentSkin): void {
     }
     canvas3d.classList.remove('hidden');
     syncEngine3DState(was3d ? prevSkinForHandover : undefined);
-    engine3d.start();
+    if (!displaySleeping) {
+      engine3d.start();
+    }
     schedule2dDisposeIf3D();
     if (treatActive) {
       const st = engine3d.getTreatStatus();
@@ -458,7 +896,15 @@ function activateRenderEngine(prevSkinForHandover?: typeof currentSkin): void {
         engine3d.setTreatFlavor(currentTreatFlavor);
       }
     }
+    if (fishingPendingStart) {
+      fishingPendingStart = false;
+      void startFishingAndroid();
+    }
   } else {
+    const handoffFrom3d = fishingSnapshot.active && fishingControllerKind === '3d';
+    if (handoffFrom3d) {
+      disposeFishingController(true);
+    }
     cancelPending2dDispose();
     const was3d = active3d;
     const switched = was3d;
@@ -485,7 +931,9 @@ function activateRenderEngine(prevSkinForHandover?: typeof currentSkin): void {
       return;
     }
     engine.resize();
-    engine.start();
+    if (!displaySleeping) {
+      engine.start();
+    }
     schedule3dDisposeIf2D();
     if (treatActive) {
       const st = engine.getTreatStatus();
@@ -499,6 +947,10 @@ function activateRenderEngine(prevSkinForHandover?: typeof currentSkin): void {
       } else if (st.flavor !== currentTreatFlavor) {
         engine.setTreatFlavor(currentTreatFlavor);
       }
+    }
+    if (fishingPendingStart) {
+      fishingPendingStart = false;
+      void startFishingAndroid();
     }
   }
 }
@@ -535,11 +987,21 @@ function tapVk(vk: number, delayMs: number, holdMs = 82, fromDirectClick = false
 onLocaleLoaded(() => {
   engine3d?.syncPrivacyLabel();
   engine?.syncPrivacyLabel();
+  if (fishingController?.isActive()) {
+    fishingController.applySnapshotFromStore(fishingSnapshot);
+  }
 });
 
 function applySettings(payload: AndroidSettingsPayload): void {
   if (!payload || typeof payload !== 'object') return;
   initialSettingsReceived = true;
+  if (payload.hostRole === 'preview' || payload.hostRole === 'overlay') {
+    currentHostRole = payload.hostRole;
+    document.body.classList.toggle('kuro-preview-mode', currentHostRole === 'preview');
+  }
+  if (typeof payload.countTypingKeys === 'boolean') {
+    currentCountTypingKeys = payload.countTypingKeys;
+  }
   if (payload.language !== undefined) {
     currentLanguage = payload.language;
   }
@@ -551,6 +1013,14 @@ function applySettings(payload: AndroidSettingsPayload): void {
   engine?.syncPrivacyLabel();
   if (payload.catNameTags !== undefined) {
     currentCatNameTags = payload.catNameTags;
+  }
+  if (
+    !initialFishingSyncedFromHost &&
+    payload.fishingState &&
+    typeof payload.fishingState === 'object'
+  ) {
+    initialFishingSyncedFromHost = true;
+    mergeExternalFishingSnapshot(payload.fishingState);
   }
 
   const prevSkin = currentSkin;
@@ -584,6 +1054,7 @@ function applySettings(payload: AndroidSettingsPayload): void {
 
   const nameTagCfg = buildCurrentNameTagConfig();
   engine?.setNameTag(nameTagCfg);
+  applyCrownVisibilityToEngines();
 
   const layout: KeyboardLayoutId =
     payload.keyboardLayout !== undefined
@@ -612,7 +1083,11 @@ function applySettings(payload: AndroidSettingsPayload): void {
     currentShowBubbles = payload.showKeyBubbles;
     if (engine) engine.showKeyBubbles = currentShowBubbles;
   }
+  if (typeof payload.audioMuted === 'boolean') {
+    currentAudioMuted = payload.audioMuted;
+  }
   if (typeof payload.soundEnabled === 'boolean') {
+    currentSoundEnabled = payload.soundEnabled;
     catAudio.setEnabled(payload.soundEnabled);
   }
   if (typeof payload.typingSoundEnabled === 'boolean') {
@@ -621,13 +1096,19 @@ function applySettings(payload: AndroidSettingsPayload): void {
   if (typeof payload.privacyMode === 'boolean' && payload.privacyMode !== currentPrivacyMode) {
     currentPrivacyMode = payload.privacyMode;
     engine?.setPrivacyMode(currentPrivacyMode);
-    if (
-      currentPrivacyMode &&
-      (treatActive || Boolean(engine?.getTreatStatus().active) || Boolean(engine3d?.getTreatStatus().active))
-    ) {
-      stopTreatEnginesSilently();
-      treatActive = false;
-      notifyHostTreatEnded(treatSessionId);
+    if (currentPrivacyMode) {
+      if (
+        treatActive ||
+        Boolean(engine?.getTreatStatus().active) ||
+        Boolean(engine3d?.getTreatStatus().active)
+      ) {
+        stopTreatEnginesSilently();
+        treatActive = false;
+        notifyHostTreatEnded(treatSessionId);
+      }
+      if (fishingSnapshot.active || fishingController?.isActive()) {
+        stopFishingAndroid();
+      }
     }
   }
   if (typeof payload.headphones === 'boolean') {
@@ -697,6 +1178,7 @@ function cancelPetBurst(): void {
 }
 
 function triggerPetBurst(): void {
+  if (fishingSnapshot.active || fishingController?.isActive()) return;
   if (petAnimRaf !== null) {
     cancelAnimationFrame(petAnimRaf);
     petAnimRaf = null;
@@ -739,6 +1221,79 @@ const bridge = {
     }
   },
 
+  setLocale(language?: string, resolvedLocale?: string): void {
+    if (language !== undefined) currentLanguage = language;
+    if (resolvedLocale !== undefined) currentResolvedLocale = resolvedLocale;
+    setActiveLocale(currentLanguage, currentResolvedLocale);
+    engine3d?.syncPrivacyLabel();
+    engine?.syncPrivacyLabel();
+    if (fishingController?.isActive()) {
+      fishingController.applySnapshotFromStore(fishingSnapshot);
+    }
+  },
+
+  setDisplaySleeping(sleeping: boolean): void {
+    setDisplaySleeping(sleeping);
+  },
+
+  startFishing(): void {
+    void startFishingAndroid();
+  },
+
+  stopFishing(): void {
+    stopFishingAndroid();
+  },
+
+  setFishingPlayMode(mode: string): void {
+    const next: FishingPlayMode = mode === 'manual' ? 'manual' : 'companion';
+    fishingSnapshot.playMode = next;
+    fishingController?.setPlayMode(next);
+    syncFishingSnapshotToHost(true);
+  },
+
+  setFishingTypingCount(enabled: boolean): void {
+    const next = Boolean(enabled);
+    fishingSnapshot.typingCountEnabled = next;
+    fishingController?.setTypingCountEnabled(next);
+    syncFishingSnapshotToHost(true);
+  },
+
+  setWearCrown(wear: boolean): void {
+    if (!fishingSnapshot.crownUnlocked) return;
+    const next = Boolean(wear);
+    fishingSnapshot.wearCrown = next;
+    applyCrownVisibilityToEngines();
+    if (fishingController) {
+      fishingController.setWearCrown(next);
+    } else {
+      syncFishingSnapshotToHost(true);
+    }
+  },
+
+  setUseGoldRod(use: boolean): void {
+    if (!fishingSnapshot.goldRodUnlocked) return;
+    const next = Boolean(use);
+    fishingSnapshot.useGoldRod = next;
+    fishingController?.setUseGoldRod(next);
+    syncFishingSnapshotToHost(true);
+  },
+
+  syncFishingState(payloadOrJson: Partial<FishingSnapshot> | string): void {
+    try {
+      const data =
+        typeof payloadOrJson === 'string'
+          ? (JSON.parse(payloadOrJson) as Partial<FishingSnapshot>)
+          : payloadOrJson;
+      mergeExternalFishingSnapshot(data);
+    } catch (e) {
+      console.error('KuroAndroid.syncFishingState error', e);
+    }
+  },
+
+  getFishingStateJson(): string {
+    return JSON.stringify(cloneFishingSnapshot(fishingSnapshot));
+  },
+
   onTrimMemory(severe = false): void {
     if (severe) {
       memoryTrimmedOffscreen = true;
@@ -748,9 +1303,15 @@ const bridge = {
         treatActive = false;
         notifyHostTreatEnded(treatSessionId);
       }
+      if (fishingController || fishingSnapshot.active) {
+        stopFishingAndroid();
+      }
       disposeEngine3D();
       disposeEngine2D();
       return;
+    }
+    if (!fishingSnapshot.active && fishingController) {
+      disposeFishingController(false);
     }
     if (active3d) {
       disposeEngine2D();
@@ -768,6 +1329,10 @@ const bridge = {
       return;
     }
     const taps = Math.max(1, Math.min(4, Math.round(count)));
+    recordAndroidTypingKeys(taps);
+    if (fishingSnapshot.active || fishingController?.isActive()) {
+      return;
+    }
     for (let i = 0; i < taps; i++) {
       let vk: number;
       if (kind === 'delete') {
@@ -799,6 +1364,10 @@ const bridge = {
       }
       return;
     }
+    recordAndroidTypingKeys(1, vk, isRepeat);
+    if (fishingSnapshot.active || fishingController?.isActive()) {
+      return;
+    }
     if (!isRepeat) {
       catAudio.playKeyDown(vk, computeKeySoundPan(vk));
     }
@@ -807,6 +1376,9 @@ const bridge = {
   },
 
   onKeyUp(vk: number): void {
+    if (fishingSnapshot.active || fishingController?.isActive()) {
+      return;
+    }
     if (!currentPrivacyMode) {
       catAudio.playKeyUp(vk, computeKeySoundPan(vk));
     }
@@ -815,6 +1387,7 @@ const bridge = {
   },
 
   onScreenTap(nx = 0.5, ny = 0.5, rightBtn = false): void {
+    if (fishingSnapshot.active || fishingController?.isActive()) return;
     if (!currentShowMouse) return;
     if (currentPrivacyMode) {
       if (active3d && engine3d) engine3d.onPrivacyTyping();
@@ -844,6 +1417,7 @@ const bridge = {
   },
 
   onGamepadState(payloadOrJson: (GamepadInputState & { active?: boolean }) | string): void {
+    if (fishingSnapshot.active || fishingController?.isActive()) return;
     try {
       const p =
         typeof payloadOrJson === 'string'
@@ -875,6 +1449,9 @@ const bridge = {
       treatActive = false;
       notifyHostTreatEnded(treatSessionId);
       return;
+    }
+    if (fishingSnapshot.active || fishingController?.isActive()) {
+      stopFishingAndroid();
     }
     cancelPetBurst();
     currentTreatFlavor = normalizeTreatFlavor(flavor ?? currentTreatFlavor);
@@ -923,6 +1500,7 @@ const bridge = {
     rubbing = false,
     isTap = false,
   ): void {
+    if (fishingSnapshot.active || fishingController?.isActive()) return;
     const activeEngine = getActiveEngine();
     if (!activeEngine) return;
     const engineTreatActive = activeEngine.getTreatStatus().active;
@@ -992,13 +1570,19 @@ const bridge = {
     currentPrivacyMode = Boolean(active);
     engine?.setPrivacyMode(currentPrivacyMode);
     engine3d?.setPrivacyMode(currentPrivacyMode);
-    if (
-      currentPrivacyMode &&
-      (treatActive || Boolean(engine?.getTreatStatus().active) || Boolean(engine3d?.getTreatStatus().active))
-    ) {
-      stopTreatEnginesSilently();
-      treatActive = false;
-      notifyHostTreatEnded(treatSessionId);
+    if (currentPrivacyMode) {
+      if (
+        treatActive ||
+        Boolean(engine?.getTreatStatus().active) ||
+        Boolean(engine3d?.getTreatStatus().active)
+      ) {
+        stopTreatEnginesSilently();
+        treatActive = false;
+        notifyHostTreatEnded(treatSessionId);
+      }
+      if (fishingSnapshot.active || fishingController?.isActive()) {
+        stopFishingAndroid();
+      }
     }
   },
 
@@ -1008,6 +1592,7 @@ const bridge = {
   },
 
   tapAt(nx: number, ny: number): void {
+    if (fishingSnapshot.active || fishingController?.isActive()) return;
     const activeEngine = getActiveEngine();
     if (!activeEngine) return;
     const clampedX = Number.isFinite(nx) ? Math.max(0, Math.min(1, nx)) : 0.5;
@@ -1045,6 +1630,7 @@ const bridge = {
   },
 
   setDragging(dragging: boolean, velX = 0): void {
+    if (fishingSnapshot.active || fishingController?.isActive()) return;
     const isDragging = Boolean(dragging);
     if (isDragging) {
       cancelPetBurst();
@@ -1055,6 +1641,7 @@ const bridge = {
   },
 
   updateDragVelocity(velX: number, velY = 0): void {
+    if (fishingSnapshot.active || fishingController?.isActive()) return;
     const vx = Number.isFinite(velX) ? velX : 0;
     const vy = Number.isFinite(velY) ? velY : 0;
     if (active3d && engine3d) engine3d.updateDragVelocity(vx, vy);
@@ -1066,6 +1653,7 @@ const bridge = {
   },
 
   petMove(relX: number, relY: number, active: boolean): void {
+    if (fishingSnapshot.active || fishingController?.isActive()) return;
     if (active3d && engine3d) engine3d.onWindowCursor(relX, relY, Boolean(active));
     else engine?.onWindowCursor(relX, relY, Boolean(active), 'touch');
   },
@@ -1076,7 +1664,13 @@ const bridge = {
   },
 };
 
-(window as unknown as { KuroAndroid: typeof bridge }).KuroAndroid = bridge;
+(window as unknown as {
+  KuroAndroid: typeof bridge;
+  __kuroSetDisplaySleeping?: (sleeping: boolean) => void;
+}).KuroAndroid = bridge;
+(window as unknown as {
+  __kuroSetDisplaySleeping?: (sleeping: boolean) => void;
+}).__kuroSetDisplaySleeping = setDisplaySleeping;
 
 const ro = new ResizeObserver(() => {
   if (active3d && engine3d) engine3d.resize();

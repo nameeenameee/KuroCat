@@ -228,6 +228,19 @@ pub fn build_tauri_shim_js(label: &str, token: &str) -> String {
       configurable: true
     }});
   }}
+  if (typeof String.prototype.replaceAll !== 'function') {{
+    Object.defineProperty(String.prototype, 'replaceAll', {{
+      value: function(search, replacement) {{
+        if (search instanceof RegExp) {{
+          if (!search.global) throw new TypeError('String.prototype.replaceAll called with a non-global RegExp');
+          return this.replace(search, replacement);
+        }}
+        return this.split(String(search)).join(String(replacement));
+      }},
+      writable: true,
+      configurable: true
+    }});
+  }}
   if (typeof window.queueMicrotask !== 'function') {{
     window.queueMicrotask = function(fn) {{ Promise.resolve().then(fn); }};
   }}
@@ -455,6 +468,7 @@ pub fn build_tauri_shim_js(label: &str, token: &str) -> String {
       var first = arguments.length > 0 ? String(arguments[0] || '') : '';
       if (
         first.indexOf('[KuroCat-3D]') !== -1 ||
+        first.indexOf('[KuroCat-Fishing]') !== -1 ||
         first.indexOf('THREE.WebGLProgram') !== -1 ||
         first.indexOf('THREE.WebGLRenderer') !== -1
       ) {{

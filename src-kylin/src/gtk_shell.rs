@@ -11,6 +11,8 @@ use tauri::{
 
 pub const WIN_EVENT_FOCUS_OUT: i32 = 1;
 pub const WIN_EVENT_CLOSE_REQUESTED: i32 = 2;
+pub const WIN_EVENT_DISPLAY_SLEEP: i32 = 3;
+pub const WIN_EVENT_DISPLAY_WAKE: i32 = 4;
 
 pub const TRAY_ITEM_NORMAL: i32 = 0;
 pub const TRAY_ITEM_CHECK: i32 = 1;
@@ -174,6 +176,7 @@ mod ffi {
         pub fn kuro_win_set_size_phys(raw: *mut c_void, pw: i32, ph: i32);
         pub fn kuro_win_get_geom(raw: *mut c_void, out: *mut KuroWindowGeom);
         pub fn kuro_win_begin_drag(raw: *mut c_void);
+        pub fn kuro_get_pointer_button_mask() -> i32;
         pub fn kuro_win_set_input_region(
             raw: *mut c_void,
             mode: i32,
@@ -335,6 +338,21 @@ pub fn trim_memory() {
     unsafe {
         ffi::kuro_trim_memory();
     }
+}
+
+/// Queries live GDK root pointer button bitmask (`bit 0` = left, `bit 1` = middle, `bit 2` = right)
+/// on the GTK main thread so Fishing mode's middle-click window drag works seamlessly on X11/UKUI.
+pub fn is_middle_button_down() -> bool {
+    dispatch_main_sync(|| {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            (ffi::kuro_get_pointer_button_mask() & 2) != 0
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    })
 }
 
 pub fn init_tray(icon_dir: &str, icon_name: &str, icon_file_path: &str, tooltip: &str) -> bool {

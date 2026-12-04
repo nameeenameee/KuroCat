@@ -22,6 +22,14 @@ pub mod handover_stage;
 pub mod i18n;
 #[path = "../../src-tauri/src/input_hook.rs"]
 pub mod input_hook;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../src-tauri/src/mac_keycodes.rs"]
+mod mac_keycodes;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../src-tauri/src/mac_modifier_mapping.rs"]
+mod mac_modifier_mapping;
 #[path = "../../src-tauri/src/mcp.rs"]
 pub mod mcp;
 #[path = "../../src-tauri/src/obs.rs"]
@@ -39,7 +47,8 @@ pub mod linux_webview;
 pub mod tray;
 
 pub use app::{
-    banner_hit_ry_limit, base_dimensions, linux_window_client_rect, shutdown_pet_windows, AppState,
+    banner_hit_ry_limit, base_dimensions, is_live_window_open, linux_window_client_rect,
+    shutdown_pet_windows, trim_os_idle_memory, window_dimensions, AppState,
 };
 
 use std::sync::{Mutex, OnceLock};

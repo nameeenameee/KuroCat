@@ -1789,6 +1789,9 @@ mod win_impl {
     }
 
     pub fn is_focused_password_field(mut uia: Option<&mut UiaDetector>) -> bool {
+        if crate::input_hook::is_windows_display_sleeping() {
+            return false;
+        }
         let snap = inspect_win32_focus();
         let own_pid = std::process::id();
         let now = Instant::now();
@@ -2110,21 +2113,45 @@ pub(crate) fn is_macos_browser_bundle_id(bundle_id: &str) -> bool {
         || lower.contains("firefox")
 }
 
+/// Pure idle backoff decision for macOS cross-process `AXUIElement` probes (#161):
+/// - Always probe immediately on foreground app switches or recent key/click activity.
+/// - While focus stays on a confirmed password field during idle, re-check slowly every 2s so
+///   session timeouts or auto-closing prompts still clear privacy promptly.
+/// - When the same non-password app stays foreground with no keyboard/mouse input for >= 15s,
+///   pause cross-process AX IPC completely (zero-IPC `IsSecureEventInputEnabled()` still runs
+///   every 140ms, and the first keystroke/click/app-switch immediately resumes 140ms AX probing).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn should_skip_idle_macos_ax_probe(
+    prev_pid: u32,
+    cur_pid: u32,
+    prev_pwd: bool,
+    elapsed_since_check: Duration,
+    recent_short: bool,
+    recent_deep: bool,
+) -> bool {
+    if prev_pid == 0 || prev_pid != cur_pid || recent_short {
+        return false;
+    }
+    if prev_pwd {
+        return elapsed_since_check < Duration::from_secs(2);
+    }
+    if !recent_deep {
+        return true;
+    }
+    elapsed_since_check < Duration::from_millis(1_500)
+}
+
 #[cfg(target_os = "macos")]
 mod mac_impl {
     use super::{
-        is_macos_browser_bundle_id, looks_like_password_field_label, should_skip_uia_for_game,
-        SlowPidBreaker,
+        is_macos_browser_bundle_id, looks_like_password_field_label,
+        should_skip_idle_macos_ax_probe, should_skip_uia_for_game, SlowPidBreaker,
     };
-    use objc2::msg_send;
     use objc2::rc::autoreleasepool;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::NSString;
     use std::ffi::c_void;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const IDLE_AX_BACKOFF_TTL: Duration = Duration::from_millis(700);
     const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.08;
 
     #[link(name = "Carbon", kind = "framework")]
@@ -2180,31 +2207,10 @@ mod mac_impl {
     }
 
     fn frontmost_app_info() -> (u32, bool) {
-        autoreleasepool(|_| unsafe {
-            let Some(cls) = AnyClass::get(c"NSWorkspace") else {
-                return (0, false);
-            };
-            let ws: *mut AnyObject = msg_send![cls, sharedWorkspace];
-            if ws.is_null() {
-                return (0, false);
-            }
-            let app: *mut AnyObject = msg_send![ws, frontmostApplication];
-            if app.is_null() {
-                return (0, false);
-            }
-            let pid: i32 = msg_send![app, processIdentifier];
-            let bid_obj: *const NSString = msg_send![app, bundleIdentifier];
-            let is_browser = if !bid_obj.is_null() {
-                is_macos_browser_bundle_id(&(*bid_obj).to_string())
-            } else {
-                false
-            };
-            if pid > 0 {
-                (pid as u32, is_browser)
-            } else {
-                (0, is_browser)
-            }
-        })
+        let front = crate::macos_window::cached_frontmost_app();
+        let pid = if front.pid > 0 { front.pid as u32 } else { 0 };
+        let is_browser = !front.bundle_id.is_empty() && is_macos_browser_bundle_id(&front.bundle_id);
+        (pid, is_browser)
     }
 
     unsafe fn make_cf_string(s: &str) -> *mut c_void {
@@ -2244,81 +2250,88 @@ mod mac_impl {
     }
 
     unsafe fn ax_focused_is_secure_text_field() -> bool {
-        if !AXIsProcessTrusted() {
-            return false;
-        }
-        let sys_wide = AXUIElementCreateSystemWide();
-        if sys_wide.is_null() {
-            return false;
-        }
-        let _ = AXUIElementSetMessagingTimeout(sys_wide, AX_MESSAGING_TIMEOUT_SECS);
-        let attr_focused = make_cf_string("AXFocusedUIElement");
-        let attr_subrole = make_cf_string("AXSubrole");
-        let secure_subrole = make_cf_string("AXSecureTextField");
+        autoreleasepool(|_| {
+            if !AXIsProcessTrusted() {
+                return false;
+            }
+            let sys_wide = AXUIElementCreateSystemWide();
+            if sys_wide.is_null() {
+                return false;
+            }
+            let _ = AXUIElementSetMessagingTimeout(sys_wide, AX_MESSAGING_TIMEOUT_SECS);
+            let attr_focused = make_cf_string("AXFocusedUIElement");
+            let attr_subrole = make_cf_string("AXSubrole");
+            let secure_subrole = make_cf_string("AXSecureTextField");
 
-        let mut is_secure = false;
-        if !attr_focused.is_null() && !attr_subrole.is_null() && !secure_subrole.is_null() {
-            let mut focused: *mut c_void = std::ptr::null_mut();
-            let err1 = AXUIElementCopyAttributeValue(sys_wide, attr_focused, &mut focused);
-            if err1 == 0 && !focused.is_null() {
-                let _ = AXUIElementSetMessagingTimeout(focused, AX_MESSAGING_TIMEOUT_SECS);
-                let mut subrole: *mut c_void = std::ptr::null_mut();
-                let err2 = AXUIElementCopyAttributeValue(focused, attr_subrole, &mut subrole);
-                if err2 == 0 && !subrole.is_null() {
-                    if CFGetTypeID(subrole) == CFStringGetTypeID()
-                        && CFEqual(subrole, secure_subrole) != 0
-                    {
-                        is_secure = true;
+            let mut is_secure = false;
+            if !attr_focused.is_null() && !attr_subrole.is_null() && !secure_subrole.is_null() {
+                let mut focused: *mut c_void = std::ptr::null_mut();
+                let err1 = AXUIElementCopyAttributeValue(sys_wide, attr_focused, &mut focused);
+                if err1 == 0 && !focused.is_null() {
+                    let _ = AXUIElementSetMessagingTimeout(focused, AX_MESSAGING_TIMEOUT_SECS);
+                    let mut subrole: *mut c_void = std::ptr::null_mut();
+                    let err2 = AXUIElementCopyAttributeValue(focused, attr_subrole, &mut subrole);
+                    if err2 == 0 && !subrole.is_null() {
+                        if CFGetTypeID(subrole) == CFStringGetTypeID()
+                            && CFEqual(subrole, secure_subrole) != 0
+                        {
+                            is_secure = true;
+                        }
+                        CFRelease(subrole);
                     }
-                    CFRelease(subrole);
-                }
 
-                // Fallback for Electron / Chromium / CEF / financial login forms on macOS (#80)
-                // that expose an `AXTextField` without `AXSecureTextField` or SecureEventInput.
-                if !is_secure {
-                    if let Some(role) = ax_copy_string_attr(focused, "AXRole") {
-                        if role == "AXTextField" || role == "AXComboBox" {
-                            if let Some(role_desc) = ax_copy_string_attr(focused, "AXRoleDescription") {
-                                let lower = role_desc.to_ascii_lowercase();
-                                if lower.contains("secure")
-                                    || role_desc.contains("安全")
-                                    || role_desc.contains("密码")
-                                    || role_desc.contains("密碼")
+                    // Fallback for Electron / Chromium / CEF / financial login forms on macOS (#80)
+                    // that expose an `AXTextField` without `AXSecureTextField` or SecureEventInput.
+                    if !is_secure {
+                        if let Some(role) = ax_copy_string_attr(focused, "AXRole") {
+                            if role == "AXTextField" || role == "AXComboBox" {
+                                if let Some(role_desc) =
+                                    ax_copy_string_attr(focused, "AXRoleDescription")
                                 {
-                                    is_secure = true;
+                                    let lower = role_desc.to_ascii_lowercase();
+                                    if lower.contains("secure")
+                                        || role_desc.contains("安全")
+                                        || role_desc.contains("密码")
+                                        || role_desc.contains("密碼")
+                                    {
+                                        is_secure = true;
+                                    }
                                 }
-                            }
-                            if !is_secure && role == "AXTextField" {
-                                for attr in ["AXDescription", "AXPlaceholderValue", "AXTitle"] {
-                                    if let Some(label) = ax_copy_string_attr(focused, attr) {
-                                        if looks_like_password_field_label(&label) {
-                                            is_secure = true;
-                                            break;
+                                if !is_secure && role == "AXTextField" {
+                                    for attr in ["AXDescription", "AXPlaceholderValue", "AXTitle"] {
+                                        if let Some(label) = ax_copy_string_attr(focused, attr) {
+                                            if looks_like_password_field_label(&label) {
+                                                is_secure = true;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                    CFRelease(focused);
                 }
-                CFRelease(focused);
             }
-        }
 
-        if !secure_subrole.is_null() {
-            CFRelease(secure_subrole);
-        }
-        if !attr_subrole.is_null() {
-            CFRelease(attr_subrole);
-        }
-        if !attr_focused.is_null() {
-            CFRelease(attr_focused);
-        }
-        CFRelease(sys_wide);
-        is_secure
+            if !secure_subrole.is_null() {
+                CFRelease(secure_subrole);
+            }
+            if !attr_subrole.is_null() {
+                CFRelease(attr_subrole);
+            }
+            if !attr_focused.is_null() {
+                CFRelease(attr_focused);
+            }
+            CFRelease(sys_wide);
+            is_secure
+        })
     }
 
     pub fn is_focused_password_field(guard: &mut MacAxGuard) -> bool {
+        if crate::macos_window::is_display_sleeping() {
+            return false;
+        }
         unsafe {
             // Fast, zero-IPC kernel flag always runs every tick (~140ms)
             if IsSecureEventInputEnabled() != 0 {
@@ -2346,15 +2359,20 @@ mod mac_impl {
             if guard.breaker.is_tripped(fg_pid, now) {
                 return false;
             }
-            // Back off cross-process AX IPC while the user is only reading/watching video/moving mouse;
-            // the moment any keystroke or mouse click occurs, resume immediate 140ms polling.
+            // Pause cross-process AX IPC while the user is idle on the same app (#161);
+            // the moment any keystroke, click, or app switch occurs, resume immediate 140ms probing.
             if let Some((prev_pid, checked_at, prev_pwd)) = guard.last_ax {
-                if !prev_pwd
-                    && prev_pid == fg_pid
-                    && now.duration_since(checked_at) < IDLE_AX_BACKOFF_TTL
-                    && !crate::input_hook::has_recent_key_or_click(1200)
-                {
-                    return false;
+                let recent_short = crate::input_hook::has_recent_key_or_click(1_500);
+                let recent_deep = recent_short || crate::input_hook::has_recent_key_or_click(15_000);
+                if should_skip_idle_macos_ax_probe(
+                    prev_pid,
+                    fg_pid,
+                    prev_pwd,
+                    now.duration_since(checked_at),
+                    recent_short,
+                    recent_deep,
+                ) {
+                    return prev_pwd;
                 }
             }
 
@@ -3179,6 +3197,9 @@ mod linux_impl {
     }
 
     pub fn is_focused_password_field() -> bool {
+        if crate::input_hook::is_linux_display_sleeping() {
+            return false;
+        }
         ensure_atspi_listener_started();
         if ATSPI_PWD_FOCUSED.load(Ordering::Relaxed) {
             return true;
@@ -4002,5 +4023,81 @@ mod tests {
 
         let _ = std::fs::remove_file(&html_path);
         assert!(tested > 0, "Expected at least one browser installed on host");
+    }
+
+    #[test]
+    fn macos_idle_ax_probe_pauses_on_same_app_and_resumes_immediately_on_input_or_switch() {
+        use super::should_skip_idle_macos_ax_probe;
+        use std::time::Duration;
+
+        // App switch or unknown PID -> always probe immediately
+        assert!(!should_skip_idle_macos_ax_probe(
+            0,
+            100,
+            false,
+            Duration::from_secs(60),
+            false,
+            false
+        ));
+        assert!(!should_skip_idle_macos_ax_probe(
+            100,
+            200,
+            false,
+            Duration::from_secs(60),
+            false,
+            false
+        ));
+        // Recent keyboard/click activity (< 1.5s) -> always probe immediately
+        assert!(!should_skip_idle_macos_ax_probe(
+            100,
+            100,
+            false,
+            Duration::from_millis(100),
+            true,
+            true
+        ));
+        // Brief lull (1.5s..15s) on non-password app -> throttle to 1.5s
+        assert!(should_skip_idle_macos_ax_probe(
+            100,
+            100,
+            false,
+            Duration::from_millis(1_499),
+            false,
+            true
+        ));
+        assert!(!should_skip_idle_macos_ax_probe(
+            100,
+            100,
+            false,
+            Duration::from_millis(1_500),
+            false,
+            true
+        ));
+        // Deep idle (>= 15s quiet) on same non-password app -> pause AX IPC indefinitely
+        assert!(should_skip_idle_macos_ax_probe(
+            100,
+            100,
+            false,
+            Duration::from_secs(3600),
+            false,
+            false
+        ));
+        // Confirmed password field during idle -> still re-check every 2s so auto-closing prompts clear
+        assert!(should_skip_idle_macos_ax_probe(
+            100,
+            100,
+            true,
+            Duration::from_millis(1_900),
+            false,
+            false
+        ));
+        assert!(!should_skip_idle_macos_ax_probe(
+            100,
+            100,
+            true,
+            Duration::from_secs(2),
+            false,
+            false
+        ));
     }
 }

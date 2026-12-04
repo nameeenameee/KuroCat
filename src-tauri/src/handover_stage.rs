@@ -199,6 +199,9 @@ pub(crate) async fn begin_handover_stage(
             if state.dragging.load(Ordering::Acquire) {
                 return Err("Pet is being dragged".into());
             }
+            if state.fishing_active.load(Ordering::Acquire) {
+                return Err("Handover is disabled while fishing".into());
+            }
             let (scale, canon_w, canon_h) = {
                 let s = state.settings.lock().unwrap();
                 if !s.lao_wu_handover {

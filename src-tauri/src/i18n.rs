@@ -201,6 +201,14 @@ pub fn platform_click_through_key() -> &'static str {
     }
 }
 
+pub fn platform_hover_fade_ctrl_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "tray.hover_fade_ctrl_macos"
+    } else {
+        "tray.hover_fade_ctrl_windows"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

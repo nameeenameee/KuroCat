@@ -4,7 +4,7 @@
 use crate::cats::{all_cats, CatSkinConfig};
 use crate::config::{save_settings, set_windows_autostart, AppSettings};
 use crate::gtk_shell::{init_tray, set_tray_menu, TrayItemSpec};
-use crate::i18n::{platform_click_through_key, t, tf};
+use crate::i18n::{platform_click_through_key, platform_hover_fade_ctrl_key, t, tf};
 use crate::updater::CURRENT_VERSION;
 use crate::AppState;
 use std::sync::atomic::Ordering;
@@ -129,6 +129,18 @@ pub fn build_tray_items(s: &AppSettings, paused: bool) -> Vec<TrayItemSpec> {
         t(lang, "tray.kb_macbook"),
         s.keyboard_layout == "macbook",
     ));
+    items.push(TrayItemSpec::submenu_start(t(lang, "menu.kb_finish")));
+    items.push(TrayItemSpec::check(
+        "finish:black",
+        t(lang, "menu.kb_black"),
+        !s.white_keyboard,
+    ));
+    items.push(TrayItemSpec::check(
+        "finish:white",
+        t(lang, "menu.kb_white"),
+        s.white_keyboard,
+    ));
+    items.push(TrayItemSpec::submenu_end());
     items.push(TrayItemSpec::separator());
     items.push(TrayItemSpec::check(
         "orient:cat",
@@ -139,6 +151,36 @@ pub fn build_tray_items(s: &AppSettings, paused: bool) -> Vec<TrayItemSpec> {
         "orient:viewer",
         t(lang, "tray.kb_viewer"),
         s.keyboard_orientation == "viewer",
+    ));
+    items.push(TrayItemSpec::submenu_end());
+
+    // Tail key mode submenu
+    items.push(TrayItemSpec::submenu_start(t(lang, "tray.tail_menu")));
+    items.push(TrayItemSpec::check(
+        "tail:smart",
+        t(lang, "tray.tail_smart"),
+        s.tail_key_mode == "smart",
+    ));
+    items.push(TrayItemSpec::check(
+        "tail:custom",
+        t(lang, "tray.tail_custom"),
+        s.tail_key_mode == "custom",
+    ));
+    items.push(TrayItemSpec::check(
+        "tail:edge",
+        t(lang, "tray.tail_edge"),
+        s.tail_key_mode == "edge",
+    ));
+    items.push(TrayItemSpec::check(
+        "tail:off",
+        t(lang, "tray.tail_off"),
+        s.tail_key_mode == "off",
+    ));
+    items.push(TrayItemSpec::separator());
+    items.push(TrayItemSpec::item(
+        "tail_pick_keys",
+        t(lang, "tray.tail_pick"),
+        true,
     ));
     items.push(TrayItemSpec::submenu_end());
 
@@ -160,6 +202,23 @@ pub fn build_tray_items(s: &AppSettings, paused: bool) -> Vec<TrayItemSpec> {
         t(lang, platform_click_through_key()),
         s.click_through_locked,
     ));
+    items.push(TrayItemSpec::submenu_start(t(lang, "tray.hover_fade_menu")));
+    items.push(TrayItemSpec::check(
+        "hover_fade:off",
+        t(lang, "tray.hover_fade_off"),
+        s.hover_fade_mode == "off",
+    ));
+    items.push(TrayItemSpec::check(
+        "hover_fade:ctrl",
+        t(lang, platform_hover_fade_ctrl_key()),
+        s.hover_fade_mode == "ctrl",
+    ));
+    items.push(TrayItemSpec::check(
+        "hover_fade:locked",
+        t(lang, "tray.hover_fade_locked"),
+        s.hover_fade_mode == "locked",
+    ));
+    items.push(TrayItemSpec::submenu_end());
     items.push(TrayItemSpec::check(
         "toggle_privacy",
         t(lang, "tray.privacy_guard"),
@@ -176,15 +235,36 @@ pub fn build_tray_items(s: &AppSettings, paused: bool) -> Vec<TrayItemSpec> {
         s.sound_enabled,
     ));
     items.push(TrayItemSpec::check(
+        "toggle_idle_purr",
+        t(lang, "tray.idle_purr_toggle"),
+        s.idle_purr_enabled,
+    ));
+    items.push(TrayItemSpec::check(
         "toggle_typing_sound",
         t(lang, "tray.typing_sound_toggle"),
         s.typing_sound_enabled,
     ));
+    let effectively_muted = s.sound_muted || s.sound_volume <= 0.001;
+    items.push(TrayItemSpec::submenu_start(t(lang, "tray.volume_menu")));
+    for (id, label, val) in [
+        ("vol:100", "100%", 1.00_f64),
+        ("vol:75", "75%", 0.75),
+        ("vol:50", "50%", 0.50),
+        ("vol:25", "25%", 0.25),
+    ] {
+        items.push(TrayItemSpec::check(
+            id,
+            label,
+            !effectively_muted && (s.sound_volume - val).abs() < 0.02,
+        ));
+    }
+    items.push(TrayItemSpec::separator());
     items.push(TrayItemSpec::check(
         "toggle_mute",
         t(lang, "tray.sound_muted"),
-        s.sound_muted,
+        effectively_muted,
     ));
+    items.push(TrayItemSpec::submenu_end());
     items.push(TrayItemSpec::submenu_end());
 
     // System submenu
@@ -209,18 +289,74 @@ pub fn build_tray_items(s: &AppSettings, paused: bool) -> Vec<TrayItemSpec> {
         t(lang, "tray.mcp_toggle"),
         s.mcp_enabled,
     ));
+    items.push(TrayItemSpec::submenu_start(t(lang, "tray.fps_menu")));
+    items.push(TrayItemSpec::check(
+        "fps:0",
+        t(lang, "tray.fps_auto"),
+        s.fps_cap == 0,
+    ));
+    items.push(TrayItemSpec::check(
+        "fps:60",
+        t(lang, "tray.fps_60"),
+        s.fps_cap == 60,
+    ));
+    items.push(TrayItemSpec::check(
+        "fps:30",
+        t(lang, "tray.fps_30"),
+        s.fps_cap == 30,
+    ));
+    items.push(TrayItemSpec::submenu_end());
     items.push(TrayItemSpec::separator());
     let obs_port = if s.obs_port == 0 { 27421 } else { s.obs_port };
+    items.push(TrayItemSpec::submenu_start(t(lang, "tray.obs_menu")));
     items.push(TrayItemSpec::check(
         "toggle_obs",
         tf(lang, "tray.obs_toggle", &[("port", obs_port.to_string())]),
         s.obs_enabled,
     ));
     items.push(TrayItemSpec::check(
+        "toggle_obs_hide_pet",
+        t(lang, "tray.obs_hide_pet"),
+        s.obs_enabled && s.obs_hide_pet,
+    ));
+    items.push(TrayItemSpec::item(
+        "obs_open_browser",
+        t(lang, "tray.obs_open_browser"),
+        true,
+    ));
+    items.push(TrayItemSpec::separator());
+    items.push(TrayItemSpec::check(
         "toggle_live",
         t(lang, "tray.live_capture_toggle"),
         s.live_capture_enabled,
     ));
+    items.push(TrayItemSpec::check(
+        "toggle_live_hide_pet",
+        t(lang, "tray.live_hide_pet"),
+        s.live_capture_enabled && s.live_hide_pet,
+    ));
+    items.push(TrayItemSpec::separator());
+    items.push(TrayItemSpec::submenu_start(t(
+        lang,
+        "tray.obs_eye_anchor_menu",
+    )));
+    for (anchor, key) in [
+        ("center", "menu.obs_eye_anchor_center"),
+        ("bottom-left", "menu.obs_eye_anchor_bottom_left"),
+        ("bottom-right", "menu.obs_eye_anchor_bottom_right"),
+        ("top-left", "menu.obs_eye_anchor_top_left"),
+        ("top-right", "menu.obs_eye_anchor_top_right"),
+        ("left", "menu.obs_eye_anchor_left"),
+        ("right", "menu.obs_eye_anchor_right"),
+    ] {
+        items.push(TrayItemSpec::check(
+            format!("obs_anchor:{}", anchor),
+            t(lang, key),
+            s.obs_eye_anchor == anchor,
+        ));
+    }
+    items.push(TrayItemSpec::submenu_end());
+    items.push(TrayItemSpec::submenu_end());
     items.push(TrayItemSpec::separator());
     items.push(TrayItemSpec::item(
         "desktop_shortcut",
@@ -362,6 +498,25 @@ pub fn handle_tray_action(app: &AppHandle, id: &str) {
         "feed_treat" => {
             crate::app::trigger_treat_feed_internal(app, None);
         }
+        "tail_pick_keys" => {
+            crate::app::close_context_menu(app);
+            crate::app::set_pet_visible(app, true);
+            let _ = app.emit("kuro-open-tail-picker", ());
+        }
+        "obs_open_browser" => {
+            let mut patch = app.state::<AppState>().settings.lock().unwrap().clone();
+            if patch.obs_port == 0 {
+                patch.obs_port = 27421;
+            }
+            let port = patch.obs_port;
+            if !patch.obs_enabled {
+                patch.obs_enabled = true;
+                let _ = crate::app::update_settings(app, patch);
+            } else {
+                crate::obs::sync_obs_server(app, true, port);
+            }
+            crate::updater::open_url_in_browser(&crate::obs::obs_url(port));
+        }
         "reset_pos" => {
             crate::app::reset_window_position(app);
         }
@@ -444,8 +599,29 @@ pub fn handle_tray_action(app: &AppHandle, id: &str) {
                 }
             } else if let Some(kb) = id.strip_prefix("kb:") {
                 patch.keyboard_layout = kb.to_string();
+            } else if let Some(finish) = id.strip_prefix("finish:") {
+                patch.white_keyboard = finish == "white";
             } else if let Some(orient) = id.strip_prefix("orient:") {
                 patch.keyboard_orientation = orient.to_string();
+            } else if let Some(tail) = id.strip_prefix("tail:") {
+                patch.tail_key_mode = tail.to_string();
+            } else if let Some(hf) = id.strip_prefix("hover_fade:") {
+                patch.hover_fade_mode = hf.to_string();
+            } else if let Some(anchor) = id.strip_prefix("obs_anchor:") {
+                patch.obs_eye_anchor = anchor.to_string();
+            } else if let Some(fps_s) = id.strip_prefix("fps:") {
+                if let Ok(fps) = fps_s.parse::<u16>() {
+                    patch.fps_cap = fps;
+                } else {
+                    changed = false;
+                }
+            } else if let Some(vol_s) = id.strip_prefix("vol:") {
+                if let Ok(pct) = vol_s.parse::<f64>() {
+                    patch.sound_volume = (pct / 100.0).clamp(0.0, 1.0);
+                    patch.sound_muted = false;
+                } else {
+                    changed = false;
+                }
             } else if let Some(rm) = id.strip_prefix("render:") {
                 patch.render_mode = rm.to_string();
             } else if let Some(lang) = id.strip_prefix("lang:") {
@@ -458,10 +634,21 @@ pub fn handle_tray_action(app: &AppHandle, id: &str) {
                     }
                     "toggle_bubbles" => patch.show_key_bubbles = !patch.show_key_bubbles,
                     "toggle_sound" => patch.sound_enabled = !patch.sound_enabled,
+                    "toggle_idle_purr" => patch.idle_purr_enabled = !patch.idle_purr_enabled,
                     "toggle_typing_sound" => {
                         patch.typing_sound_enabled = !patch.typing_sound_enabled
                     }
-                    "toggle_mute" => patch.sound_muted = !patch.sound_muted,
+                    "toggle_mute" => {
+                        let currently_muted = patch.sound_muted || patch.sound_volume <= 0.001;
+                        if currently_muted {
+                            patch.sound_muted = false;
+                            if patch.sound_volume <= 0.001 {
+                                patch.sound_volume = 0.5;
+                            }
+                        } else {
+                            patch.sound_muted = true;
+                        }
+                    }
                     "toggle_top" => patch.always_on_top = !patch.always_on_top,
                     "toggle_yield_fullscreen" => {
                         patch.yield_on_fullscreen = !patch.yield_on_fullscreen
@@ -477,13 +664,78 @@ pub fn handle_tray_action(app: &AppHandle, id: &str) {
                     }
                     "toggle_mcp" => patch.mcp_enabled = !patch.mcp_enabled,
                     "toggle_obs" => patch.obs_enabled = !patch.obs_enabled,
+                    "toggle_obs_hide_pet" => {
+                        let next_hide = !(patch.obs_enabled && patch.obs_hide_pet);
+                        if next_hide {
+                            patch.obs_enabled = true;
+                        }
+                        patch.obs_hide_pet = next_hide;
+                    }
                     "toggle_live" => patch.live_capture_enabled = !patch.live_capture_enabled,
+                    "toggle_live_hide_pet" => {
+                        let next_hide = !(patch.live_capture_enabled && patch.live_hide_pet);
+                        if next_hide {
+                            patch.live_capture_enabled = true;
+                        }
+                        patch.live_hide_pet = next_hide;
+                    }
                     _ => changed = false,
                 }
             }
             if changed {
                 let _ = crate::app::update_settings(app, patch);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gtk_shell::{TRAY_ITEM_SUBMENU_END, TRAY_ITEM_SUBMENU_START};
+
+    #[test]
+    fn tray_menu_submenus_are_balanced_and_include_v519_controls() {
+        let s = AppSettings::default();
+        let items = build_tray_items(&s, false);
+        let mut depth: i32 = 0;
+        let mut max_depth: i32 = 0;
+        for it in &items {
+            if it.kind == TRAY_ITEM_SUBMENU_START {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            } else if it.kind == TRAY_ITEM_SUBMENU_END {
+                depth -= 1;
+                assert!(depth >= 0, "unmatched submenu_end in tray menu");
+            }
+        }
+        assert_eq!(depth, 0, "unclosed submenu_start in tray menu");
+        assert!(max_depth < 8, "submenu nesting exceeds C stack[8]");
+
+        let ids: Vec<&str> = items.iter().filter_map(|i| i.id.as_deref()).collect();
+        for required in [
+            "hover_fade:off",
+            "hover_fade:ctrl",
+            "hover_fade:locked",
+            "toggle_idle_purr",
+            "vol:100",
+            "fps:0",
+            "fps:60",
+            "fps:30",
+            "finish:black",
+            "tail:smart",
+            "obs_anchor:center",
+            "obs_open_browser",
+            "toggle_obs_hide_pet",
+            "toggle_live_hide_pet",
+        ] {
+            assert!(ids.contains(&required), "missing tray item: {required}");
+        }
+        for forbidden in ["typing_sound_profile", "crown", "gold_rod"] {
+            assert!(
+                !ids.iter().any(|id| id.contains(forbidden)),
+                "forbidden tray item matched {forbidden}"
+            );
         }
     }
 }

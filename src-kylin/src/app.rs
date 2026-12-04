@@ -66,6 +66,7 @@ struct WindowCursorInfo {
     inside_window: bool,
     over_cat: bool,
     alt_override: bool,
+    hover_fade: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -105,6 +106,9 @@ pub struct AppState {
     pub mcp_enabled: Arc<AtomicBool>,
     pub update_banner_open: Arc<AtomicBool>,
     pub treat_active: Arc<AtomicBool>,
+    pub fishing_active: Arc<AtomicBool>,
+    pub fishing_snapshot: Mutex<Option<Value>>,
+    pub display_sleeping: Arc<AtomicBool>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
     pub peek_preview_edge: Arc<Mutex<String>>,
@@ -115,6 +119,12 @@ pub struct AppState {
 
 static LINUX_LIVE_PREVIEW_RAN: AtomicBool = AtomicBool::new(false);
 static APP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static LIVE_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn is_live_window_open() -> bool {
+    LIVE_WINDOW_OPEN.load(Ordering::Acquire)
+}
 
 pub fn linux_window_client_rect(win: &WebviewWindow) -> Option<(i32, i32, u32, u32)> {
     let pos = win.inner_position().or_else(|_| win.outer_position()).ok()?;
@@ -380,14 +390,39 @@ fn compute_side_menu_pos(
     (mx, (py + ph - mh).clamp(min_y, max_y))
 }
 
-fn side_menu_geometry(app: &AppHandle) -> Option<(i32, i32, f64, f64)> {
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct VisualHorizontalBounds {
+    left: f64,
+    right: f64,
+}
+
+fn side_menu_geometry(
+    app: &AppHandle,
+    visual_bounds: Option<VisualHorizontalBounds>,
+) -> Option<(i32, i32, f64, f64)> {
     let main_win = app.get_webview_window("main")?;
     let sf = main_win.scale_factor().unwrap_or(1.0);
     let (raw_x, raw_y, raw_w, raw_h) = linux_window_client_rect(&main_win)?;
     let (px, py, pw, ph) =
         bubble_headroom::strip_headroom_rect(app, raw_x, raw_y, raw_w as i32, raw_h as i32);
     let pet_w = handover_stage::hit_width(app, sf, f64::from(pw)).round() as i32;
-    let pet_rect = (px, py, pet_w, ph);
+    let mut pet_rect = (px, py, pet_w, ph);
+    if let Some(vb) = visual_bounds {
+        if vb.left.is_finite() && vb.right.is_finite() && vb.right > vb.left + 20.0 {
+            let (rx, ry, rw, rh) = pet_rect;
+            let min_w = (120.0 * sf).round() as i32;
+            let left_phys = (vb.left * sf).round().clamp(0.0, (rw - min_w).max(0) as f64) as i32;
+            let right_phys = (vb.right * sf)
+                .round()
+                .clamp((left_phys + min_w) as f64, rw as f64) as i32;
+            pet_rect = (rx + left_phys, ry, (right_phys - left_phys).max(min_w), rh);
+        }
+    } else if app.state::<AppState>().fishing_active.load(Ordering::Relaxed) {
+        // Fallback when opened from system tray while fishing: trim the invisible mouse/keyboard right air
+        let (rx, ry, rw, rh) = pet_rect;
+        let trimmed_w = (f64::from(rw) * 0.64).round().max(120.0 * sf) as i32;
+        pet_rect = (rx, ry, trimmed_w.min(rw), rh);
+    }
 
     let mon = main_win
         .current_monitor()
@@ -537,7 +572,7 @@ fn reposition_context_menu_if_open(app: &AppHandle) {
     if !menu_win.is_visible().unwrap_or(false) {
         return;
     }
-    if let Some((mx, my, lw, lh)) = side_menu_geometry(app) {
+    if let Some((mx, my, lw, lh)) = side_menu_geometry(app, None) {
         let _ = menu_win.set_logical_size(LogicalSize::new(lw, lh));
         let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
     }
@@ -556,6 +591,10 @@ fn should_run_periodic_webview_trim(
         && !menu_open
         && !dragging
         && !recent_input
+}
+
+pub fn trim_os_idle_memory(_app: &tauri::AppHandle, force: bool) {
+    trim_kylin_memory(force);
 }
 
 fn trim_kylin_memory(force: bool) {
@@ -662,13 +701,14 @@ fn schedule_side_menu_idle_destroy(app: AppHandle) {
 fn open_context_menu_with_anchor(
     app: &AppHandle,
     tray_anchor: Option<(i32, i32)>,
+    visual_bounds: Option<VisualHorizontalBounds>,
 ) -> Result<(), String> {
     let (geom, anchored_to_tray) = match tray_anchor {
         Some(anchor) => match tray_menu_geometry(app, anchor) {
             Some(g) => (Some(g), true),
-            None => (side_menu_geometry(app), false),
+            None => (side_menu_geometry(app, visual_bounds), false),
         },
-        None => (side_menu_geometry(app), false),
+        None => (side_menu_geometry(app, visual_bounds), false),
     };
     let Some((mx, my, lw, lh)) = geom else {
         return Err("menu_geometry returned None".into());
@@ -724,8 +764,11 @@ fn open_context_menu_with_anchor(
     Ok(())
 }
 
-pub fn open_context_menu(app: &AppHandle) -> Result<(), String> {
-    open_context_menu_with_anchor(app, None)
+pub fn open_context_menu(
+    app: &AppHandle,
+    visual_bounds: Option<VisualHorizontalBounds>,
+) -> Result<(), String> {
+    open_context_menu_with_anchor(app, None, visual_bounds)
 }
 
 pub fn open_context_menu_from_tray(app: &AppHandle) -> Result<(), String> {
@@ -738,7 +781,7 @@ pub fn open_context_menu_from_tray(app: &AppHandle) -> Result<(), String> {
     } else {
         None
     };
-    open_context_menu_with_anchor(app, tray_anchor)
+    open_context_menu_with_anchor(app, tray_anchor, None)
 }
 
 pub fn close_context_menu(app: &AppHandle) {
@@ -754,6 +797,7 @@ pub fn close_context_menu(app: &AppHandle) {
 pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
     let state = app.state::<AppState>();
     if !enabled {
+        LIVE_WINDOW_OPEN.store(false, Ordering::Release);
         if let Some(w) = app.get_webview_window("live") {
             let _ = w.destroy();
         }
@@ -765,6 +809,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
     if let Some(existing) = app.get_webview_window("live") {
         let _ = existing.set_logical_size(LogicalSize::new(lw, lh));
         let _ = existing.show();
+        LIVE_WINDOW_OPEN.store(true, Ordering::Release);
         return;
     }
 
@@ -778,7 +823,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
 
     let url = state.bridge.page_url("obs.html?live=1");
     let init_script = state.bridge.build_init_script("live");
-    let _ = state.win_mgr.create_window(WindowCreateOptions {
+    let created = state.win_mgr.create_window(WindowCreateOptions {
         label: "live".to_string(),
         title: "KuroCat Live".to_string(),
         url,
@@ -794,11 +839,15 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
         accept_focus: true,
         initial_visible: true,
     });
+    if created.is_ok() {
+        LIVE_WINDOW_OPEN.store(true, Ordering::Release);
+    }
     state.live_creating.store(false, Ordering::Release);
 }
 
 fn close_live_capture_window(app: &AppHandle) {
     let state = app.state::<AppState>();
+    LIVE_WINDOW_OPEN.store(false, Ordering::Release);
     if let Some(w) = app.get_webview_window("live") {
         let _ = w.destroy();
     }
@@ -906,6 +955,8 @@ pub fn update_settings(app: &AppHandle, mut patch: AppSettings) -> AppSettings {
     patch.tablet_mode = config::normalize_tablet_mode(&patch.tablet_mode);
     patch.gamepad_mode = config::normalize_gamepad_mode(&patch.gamepad_mode);
     patch.eye_gaze_mode = config::normalize_eye_gaze_mode(&patch.eye_gaze_mode);
+    patch.hover_fade_mode = config::normalize_hover_fade_mode(&patch.hover_fade_mode);
+    patch.obs_eye_anchor = config::normalize_obs_eye_anchor(&patch.obs_eye_anchor);
     patch.fps_cap = config::normalize_fps_cap(patch.fps_cap);
     patch.language = config::normalize_language(&patch.language);
     patch.pause_hotkey = config::normalize_pause_hotkey(&patch.pause_hotkey);
@@ -918,6 +969,9 @@ pub fn update_settings(app: &AppHandle, mut patch: AppSettings) -> AppSettings {
     };
     if should_cancel_stage {
         handover_stage::cancel(app);
+    }
+    if !patch.lao_wu_handover {
+        handover_stage::ensure_canonical_width(app);
     }
 
     let (
@@ -1151,7 +1205,12 @@ fn run_linux_x11_native_drag(app: &AppHandle) -> bool {
         LINUX_LIVE_PREVIEW_RAN.store(false, Ordering::Release);
         return false;
     };
-    if !initial_ptr.2 {
+    let mut middle_initial = if !initial_ptr.2 {
+        gtk_shell::is_middle_button_down()
+    } else {
+        false
+    };
+    if !initial_ptr.2 && !middle_initial {
         for _ in 0..2 {
             std::thread::sleep(Duration::from_millis(8));
             if let Some(p) = input_hook::linux_hook::query_pointer_state() {
@@ -1159,16 +1218,21 @@ fn run_linux_x11_native_drag(app: &AppHandle) -> bool {
                 if p.2 {
                     break;
                 }
+                if gtk_shell::is_middle_button_down() {
+                    middle_initial = true;
+                    break;
+                }
             } else {
                 break;
             }
         }
-        if !initial_ptr.2 {
-            // User already released Button 1 before IPC arrived; return `true` so we never
+        if !initial_ptr.2 && !middle_initial {
+            // User already released Button 1/2 before IPC arrived; return `true` so we never
             // start a stuck `_NET_WM_MOVERESIZE` fallback drag after mouse-up.
             return true;
         }
     }
+    let drag_via_middle = middle_initial && !initial_ptr.2;
 
     let Some(win) = app.get_webview_window("main") else {
         return true;
@@ -1259,7 +1323,12 @@ fn run_linux_x11_native_drag(app: &AppHandle) -> bool {
         let Some((cur_x, cur_y, left_down)) = input_hook::linux_hook::query_pointer_state() else {
             break;
         };
-        if !left_down {
+        let btn_down = if drag_via_middle {
+            gtk_shell::is_middle_button_down()
+        } else {
+            left_down
+        };
+        if !btn_down {
             break;
         }
 
@@ -1299,18 +1368,22 @@ fn run_linux_x11_native_drag(app: &AppHandle) -> bool {
                 let ms = mon.size();
                 (mp.x, mp.y, ms.width as i32, ms.height as i32)
             };
-            let detected_edge = detect_linux_edge_peek_after_drag(
-                cur_x,
-                cur_y,
-                tx + ins.left,
-                ty + ins.top,
-                pet_w,
-                pet_h,
-                wx,
-                wy,
-                ww,
-                wh,
-            );
+            let detected_edge = if state.fishing_active.load(Ordering::Relaxed) {
+                "none"
+            } else {
+                detect_linux_edge_peek_after_drag(
+                    cur_x,
+                    cur_y,
+                    tx + ins.left,
+                    ty + ins.top,
+                    pet_w,
+                    pet_h,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                )
+            };
             if detected_edge == "none" {
                 suppress_edge = None;
             }
@@ -1454,18 +1527,22 @@ fn wait_linux_drag_end(app: &AppHandle) -> bool {
                         work.size.height as i32,
                     );
                     let ins = bubble_headroom::insets_phys(app);
-                    let detected_edge = detect_linux_edge_peek_after_drag(
-                        cur_x,
-                        cur_y,
-                        eff_x + ins.left,
-                        eff_y + ins.top,
-                        (win_w - ins.left - ins.right).max(1),
-                        (win_h - ins.top).max(1),
-                        wx,
-                        wy,
-                        ww,
-                        wh,
-                    );
+                    let detected_edge = if state.fishing_active.load(Ordering::Relaxed) {
+                        "none"
+                    } else {
+                        detect_linux_edge_peek_after_drag(
+                            cur_x,
+                            cur_y,
+                            eff_x + ins.left,
+                            eff_y + ins.top,
+                            (win_w - ins.left - ins.right).max(1),
+                            (win_h - ins.top).max(1),
+                            wx,
+                            wy,
+                            ww,
+                            wh,
+                        )
+                    };
                     if detected_edge == "none" {
                         suppress_edge = None;
                     }
@@ -1519,6 +1596,14 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
         .unwrap_or_else(|_| "none".to_string());
     let _ = app.emit("kuro-peek-preview", "none");
 
+    if state.fishing_active.load(Ordering::Relaxed) {
+        if let Ok(mut g) = state.peek_edge.lock() {
+            *g = "none".to_string();
+        }
+        let _ = app.emit("kuro-peek-edge", "none");
+        return "none".to_string();
+    }
+
     let mut detected = previewed;
     if let Some(win) = app.get_webview_window("main") {
         if let Some((raw_x, raw_y, raw_w, raw_h)) = linux_window_client_rect(&win) {
@@ -1570,15 +1655,47 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
     detected
 }
 
+fn is_sentinel_offscreen_pos(x: i32, y: i32) -> bool {
+    x <= -10_000 || y <= -10_000 || x >= 30_000 || y >= 30_000
+}
+
+fn is_window_visible_on_monitors(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    monitors: &[(i32, i32, i32, i32)],
+) -> bool {
+    if is_sentinel_offscreen_pos(x, y) || monitors.is_empty() {
+        return false;
+    }
+    let w = w.max(1);
+    let h = h.max(1);
+    let min_vis_x = (w / 4).clamp(16, 48).min(w);
+    let min_vis_y = (h / 4).clamp(16, 48).min(h);
+    let x1 = i64::from(x) + i64::from(w);
+    let y1 = i64::from(y) + i64::from(h);
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        if mw <= 0 || mh <= 0 {
+            return false;
+        }
+        let ox = (x1.min(i64::from(mx) + i64::from(mw)) - i64::from(x).max(i64::from(mx))).max(0);
+        let oy = (y1.min(i64::from(my) + i64::from(mh)) - i64::from(y).max(i64::from(my))).max(0);
+        ox >= i64::from(min_vis_x) && oy >= i64::from(min_vis_y)
+    })
+}
+
 fn save_window_pos(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         if let Some((x, y, _, _)) = linux_window_client_rect(&win) {
             let ins = bubble_headroom::insets_phys(app);
-            {
+            let pet_x = x + ins.left;
+            let pet_y = y + ins.top;
+            if !is_sentinel_offscreen_pos(pet_x, pet_y) {
                 let state = app.state::<AppState>();
                 let mut s = state.settings.lock().unwrap();
-                s.x = Some(x + ins.left);
-                s.y = Some(y + ins.top);
+                s.x = Some(pet_x);
+                s.y = Some(pet_y);
                 save_settings(&s);
             }
             if ins.is_active() {
@@ -1829,6 +1946,7 @@ pub fn shutdown_pet_windows() {
 
 pub fn quit_app(app: &AppHandle) {
     APP_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    LIVE_WINDOW_OPEN.store(false, Ordering::Release);
     input_hook::set_hooks_paused(true);
     shutdown_pet_windows();
     let state = app.state::<AppState>();
@@ -2015,6 +2133,61 @@ pub(crate) fn linux_is_remote_desktop_wm_class(wm_class: &str) -> bool {
         .any(|tok| RDP_CLASSES.iter().any(|&c| tok == c || tok.contains(c)))
 }
 
+/// Determines whether hover-peek transparency & temporary click-through should activate
+/// for the current hit-test tick (#211).
+fn compute_hover_fade_active(
+    mode: &str,
+    inside_pet: bool,
+    click_through_locked: bool,
+    alt_override: bool,
+    ctrl_pressed: bool,
+    suppressed_by_interaction: bool,
+) -> bool {
+    if !inside_pet || alt_override || suppressed_by_interaction {
+        return false;
+    }
+    match mode {
+        "ctrl" => ctrl_pressed,
+        "locked" => ctrl_pressed || click_through_locked,
+        _ => false,
+    }
+}
+
+/// Decides whether `start_hit_test_loop` needs to emit a `kuro-cursor` WebView event (#161).
+#[allow(clippy::too_many_arguments)]
+fn should_emit_kuro_cursor(
+    state_changed: bool,
+    cursor_moved: bool,
+    gap_elapsed: bool,
+    inside_pet: bool,
+    last_inside_pet: bool,
+    over_cat: bool,
+    last_over_cat: bool,
+    alt_override: bool,
+    last_alt_override: bool,
+    near_local_gaze: bool,
+    last_near_local_gaze: bool,
+    eye_gaze_is_window: bool,
+    has_recent_global_mouse: bool,
+) -> bool {
+    if state_changed {
+        return true;
+    }
+    if !cursor_moved || !gap_elapsed {
+        return false;
+    }
+    eye_gaze_is_window
+        || !has_recent_global_mouse
+        || inside_pet
+        || last_inside_pet
+        || over_cat
+        || last_over_cat
+        || alt_override
+        || last_alt_override
+        || near_local_gaze
+        || last_near_local_gaze
+}
+
 fn start_hit_test_loop(app: AppHandle) {
     std::thread::Builder::new()
         .name("kuro-kylin-hittest".to_string())
@@ -2024,6 +2197,8 @@ fn start_hit_test_loop(app: AppHandle) {
             let mut last_inside_pet = false;
             let mut last_alt_override = false;
             let mut last_effective_locked = false;
+            let mut last_hover_fade = false;
+            let mut last_near_local_gaze = false;
             let mut last_cursor_emit = Instant::now() - Duration::from_secs(1);
             let mut last_region_spec: Option<LinuxInputRegionSpec> = None;
             let mut last_mon_sync = Instant::now() - Duration::from_secs(10);
@@ -2039,6 +2214,10 @@ fn start_hit_test_loop(app: AppHandle) {
                 let state = app.state::<AppState>();
                 if state.paused_guard.load(Ordering::Relaxed) {
                     sleep_ms = 120;
+                    continue;
+                }
+                if state.display_sleeping.load(Ordering::Acquire) {
+                    sleep_ms = 500;
                     continue;
                 }
                 let Some(win) = app.get_webview_window("main") else {
@@ -2075,15 +2254,31 @@ fn start_hit_test_loop(app: AppHandle) {
                 let win_log_w = (win_w / sf).round().max(1.0) as i32;
                 let win_log_h = (win_h / sf).round().max(1.0) as i32;
 
-                let (locked, always_on_top, yield_on_fullscreen, layout_str, scale, is_2d_stage) = {
+                let (
+                    locked,
+                    hover_fade_mode,
+                    always_on_top,
+                    yield_on_fullscreen,
+                    layout_str,
+                    scale,
+                    is_2d_stage,
+                    eye_gaze_is_window,
+                ) = {
                     let s = state.settings.lock().unwrap();
+                    let hf_mode: &'static str = match s.hover_fade_mode.as_str() {
+                        "ctrl" => "ctrl",
+                        "locked" => "locked",
+                        _ => "off",
+                    };
                     (
                         s.click_through_locked,
+                        hf_mode,
                         s.always_on_top,
                         s.yield_on_fullscreen,
                         s.keyboard_layout.clone(),
                         s.scale,
                         s.render_mode == "2d" || s.cat_breed == "dafeiyu",
+                        s.eye_gaze_mode == "window",
                     )
                 };
                 let layout_static: &'static str = match layout_str.as_str() {
@@ -2106,6 +2301,7 @@ fn start_hit_test_loop(app: AppHandle) {
                 let is_menu = state.menu_open.load(Ordering::Acquire);
                 let is_banner = state.update_banner_open.load(Ordering::Acquire);
                 let is_treat = state.treat_active.load(Ordering::Acquire);
+                let is_fishing = state.fishing_active.load(Ordering::Acquire);
                 let picker_bounds = *state.tail_picker_bounds.lock().unwrap();
 
                 if always_on_top && !is_menu && picker_bounds.is_none() && !is_drag {
@@ -2132,8 +2328,23 @@ fn start_hit_test_loop(app: AppHandle) {
                     unix_yielded_rdp = false;
                 }
 
-                let alt_override = locked && input_hook::linux_hook::is_alt_pressed();
+                let alt_pressed = input_hook::linux_hook::is_alt_pressed();
+                let alt_override = locked && alt_pressed;
                 let effective_locked = locked && !alt_override;
+                let ctrl_pressed = if hover_fade_mode != "off" {
+                    input_hook::linux_hook::is_ctrl_pressed()
+                } else {
+                    false
+                };
+                let ctrl_click_through = (hover_fade_mode == "ctrl" || hover_fade_mode == "locked")
+                    && !alt_pressed
+                    && !is_drag
+                    && !is_menu
+                    && !is_banner
+                    && !is_treat
+                    && !is_fishing
+                    && picker_bounds.is_none()
+                    && ctrl_pressed;
 
                 let ins_log = bubble_headroom::sanitize_log_insets_for_window(
                     bubble_headroom::insets_log(&app),
@@ -2196,8 +2407,8 @@ fn start_hit_test_loop(app: AppHandle) {
                 let spec = LinuxInputRegionSpec {
                     win_log_w,
                     win_log_h,
-                    full_capture: is_drag || is_treat,
-                    locked: effective_locked && !is_treat,
+                    full_capture: is_drag || is_treat || is_fishing,
+                    locked: (effective_locked || ctrl_click_through) && !(is_treat || is_fishing),
                     layout: layout_static,
                     scale_millis: (scale.clamp(0.20, 1.50) * 1000.0).round() as u16,
                     peek_edge: peek_static,
@@ -2250,6 +2461,25 @@ fn start_hit_test_loop(app: AppHandle) {
                     (rx, ry)
                 };
                 let inside_pet = (0.0..=1.0).contains(&pet_rx) && (0.0..=1.0).contains(&pet_ry);
+                let inside_pet_area = if peek_static == "left" || peek_static == "right" {
+                    inside
+                } else {
+                    inside_pet
+                };
+                let hover_fade_suppressed = is_drag
+                    || is_menu
+                    || is_banner
+                    || is_treat
+                    || is_fishing
+                    || picker_bounds.is_some();
+                let hover_fade_active = compute_hover_fade_active(
+                    hover_fade_mode,
+                    inside_pet_area,
+                    locked,
+                    alt_override,
+                    ctrl_pressed,
+                    hover_fade_suppressed,
+                );
 
                 let (raw_over_cat, _) = if peek_static == "left" || peek_static == "right" {
                     if inside {
@@ -2262,12 +2492,17 @@ fn start_hit_test_loop(app: AppHandle) {
                 } else {
                     (false, false)
                 };
-                let over_cat = if effective_locked { false } else { raw_over_cat };
+                let over_cat = if effective_locked || hover_fade_active {
+                    false
+                } else {
+                    raw_over_cat
+                };
 
                 let state_changed = over_cat != last_over_cat
                     || inside_pet != last_inside_pet
                     || alt_override != last_alt_override
-                    || effective_locked != last_effective_locked;
+                    || effective_locked != last_effective_locked
+                    || hover_fade_active != last_hover_fade;
                 let cursor_moved = last_cursor.0 == i32::MIN
                     || (cx - last_cursor.0).abs() > 1
                     || (cy - last_cursor.1).abs() > 1;
@@ -2275,22 +2510,46 @@ fn start_hit_test_loop(app: AppHandle) {
                 let min_emit_gap = if inside_pet {
                     Duration::from_millis(30)
                 } else if game_now {
-                    Duration::from_millis(65)
+                    Duration::from_millis(80)
                 } else {
                     Duration::from_millis(45)
                 };
+                let gap_elapsed = last_cursor_emit.elapsed() >= min_emit_gap;
+                let near_local_gaze = (pet_rx - 0.5).hypot(pet_ry - 0.42) <= 0.95;
+                let has_recent_global_mouse = input_hook::has_recent_global_mouse_emit(1_500);
 
-                if state_changed || (cursor_moved && last_cursor_emit.elapsed() >= min_emit_gap) {
+                if cursor_moved
+                    && gap_elapsed
+                    && !input_hook::linux_hook::has_recent_motion_event(300)
+                {
+                    input_hook::linux_hook::emit_polled_mouse_move(cx, cy);
+                }
+
+                if should_emit_kuro_cursor(
+                    state_changed,
+                    cursor_moved,
+                    gap_elapsed,
+                    inside_pet,
+                    last_inside_pet,
+                    over_cat,
+                    last_over_cat,
+                    alt_override,
+                    last_alt_override,
+                    near_local_gaze,
+                    last_near_local_gaze,
+                    eye_gaze_is_window,
+                    has_recent_global_mouse,
+                ) {
                     last_cursor = (cx, cy);
                     last_over_cat = over_cat;
                     last_inside_pet = inside_pet;
                     last_alt_override = alt_override;
                     last_effective_locked = effective_locked;
+                    last_hover_fade = hover_fade_active;
+                    last_near_local_gaze = near_local_gaze;
                     last_cursor_emit = Instant::now();
-                    if cursor_moved && !input_hook::linux_hook::has_recent_motion_event(300) {
-                        input_hook::linux_hook::emit_polled_mouse_move(cx, cy);
-                    }
-                    let _ = app.emit(
+                    let _ = app.emit_to(
+                        "main",
                         "kuro-cursor",
                         WindowCursorInfo {
                             rel_x: pet_rx,
@@ -2298,16 +2557,24 @@ fn start_hit_test_loop(app: AppHandle) {
                             inside_window: inside_pet,
                             over_cat,
                             alt_override,
+                            hover_fade: hover_fade_active,
                         },
                     );
                 }
 
                 let near = (-0.15..=1.15).contains(&rx) && (-0.15..=1.15).contains(&ry);
-                sleep_ms = if near || is_drag || is_menu || picker_bounds.is_some() || alt_override
+                sleep_ms = if near
+                    || is_drag
+                    || is_menu
+                    || is_treat
+                    || is_fishing
+                    || picker_bounds.is_some()
+                    || alt_override
+                    || hover_fade_active
                 {
                     25
                 } else if game_now {
-                    65
+                    80
                 } else {
                     50
                 };
@@ -2436,7 +2703,8 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
         "trackpad_unavailable" => json_ok(json!(true)),
         "is_win7_ulw_mode" => json_ok(json!(false)),
         "trim_idle_memory" => {
-            trim_kylin_memory(false);
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            trim_kylin_memory(force);
             json_ok(Value::Null)
         }
         "win7_present_frame" | "win7_sync_overlay" | "restart_as_admin"
@@ -2481,10 +2749,16 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             let updated = update_settings(app, patch);
             IpcReply::Json(serde_json::to_string(&updated).unwrap_or_else(|_| "{}".into()))
         }
-        "open_context_menu" => match open_context_menu(app) {
-            Ok(()) => json_ok(Value::Null),
-            Err(e) => IpcReply::Error(e),
-        },
+        "open_context_menu" => {
+            let visual_bounds = args
+                .get("visualBounds")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<VisualHorizontalBounds>(v).ok());
+            match open_context_menu(app, visual_bounds) {
+                Ok(()) => json_ok(Value::Null),
+                Err(e) => IpcReply::Error(e),
+            }
+        }
         "close_context_menu" => {
             close_context_menu(app);
             json_ok(Value::Null)
@@ -2513,6 +2787,49 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             state.treat_active.store(active, Ordering::Relaxed);
+            json_ok(Value::Null)
+        }
+        "set_fishing_active" => {
+            let active = args
+                .get("active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            state.fishing_active.store(active, Ordering::Release);
+            if active {
+                handover_stage::cancel(app);
+            }
+            json_ok(Value::Null)
+        }
+        "sync_fishing_state" => {
+            let snapshot = args.get("snapshot").cloned().unwrap_or(Value::Null);
+            *state.fishing_snapshot.lock().unwrap() = Some(snapshot.clone());
+            let _ = app.emit("kuro-fishing-state", snapshot);
+            json_ok(Value::Null)
+        }
+        "get_fishing_state" => {
+            let snap = state.fishing_snapshot.lock().unwrap().clone();
+            IpcReply::Json(serde_json::to_string(&snap).unwrap_or_else(|_| "null".into()))
+        }
+        "fishing_command_from_menu" => {
+            let cmd_val = args.get("cmd").cloned().unwrap_or(Value::Null);
+            let action = cmd_val.get("action").and_then(|v| v.as_str());
+            if matches!(action, Some("start" | "feed-treat" | "summon-test")) {
+                close_context_menu(app);
+                if !state.paused_guard.load(Ordering::Relaxed) {
+                    set_pet_visible(app, true);
+                }
+                handover_stage::cancel(app);
+            }
+            match action {
+                Some("start") => {
+                    state.fishing_active.store(true, Ordering::Release);
+                }
+                Some("stop") => {
+                    state.fishing_active.store(false, Ordering::Release);
+                }
+                _ => {}
+            }
+            let _ = app.emit("kuro-fishing-cmd", cmd_val);
             json_ok(Value::Null)
         }
         "record_treat_fed" => {
@@ -2786,6 +3103,23 @@ pub fn handle_window_event(app: &AppHandle, label: &str, kind: i32) -> bool {
             quit_app(app);
             true
         }
+        ("main", gtk_shell::WIN_EVENT_DISPLAY_SLEEP) => {
+            let state = app.state::<AppState>();
+            state.display_sleeping.store(true, Ordering::Release);
+            let _ = app.emit_to("main", "kuro-display-sleep", true);
+            let _ = std::thread::Builder::new()
+                .name("kuro-kylin-sleep-trim".to_string())
+                .spawn(|| {
+                    trim_kylin_memory(true);
+                });
+            false
+        }
+        ("main", gtk_shell::WIN_EVENT_DISPLAY_WAKE) => {
+            let state = app.state::<AppState>();
+            state.display_sleeping.store(false, Ordering::Release);
+            let _ = app.emit_to("main", "kuro-display-sleep", false);
+            false
+        }
         _ => false,
     }
 }
@@ -2830,6 +3164,7 @@ pub fn run_kylin_app() -> Result<(), String> {
     });
 
     let is_first_run = !config::config_path().exists();
+    updater::init_first_run_flag(is_first_run);
     let mut initial_settings = load_settings();
     if is_first_run && initial_settings.autostart {
         if set_windows_autostart(true).is_err() {
@@ -2859,6 +3194,9 @@ pub fn run_kylin_app() -> Result<(), String> {
         mcp_enabled: mcp_enabled_arc.clone(),
         update_banner_open: Arc::new(AtomicBool::new(false)),
         treat_active: Arc::new(AtomicBool::new(false)),
+        fishing_active: Arc::new(AtomicBool::new(false)),
+        fishing_snapshot: Mutex::new(None),
+        display_sleeping: Arc::new(AtomicBool::new(false)),
         paused_guard: paused_arc.clone(),
         peek_edge: Arc::new(Mutex::new("none".to_string())),
         peek_preview_edge: Arc::new(Mutex::new("none".to_string())),
@@ -2893,10 +3231,37 @@ pub fn run_kylin_app() -> Result<(), String> {
         let sf = main_win.scale_factor().unwrap_or(1.0);
         let pw = (lw * sf).round() as i32;
         let ph = (lh * sf).round() as i32;
-        let (tx, ty) = match (initial_settings.x, initial_settings.y) {
+        let (mut tx, mut ty) = match (initial_settings.x, initial_settings.y) {
             (Some(x), Some(y)) => (x, y),
             _ => default_bottom_right_position(&app, pw, ph),
         };
+        let mon_rects: Vec<(i32, i32, i32, i32)> = main_win
+            .available_monitors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                (mp.x, mp.y, ms.width as i32, ms.height as i32)
+            })
+            .collect();
+        let offscreen = is_sentinel_offscreen_pos(tx, ty)
+            || (!mon_rects.is_empty()
+                && !is_window_visible_on_monitors(tx, ty, pw, ph, &mon_rects));
+        if offscreen {
+            eprintln!(
+                "[kurocat-kylin] saved startup position ({}, {}) is off-screen; recovering to primary display (#214)",
+                tx, ty
+            );
+            let (rx, ry) = default_bottom_right_position(&app, pw, ph);
+            tx = rx;
+            ty = ry;
+            if let Ok(mut guard) = settings_arc.lock() {
+                guard.x = Some(tx);
+                guard.y = Some(ty);
+                save_settings(&guard);
+            }
+        }
         let _ = main_win.set_position(PhysicalPosition::new(tx, ty));
     }
 
@@ -3093,5 +3458,62 @@ mod tests {
             false,
             true,
         ));
+    }
+
+    #[test]
+    fn hover_fade_active_respects_all_three_modes_and_interaction_guards() {
+        assert!(!compute_hover_fade_active("off", true, false, false, true, false));
+        assert!(!compute_hover_fade_active("off", true, true, false, true, false));
+
+        assert!(!compute_hover_fade_active("ctrl", true, false, false, false, false));
+        assert!(compute_hover_fade_active("ctrl", true, false, false, true, false));
+        assert!(compute_hover_fade_active("ctrl", true, true, false, true, false));
+        assert!(!compute_hover_fade_active("ctrl", false, false, false, true, false));
+        assert!(!compute_hover_fade_active("ctrl", true, false, true, true, false));
+        assert!(!compute_hover_fade_active("ctrl", true, false, false, true, true));
+
+        assert!(!compute_hover_fade_active("locked", true, false, false, false, false));
+        assert!(compute_hover_fade_active("locked", true, false, false, true, false));
+        assert!(compute_hover_fade_active("locked", true, true, false, false, false));
+        assert!(!compute_hover_fade_active("locked", true, true, true, false, false));
+        assert!(!compute_hover_fade_active("locked", true, true, true, true, false));
+        assert!(!compute_hover_fade_active("locked", false, true, false, false, false));
+        assert!(!compute_hover_fade_active("locked", true, true, false, false, true));
+    }
+
+    #[test]
+    fn kuro_cursor_emit_skips_far_off_pet_noise_in_screen_gaze_mode() {
+        assert!(!should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, false, true
+        ));
+        assert!(should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, true, false, false, true
+        ));
+        assert!(should_emit_kuro_cursor(
+            false, true, true, true, false, false, false, false, false, true, false, false, true
+        ));
+        assert!(should_emit_kuro_cursor(
+            true, false, false, false, false, false, false, false, false, false, false, false, true
+        ));
+        assert!(should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, true, true
+        ));
+        assert!(!should_emit_kuro_cursor(
+            false, true, false, true, true, true, true, false, false, true, true, true, false
+        ));
+    }
+
+    #[test]
+    fn startup_offscreen_visibility_recovers_missing_pet_while_preserving_edge_peek() {
+        let primary = [(0, 0, 1920, 1080)];
+        let dual = [(0, 0, 1920, 1080), (-1920, 0, 1920, 1080)];
+
+        assert!(is_window_visible_on_monitors(1472, 624, 420, 440, &primary));
+        assert!(is_window_visible_on_monitors(-260, 300, 420, 440, &primary));
+        assert!(is_window_visible_on_monitors(1760, 300, 420, 440, &primary));
+        assert!(is_window_visible_on_monitors(-1000, 400, 420, 440, &dual));
+        assert!(!is_window_visible_on_monitors(-1000, 400, 420, 440, &primary));
+        assert!(is_sentinel_offscreen_pos(-32000, -32000));
+        assert!(!is_window_visible_on_monitors(-32000, -32000, 420, 440, &primary));
     }
 }
