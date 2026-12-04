@@ -1113,9 +1113,12 @@ export class KuroCatEngine {
         this.annoy = 0;
         this.idleAct = null;
         this.asleep = false;
-        this.peekSpring.kick(1.4);
+        this.peekSpring.kick(1.85);
+        this.squashSpring.kick(2.1);
+        this.earPerkSpring.kick(1.9);
       } else {
-        this.squashSpring.kick(2.6);
+        this.squashSpring.kick(3.0);
+        this.deskHopSpring.kick(-11);
         catAudio.playSoftLand();
       }
       this.wakeAction();
@@ -1146,7 +1149,9 @@ export class KuroCatEngine {
   }
 
   private computePeekTransform2D(): { tx: number; ty: number; rot: number; pivotX: number; pivotY: number } {
-    const p = Math.max(0, Math.min(1, this.peekAmount));
+    const rawP = Math.max(0, Math.min(1.14, this.peekAmount));
+    const p = Math.min(1, rawP);
+    const overshoot = Math.max(0, rawP - 1);
     const isDafeiyu = this.catBreed === 'dafeiyu';
     const headY = this.catTopY + 0.24 * this.catHeight;
     const pivotX = isDafeiyu ? this.getDafeiyuPivotX() : this.catCenterX;
@@ -1161,9 +1166,10 @@ export class KuroCatEngine {
     const topEdge = -offsetY / s;
     const bottomEdge = (this.canvas.height - offsetY) / s;
     const midY = (topEdge + bottomEdge) * 0.5;
-    const extraPop = this.peekHover * 14;
+    const extraPop = this.peekHover * 14 + overshoot * 28;
     const edgeInset = isDafeiyu ? 64 : 44;
     const tiltRad = isDafeiyu ? 1.18 : 1.28;
+    const aliveSway = Math.sin(this.breathPhase * 0.9) * 0.025 * p;
 
     let goalTx = 0;
     let goalTy = 0;
@@ -1172,12 +1178,12 @@ export class KuroCatEngine {
       // Sideways wall-peek from the left edge: torso tucks cleanly off-edge, ONLY head, BOTH ears/hood & gripping paws/hands show!
       goalTx = leftEdge + edgeInset + extraPop - pivotX;
       goalTy = midY - pivotY;
-      goalRot = tiltRad;
+      goalRot = tiltRad + overshoot * 0.22 + aliveSway;
     } else {
       // Mirrored sideways wall-peek from the right edge!
       goalTx = rightEdge - edgeInset - extraPop - pivotX;
       goalTy = midY - pivotY;
-      goalRot = -tiltRad;
+      goalRot = -tiltRad - overshoot * 0.22 - aliveSway;
     }
     return {
       tx: goalTx * p,
@@ -1424,13 +1430,18 @@ export class KuroCatEngine {
       this.scruffDragVelX = Math.max(-2.8, Math.min(2.8, velX));
       if (!wasActive) {
         this.resetScruffShakeDetector();
-        this.scruffSpring.kick(2.6);
-        this.scruffSwingSpring.kick((Math.random() < 0.5 ? -1 : 1) * 1.9);
+        this.scruffSpring.kick(2.8);
+        this.scruffBobSpring.kick(-3.2);
+        this.squashSpring.kick(-2.4);
+        this.headTiltSpring.kick((Math.random() < 0.5 ? -1 : 1) * 1.4);
+        this.earPerkSpring.kick(-1.4);
+        this.scruffSwingSpring.kick((Math.random() < 0.5 ? -1 : 1) * 2.4);
       }
       this.wakeAction(now);
     } else {
       this.scruffDemoUntil = -10000;
       this.scruffDragVelX = 0;
+      this.scruffDragVelY = 0;
       this.resetScruffShakeDetector();
       if (wasActive && this.scruffAmount > 0.22) {
         this.onScruffLand(now);
@@ -1444,7 +1455,10 @@ export class KuroCatEngine {
     const clampedX = Math.max(-2.8, Math.min(2.8, velX));
     const clampedY = Math.max(-2.8, Math.min(2.8, velY));
     this.scruffDragVelX = this.scruffDragVelX * 0.40 + clampedX * 0.60;
+    this.scruffDragVelY = this.scruffDragVelY * 0.45 + clampedY * 0.55;
     this.scruffSwingSpring.kick(-clampedX * 2.1);
+    this.scruffBobSpring.kick(clampedY * 2.4);
+    this.squashSpring.kick(-clampedY * 0.85);
     if (this.catBreed !== 'dafeiyu' && !this.privacyMode) {
       this.recordScruffShake(clampedX, clampedY, performance.now());
     }
@@ -1526,7 +1540,8 @@ export class KuroCatEngine {
     if (now < this.dizzyUntil) {
       this.dizzyUntil = Math.max(this.dizzyUntil, now + 2800);
     }
-    this.squashSpring.kick(4.6);
+    this.scruffBobSpring.kick(3.4);
+    this.squashSpring.kick(4.8);
     this.deskHopSpring.kick(-16);
     catAudio.playSoftLand();
     const basePt = this.spinePoint(1.0, 0);
@@ -2015,8 +2030,9 @@ export class KuroCatEngine {
   private headsetSpring = new Spring(0, 5.4, 0.70);
   private scruffSpring = new Spring(0, 5.0, 0.72);
   private scruffSwingSpring = new Spring(0, 2.9, 0.24);
+  private scruffBobSpring = new Spring(0, 3.8, 0.36);
   private tailRecoilSpring = new Spring(0, 7.6, 0.42);
-  private peekSpring = new Spring(0, 4.4, 0.72);
+  private peekSpring = new Spring(0, 5.2, 0.46);
   private peekHoverSpring = new Spring(0, 5.8, 0.74);
   private headphonesOn = false;
 
@@ -2024,6 +2040,7 @@ export class KuroCatEngine {
   private lastInputAt = performance.now();
   private asleep = false;
   private sleepAmount = 0;
+  private drowsyAmount = 0;
   private breathPhase = 0;
   private tailDriftPhase = 0;
   private wakeAt = -10000;
@@ -2072,7 +2089,9 @@ export class KuroCatEngine {
   private scruffDemoUntil = -10000;
   private scruffAmount = 0;
   private scruffSwing = 0;
+  private scruffBob = 0;
   private scruffDragVelX = 0;
+  private scruffDragVelY = 0;
   private dizzyUntil = -10000;
   private dizzyAmount = 0;
   private dizzyPhase = 0;
@@ -2336,6 +2355,9 @@ export class KuroCatEngine {
       this.isDragging ||
       now < this.scruffDemoUntil ||
       this.scruffAmount > 0.02 ||
+      Math.abs(this.scruffBob) > 0.02 ||
+      Math.abs(this.scruffBobSpring.v) > 0.02 ||
+      Math.abs(this.squashSpring.v) > 0.06 ||
       this.dizzyAmount > 0.02 ||
       this.boopAmount > 0.02 ||
       this.chinAmount > 0.02 ||
@@ -2592,9 +2614,14 @@ export class KuroCatEngine {
       this.crossHuffDir = this.cursorRelX >= 0.5 ? -1 : 1;
       this.thumpPhase = 0;
       this.curiousUntil = -10000;
-      this.annoy = Math.max(this.annoy, 0.44);
-      this.lastPokeAt = now - 1200;
+      this.annoy = Math.max(this.annoy, 0.56);
+      this.lastPokeAt = now - 900;
       this.wakeAt = -10000;
+      this.deskHopSpring.kick(-14);
+      this.squashSpring.kick(-2.6);
+      this.earPerkSpring.kick(-2.8);
+      this.crossSpring.kick(2.4);
+      this.headTiltSpring.kick(this.crossHuffDir * 1.9);
     }
   }
 
@@ -2940,7 +2967,7 @@ export class KuroCatEngine {
       (this.spineLean * leanAmp + this.typingSway * 25 + this.strikeRock * 10) * shearCurve * peekCalm +
       scruffSwingX;
     const swayDipY = Math.abs(this.typingSway) * 4.0 * shearCurve;
-    const sleepSinkY = this.sleepAmount * 16.5 * shearCurve;
+    const sleepSinkY = (this.sleepAmount * 16.5 + this.drowsyAmount * 5.0) * shearCurve;
     const squashDipY = this.squashSpring.x * 6.5 * shearCurve;
     const dozeDropY = this.dozeNod * 15.5 * shearCurve;
     const yawnLiftY = -(this.yawnAmount * 6.5 + this.tailYowlAmount * 3.8) * shearCurve;
@@ -2948,7 +2975,9 @@ export class KuroCatEngine {
     // Stretch: head lifts slightly while lower chest bows gently forward; Scruff: lifts gently inside top headroom & stretches lower body!
     const stretchCurveY =
       this.stretchAmount * (-9.5 * shearCurve + 8.5 * Math.sin(t * Math.PI));
-    const scruffLiftY = Math.min(1, this.scruffAmount) * (-14 + (t - 0.18) * 16);
+    const scruffLiftY =
+      Math.min(1, this.scruffAmount) * (-14 + (t - 0.18) * 16) +
+      this.scruffAmount * this.scruffBob * 7.5 * (0.35 + 0.65 * t);
     const hunchY =
       (this.typingHunch * 13 + this.bodyBob * 3.2 + breath) * shearCurve +
       swayDipY +
@@ -3748,7 +3777,7 @@ export class KuroCatEngine {
     const scruffWanted = isCatMode && !this.privacyMode && !previewWanted && (this.isDragging || now < this.scruffDemoUntil);
     const peekWanted = previewWanted || (this.peekEdge !== 'none' && !scruffWanted);
     const peekGoal = previewWanted ? 0.90 : peekWanted ? 1.0 : 0.0;
-    this.peekAmount = Math.max(0, Math.min(1.06, this.peekSpring.step(peekGoal, dt)));
+    this.peekAmount = Math.max(0, Math.min(1.14, this.peekSpring.step(peekGoal, dt)));
     const peekClamped = Math.min(1, this.peekAmount);
     const peekHoverWanted = (peekWanted && !this.privacyMode && this.cursorOverCat) || previewWanted ? 1 : 0;
     this.peekHover = Math.max(0, Math.min(1, this.peekHoverSpring.step(peekHoverWanted, dt)));
@@ -3766,7 +3795,9 @@ export class KuroCatEngine {
       ? Math.max(-2.0, Math.min(2.0, -this.scruffDragVelX * 1.05 + Math.sin(this.elapsed * 3.9) * (now < this.scruffDemoUntil ? 1.05 : 0.44)))
       : 0;
     this.scruffSwing = Math.max(-2.2, Math.min(2.2, this.scruffSwingSpring.step(scruffTargetSwing, dt)));
+    this.scruffBob = Math.max(-2.2, Math.min(2.2, this.scruffBobSpring.step(0, dt)));
     this.scruffDragVelX *= Math.exp(-5.5 * dt);
+    this.scruffDragVelY *= Math.exp(-5.5 * dt);
 
     // Scruff-shake dizzy state (spinning spiral eyes + drunken sway + orbiting stars + recovery head-shake!)
     const dizzyActive = isCatMode && !this.privacyMode && now < this.dizzyUntil;
@@ -3867,13 +3898,26 @@ export class KuroCatEngine {
       this.isCross = false;
       this.idleAct = null;
       this.nextZAt = now + 900;
+      this.squashSpring.kick(2.0);
     }
+    const wantDrowsy =
+      isCatMode &&
+      !this.privacyMode &&
+      !this.asleep &&
+      !blockingSleep &&
+      !this.isCross &&
+      idleMs > 9_000
+        ? Math.min(1, (idleMs - 9_000) / Math.max(4_000, sleepAfterMs - 9_000))
+        : 0;
+    this.drowsyAmount += (wantDrowsy - this.drowsyAmount) * (1 - Math.exp(-(wantDrowsy > 0 ? 2.4 : 8.0) * dt));
+    if (this.drowsyAmount < 0.002 && wantDrowsy === 0) this.drowsyAmount = 0;
+
     const wantSleep = isCatMode && this.asleep && !this.privacyMode && !scruffWanted ? 1 : 0;
     this.sleepAmount += (wantSleep - this.sleepAmount) * (1 - Math.exp(-(wantSleep ? 1.5 : 6.5) * dt));
     if (this.sleepAmount < 0.002 && !wantSleep) this.sleepAmount = 0;
 
     // Phase-integrated breath & tail drift oscillators: varying frequency smoothly NEVER chirps or jitters after long uptime!
-    const breathFreq = 2.1 - this.sleepAmount * 0.95;
+    const breathFreq = 2.1 - this.sleepAmount * 0.95 - this.drowsyAmount * 0.45;
     this.breathPhase = (this.breathPhase + dt * breathFreq) % (Math.PI * 2);
     const tailDriftFreq = 0.9 + this.typingEnergy * 1.4 + (this.treatActive ? 2.1 : 0);
     this.tailDriftPhase = (this.tailDriftPhase + dt * tailDriftFreq) % (Math.PI * 2);
@@ -4023,8 +4067,9 @@ export class KuroCatEngine {
     const actEnv = act ? smoothstep(0, 0.25, actU) * (1 - smoothstep(0.7, 1, actU)) : 0;
 
     // Drive rich idle vignette continuous envelopes
-    let targetDozeLid = 0;
-    let targetDozeNod = 0;
+    let targetDozeLid = this.drowsyAmount * 0.42;
+    let targetDozeNod =
+      this.drowsyAmount * (0.14 + 0.08 * Math.sin(this.elapsed * 1.15));
     let targetYawn = 0;
     let targetStretch = 0;
     let targetGroom = 0;
@@ -4125,7 +4170,8 @@ export class KuroCatEngine {
         : curiousClamped * 0.28 + groomHeadBob * 0.52 + this.kneadAmount * 0.24;
     this.typingHunch = Math.max(0, Math.min(1.2, this.hunchSpring.step(targetHunch * peekCalm, dt)));
     this.squashSpring.step(
-      (this.sleepAmount * 0.35 -
+      (this.sleepAmount * 0.35 +
+        this.drowsyAmount * 0.08 -
         curiousClamped * 0.25 -
         this.yawnAmount * 0.30 -
         this.stretchAmount * 0.38 -
@@ -4278,6 +4324,7 @@ export class KuroCatEngine {
         0.28 * this.dizzyAmount -
         0.26 * this.yawnAmount -
         0.22 * this.stretchAmount -
+        0.14 * this.drowsyAmount -
         0.12 * this.sleepAmount
       : 0;
     this.earPerkSpring.step(earTarget, dt);
@@ -5657,7 +5704,8 @@ export class KuroCatEngine {
     const leftPts: Vec2[] = [];
     const rightPts: Vec2[] = [];
     const scruffSlim = Math.min(1, this.scruffAmount) * 0.14;
-    const bellySwell = 1 + this.typingHunch * 0.04 + this.sleepAmount * 0.085 - scruffSlim;
+    const squashSwell = Math.max(-0.08, Math.min(0.12, this.squashSpring.x * 0.045));
+    const bellySwell = 1 + this.typingHunch * 0.04 + this.sleepAmount * 0.085 - scruffSlim + squashSwell;
     const headCenter = this.spinePoint(0.24, breath);
     const hcx = headCenter.x + purrShift;
     const hcy = headCenter.y;
@@ -5707,7 +5755,7 @@ export class KuroCatEngine {
     ctx.fillStyle = isRagdoll ? '#f7f5f0' : catBlack;
     ctx.strokeStyle = inkOutline;
     ctx.lineWidth = 1.9;
-    const scruffFootDrop = Math.min(1, this.scruffAmount) * 12.0;
+    const scruffFootDrop = Math.min(1, this.scruffAmount) * (12.0 + this.scruffBob * 8.0);
     const scruffFootSway = Math.min(1, this.scruffAmount) * this.scruffSwing * 14;
     const scruffFootRot = Math.min(1, this.scruffAmount) * this.scruffSwing * 0.24;
     const scruffFootScaleX = 1 - Math.min(1, this.scruffAmount) * 0.14;
@@ -8442,7 +8490,8 @@ export class KuroCatEngine {
     const leftPts: Vec2[] = [];
     const rightPts: Vec2[] = [];
     const scruffSlim = Math.min(1, this.scruffAmount) * 0.14;
-    const bellySwell = 1 + this.typingHunch * 0.04 + this.sleepAmount * 0.085 - scruffSlim;
+    const squashSwell = Math.max(-0.08, Math.min(0.12, this.squashSpring.x * 0.045));
+    const bellySwell = 1 + this.typingHunch * 0.04 + this.sleepAmount * 0.085 - scruffSlim + squashSwell;
     const headCenter = this.spinePoint(0.24, breath);
     const hcx = headCenter.x + purrShift;
     const hcy = headCenter.y;
@@ -8509,7 +8558,7 @@ export class KuroCatEngine {
     ctx.fillStyle = s.pawColor;
     ctx.strokeStyle = s.pawOutlineColor || s.outlineColor || 'transparent';
     ctx.lineWidth = 1.85;
-    const scruffFootDrop = Math.min(1, this.scruffAmount) * 12.0;
+    const scruffFootDrop = Math.min(1, this.scruffAmount) * (12.0 + this.scruffBob * 8.0);
     const scruffFootSway = Math.min(1, this.scruffAmount) * this.scruffSwing * 14;
     const scruffFootRot = Math.min(1, this.scruffAmount) * this.scruffSwing * 0.24;
     const scruffFootScaleX = 1 - Math.min(1, this.scruffAmount) * 0.14;

@@ -382,8 +382,9 @@ function computeObsGamepadOn(activeCat: CatSkinConfig | undefined): boolean {
 }
 
 function wantsObs3D(activeCat: CatSkinConfig | undefined, mode: ObsRenderMode): boolean {
+  if (webglBlocked) return false;
+  if (activeCat?.model3d?.modelFile) return true;
   return mode === '3d' &&
-    !webglBlocked &&
     activeCat?.id !== 'dafeiyu';
 }
 

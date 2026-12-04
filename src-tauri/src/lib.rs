@@ -4,6 +4,7 @@ mod bubble_headroom;
 mod cats;
 mod companion_hooks;
 mod config;
+mod custom_model;
 mod game_detect;
 mod gamepad;
 mod handover_stage;
@@ -1379,6 +1380,12 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 #[tauri::command]
 fn get_cats() -> Vec<CatSkinConfig> {
     all_cats()
+}
+
+#[tauri::command]
+fn read_custom_model(file_name: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = cats::read_custom_model_bytes(&file_name)?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -6792,6 +6799,19 @@ fn is_over_interactive_silhouette(rx: f64, ry: f64, layout: &str, peek_edge: &st
     (over_cat || over_tail || over_desk, over_cat)
 }
 
+fn is_over_interactive_silhouette_for_breed(
+    rx: f64,
+    ry: f64,
+    layout: &str,
+    peek_edge: &str,
+    is_custom_model: bool,
+) -> (bool, bool) {
+    if !is_custom_model || peek_edge == "left" || peek_edge == "right" {
+        return is_over_interactive_silhouette(rx, ry, layout, peek_edge);
+    }
+    custom_model::is_over_interactive_silhouette(rx, ry, layout)
+}
+
 #[cfg(any(not(target_os = "linux"), test))]
 fn tail_picker_captures_cursor(
     bounds: Option<TailPickerBounds>,
@@ -7381,7 +7401,7 @@ fn start_hit_test_loop(
             let rx = (cx - pet_x) as f64 / w;
             let ry = (cy - pet_y) as f64 / h;
             let inside = rx >= 0.0 && rx <= 1.0 && ry >= 0.0 && ry <= 1.0;
-            let (locked, always_on_top, yield_on_fullscreen, layout_str, cur_scale, is_2d_stage) = {
+            let (locked, always_on_top, yield_on_fullscreen, layout_str, cur_scale, is_2d_stage, is_custom_model) = {
                 let s = settings.lock().unwrap();
                 let layout = match s.keyboard_layout.as_str() {
                     "108" => "108",
@@ -7389,6 +7409,7 @@ fn start_hit_test_loop(
                     _ => "65",
                 };
                 let use_2d = is_win7_ulw || s.render_mode == "2d" || s.cat_breed == "dafeiyu";
+                let custom_model = custom_model::is_custom_model_breed(&s.cat_breed);
                 (
                     s.click_through_locked,
                     s.always_on_top,
@@ -7396,6 +7417,7 @@ fn start_hit_test_loop(
                     layout,
                     s.scale.clamp(0.20, 1.50),
                     use_2d,
+                    custom_model,
                 )
             };
             #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -7717,12 +7739,12 @@ fn start_hit_test_loop(
                 .unwrap_or_else(|_| "none".to_string());
             let (over_interactive, raw_over_cat) = if cur_peek == "left" || cur_peek == "right" {
                 if inside {
-                    is_over_interactive_silhouette(rx, ry, layout_str, &cur_peek)
+                    is_over_interactive_silhouette_for_breed(rx, ry, layout_str, &cur_peek, is_custom_model)
                 } else {
                     (false, false)
                 }
             } else if inside_pet {
-                is_over_interactive_silhouette(pet_rx, pet_ry, layout_str, &cur_peek)
+                is_over_interactive_silhouette_for_breed(pet_rx, pet_ry, layout_str, &cur_peek, is_custom_model)
             } else {
                 (false, false)
             };
@@ -9405,6 +9427,7 @@ pub fn run() {
             get_resolved_locale,
             trim_idle_memory,
             get_cats,
+            read_custom_model,
             get_game_active,
             get_gpu_eco_active,
             get_tablet_active,

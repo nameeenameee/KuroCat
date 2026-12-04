@@ -2378,7 +2378,9 @@ export class KeyboardAndMouse3D {
       this.privacyMat.opacity = privacyAlpha;
     }
 
-    this.mouseTarget.multiplyScalar(1 - approach(1.6, dt));
+    if (!mousing) {
+      this.mouseTarget.multiplyScalar(1 - approach(2.2, dt));
+    }
     this.mouseOffset.copy(this.mouseFollow.step(this.mouseTarget, dt));
     this.mouseGroup.position.copy(this.mouseHome);
     if (this.pad.enabled) {

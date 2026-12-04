@@ -463,6 +463,7 @@ fn write_response(
 #[derive(Debug, PartialEq, Eq)]
 enum ObsRouteDecision {
     WhaleModel { is_head: bool },
+    CustomModel { file_name: String, is_head: bool },
     Events { is_head: bool },
     State { is_head: bool },
     Asset { rel: String, is_head: bool },
@@ -595,6 +596,24 @@ fn parse_and_authorize_obs_request(
         return Some(ObsRouteDecision::WhaleModel { is_head });
     }
 
+    if let Some(raw_model) = clean_route.strip_prefix("/obs/models/") {
+        if !has_valid_obs_token(raw_path, header_token.as_deref(), session_token) {
+            write_response(
+                stream,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                "no-store",
+                b"Forbidden",
+            );
+            return None;
+        }
+        if let Ok(file_name) = crate::cats::sanitize_model_filename(raw_model) {
+            return Some(ObsRouteDecision::CustomModel { file_name, is_head });
+        }
+        write_response(stream, "404 Not Found", "text/plain; charset=utf-8", "no-store", b"Not Found");
+        return None;
+    }
+
     if clean_route == "/obs/events" {
         if !has_valid_obs_token(raw_path, header_token.as_deref(), session_token) {
             write_response(
@@ -656,6 +675,25 @@ fn handle_connection(
                 &mut stream,
                 status,
                 "model/gltf-binary",
+                "no-store",
+                "",
+                body.len(),
+                if is_head { b"" } else { body },
+            );
+        }
+        ObsRouteDecision::CustomModel { file_name, is_head } => {
+            let bytes = crate::cats::read_custom_model_bytes(&file_name).ok();
+            let status = if bytes.is_some() { "200 OK" } else { "404 Not Found" };
+            let body = bytes.as_deref().unwrap_or_default();
+            let mime = if file_name.to_ascii_lowercase().ends_with(".gltf") {
+                "model/gltf+json"
+            } else {
+                "model/gltf-binary"
+            };
+            write_response_with_headers(
+                &mut stream,
+                status,
+                mime,
                 "no-store",
                 "",
                 body.len(),

@@ -1,0 +1,11 @@
+Chibi catgirl — CC BY 4.0 Attribution
+======================================
+
+Model: Chibi catgirl
+Author: DarienToad (@DarienToad)
+Source: https://sketchfab.com/3d-models/chibi-catgirl-539a6c09c45048949ec5b70e51198c00
+License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+License URL: https://creativecommons.org/licenses/by/4.0/
+
+Asset file: public/models/chibi_catgirl.glb
+Note: Used in KuroCat with procedural bone animation (hands and twintails).

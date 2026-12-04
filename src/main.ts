@@ -18,7 +18,7 @@ import {
   type AgentCompanionEvent,
 } from './agentCompanion';
 import { applyPetInteraction, type PetInteractionEvent } from './petInteraction';
-import { DEFAULT_BUILTIN_CATS, type CatSkinConfig } from './catSkins';
+import { DEFAULT_BUILTIN_CATS, shouldHideCatDecor, type CatSkinConfig } from './catSkins';
 import {
   buildNameTagConfigForCat,
   isNameTagMaterial,
@@ -1002,12 +1002,12 @@ function shouldUseGamepadNow(): boolean {
 }
 
 function wants3DNow(): boolean {
+  if (tailPickerOpen || isWin7Ulw || webgl3dUnavailable) return false;
+  const activeCat = catList.find((c) => c.id === settings.catBreed);
+  if (activeCat?.model3d?.modelFile) return true;
   return (
     settings.renderMode !== '2d' &&
-    settings.catBreed !== 'dafeiyu' &&
-    !tailPickerOpen &&
-    !isWin7Ulw &&
-    !webgl3dUnavailable
+    settings.catBreed !== 'dafeiyu'
   );
 }
 
@@ -1552,22 +1552,23 @@ function syncMenuUI(): void {
     );
     const breedSwitched = lastSyncedTagBreed !== curBreedId;
     lastSyncedTagBreed = curBreedId;
+    const hideCatDecor = shouldHideCatDecor(activeCat);
     const legacyTreatBtnEl = document.getElementById('btn-legacy-feed-treat');
     if (legacyTreatBtnEl) {
-      legacyTreatBtnEl.classList.toggle('hidden', isDafeiyu);
+      legacyTreatBtnEl.classList.toggle('hidden', hideCatDecor);
     }
     const renderModeRowEl = document.getElementById('render-mode-row');
     if (renderModeRowEl) {
-      renderModeRowEl.classList.toggle('hidden', isDafeiyu);
+      renderModeRowEl.classList.toggle('hidden', hideCatDecor);
     }
     const collarRowEl = document.getElementById('collar-row');
     if (collarRowEl) {
-      collarRowEl.classList.toggle('hidden', isDafeiyu);
+      collarRowEl.classList.toggle('hidden', hideCatDecor);
     }
     if (nameTagSwitch) nameTagSwitch.checked = !activeTagEntry.hidden;
     if (nameTagInputEl?.parentElement) nameTagInputEl.parentElement.hidden = !!activeTagEntry.hidden;
     if (nameTagRowEl) {
-      nameTagRowEl.classList.toggle('hidden', isDafeiyu);
+      nameTagRowEl.classList.toggle('hidden', hideCatDecor);
     }
     if (
       nameTagInputEl &&
@@ -2607,6 +2608,10 @@ async function bootstrap(): Promise<void> {
     canvas3d.classList.toggle('kb-key-hover', overKey);
   };
 
+  const isSidePeeking = (): boolean =>
+    currentPeekEdge !== 'none' ||
+    (active3d ? (engine3d?.getPeekEdge() ?? 'none') : (engine?.getPeekEdge() ?? 'none')) !== 'none';
+
   const hitTestClickableKey = (
     clientX: number,
     clientY: number,
@@ -2618,6 +2623,7 @@ async function bootstrap(): Promise<void> {
       tailPickerOpen ||
       nativeDragActive ||
       dragInFlight ||
+      isSidePeeking() ||
       shouldUseGamepadNow()
     ) {
       return null;
@@ -2679,6 +2685,7 @@ async function bootstrap(): Promise<void> {
   };
 
   const fireCatTap = (clientX: number, clientY: number) => {
+    if (isSidePeeking()) return;
     const now = performance.now();
     if (now - lastCatTapAt < 140) return;
     lastCatTapAt = now;

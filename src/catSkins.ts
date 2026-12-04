@@ -46,6 +46,21 @@ export interface CatContourResolved {
   bodyChubbiness: number;
 }
 
+export interface CatModel3DConfig {
+  /** Filename inside `<appDataDir>/models/` (e.g. `"chibi_catgirl.glb"`). */
+  modelFile: string;
+  /** Rig profile for animation & limb mapping (default `"rigify-catgirl"`). */
+  rigProfile?: string;
+  /** Target height in 3D scene units (default `2.50`). */
+  targetHeight?: number;
+  /** Y-axis rotation in radians to face +Z camera (default `-Math.PI / 2`). */
+  facingYaw?: number;
+  /** Base position offset `[x, y, z]` in scene units (default `[0.20, -1.12, 0.10]`). */
+  baseOffset?: [number, number, number];
+  /** Hide cat-specific decor (collar, treat, 2D/3D toggle, style) in menu (default `true`). */
+  hideCatDecor?: boolean;
+}
+
 export interface CatSkinConfig {
   id: string;
   name: string;
@@ -127,6 +142,15 @@ export interface CatSkinConfig {
   bodyChubbiness?: number;
 
   spots?: CatSpot[];
+
+  model3d?: CatModel3DConfig;
+}
+
+/** Returns true if cat-specific UI decor (collar, treat, 2D/3D toggle, etc.) should be hidden. */
+export function shouldHideCatDecor(skin: CatSkinConfig | undefined): boolean {
+  if (!skin) return false;
+  if (skin.id === 'dafeiyu') return true;
+  return Boolean(skin.model3d?.hideCatDecor ?? skin.model3d?.modelFile);
 }
 
 export interface ResolvedSkin {

@@ -5,7 +5,7 @@ import { normalizeTypingSoundProfile, type TypingSoundProfile } from './typingSo
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
-import { DEFAULT_BUILTIN_CATS, type CatSkinConfig } from './catSkins';
+import { DEFAULT_BUILTIN_CATS, shouldHideCatDecor, type CatSkinConfig } from './catSkins';
 import {
   isNameTagMaterial,
   resolveCatNameTagEntry,
@@ -916,6 +916,8 @@ function syncUI(): void {
   });
 
   const isDafeiyu = settings.catBreed === 'dafeiyu';
+  const activeCatForDecor = catList.find((c) => c.id === settings.catBreed);
+  const hideCatDecor = shouldHideCatDecor(activeCatForDecor);
   const curBreedId = (settings.catBreed || 'black').trim();
   const activeTagEntry: CatNameTagEntry = resolveCatNameTagEntry(
     curBreedId,
@@ -927,16 +929,16 @@ function syncUI(): void {
   lastSyncedTagBreed = curBreedId;
 
   document.getElementById('style-card')?.classList.toggle('hidden', isDafeiyu);
-  document.getElementById('render-mode-row')?.classList.toggle('hidden', isDafeiyu);
-  document.getElementById('treat-card')?.classList.toggle('hidden', isDafeiyu);
+  document.getElementById('render-mode-row')?.classList.toggle('hidden', hideCatDecor);
+  document.getElementById('treat-card')?.classList.toggle('hidden', hideCatDecor);
   const collarRowEl = document.getElementById('collar-row');
   if (collarRowEl) {
-    collarRowEl.classList.toggle('hidden', isDafeiyu);
+    collarRowEl.classList.toggle('hidden', hideCatDecor);
   }
   if (nameTagSwitch) nameTagSwitch.checked = !activeTagEntry.hidden;
   if (nameTagInputEl?.parentElement) nameTagInputEl.parentElement.hidden = !!activeTagEntry.hidden;
   if (nameTagRowEl) {
-    nameTagRowEl.classList.toggle('hidden', isDafeiyu);
+    nameTagRowEl.classList.toggle('hidden', hideCatDecor);
   }
   if (
     nameTagInputEl &&

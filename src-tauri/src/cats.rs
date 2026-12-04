@@ -27,6 +27,28 @@ fn default_opacity() -> f64 {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CatModel3DConfig {
+    /// Filename inside `<appDataDir>/models/` (e.g. `"chibi_catgirl.glb"`).
+    pub model_file: String,
+    /// Rig profile for animation & limb mapping (default `"rigify-catgirl"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_profile: Option<String>,
+    /// Target height in 3D scene units (default `2.50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_height: Option<f64>,
+    /// Y-axis rotation in radians to face +Z camera (default `-PI / 2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing_yaw: Option<f64>,
+    /// Base position offset `[x, y, z]` in scene units (default `[0.20, -1.12, 0.10]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_offset: Option<[f64; 3]>,
+    /// Hide cat-specific decor (collar, treat, 2D/3D toggle, style) in menu (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_cat_decor: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CatSkinConfig {
     pub id: String,
     pub name: String,
@@ -210,6 +232,10 @@ pub struct CatSkinConfig {
     // Unique pet birthmarks / patches
     #[serde(default)]
     pub spots: Vec<CatSpot>,
+
+    // Optional external 3D character model (.glb/.gltf) stored in <appDataDir>/models/
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model3d: Option<CatModel3DConfig>,
 }
 
 fn default_eye_top() -> String {
@@ -218,6 +244,34 @@ fn default_eye_top() -> String {
 
 pub fn cats_path() -> PathBuf {
     crate::config::app_data_dir().join("cats.json")
+}
+
+pub fn models_dir() -> PathBuf {
+    crate::config::app_data_dir().join("models")
+}
+
+/// Validates and normalizes an external 3D model filename under `<appDataDir>/models/`.
+pub fn sanitize_model_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err("Invalid modelFile: must be a plain filename inside the models folder.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.ends_with(".glb") && !lower.ends_with(".gltf") {
+        return Err("Invalid modelFile: only .glb and .gltf files are supported.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Reads an external 3D model file from `<appDataDir>/models/<file_name>`.
+pub fn read_custom_model_bytes(file_name: &str) -> Result<Vec<u8>, String> {
+    let clean = sanitize_model_filename(file_name)?;
+    let path = models_dir().join(&clean);
+    fs::read(&path).map_err(|e| format!("Failed to read model '{}': {}", path.display(), e))
 }
 
 pub fn sanitize_cat_id(raw: &str) -> String {
@@ -877,6 +931,13 @@ pub fn sanitize_and_validate_cat(cat: &mut CatSkinConfig) -> Result<(), String> 
         spot.rx = spot.rx.clamp(1.5, 90.0);
         spot.ry = spot.ry.clamp(1.5, 90.0);
         spot.opacity = spot.opacity.clamp(0.05, 1.0);
+    }
+
+    if let Some(m3d) = cat.model3d.as_mut() {
+        m3d.model_file = sanitize_model_filename(&m3d.model_file)?;
+        if let Some(h) = m3d.target_height.as_mut() {
+            *h = h.clamp(0.4, 8.0);
+        }
     }
     Ok(())
 }
