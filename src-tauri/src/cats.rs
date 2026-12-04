@@ -598,6 +598,40 @@ pub fn builtin_cats() -> Vec<CatSkinConfig> {
             accent_side_color: Some("#2563eb".to_string()),
             ..Default::default()
         },
+        CatSkinConfig {
+            id: "chibi-catgirl".to_string(),
+            name: "Chibi Catgirl".to_string(),
+            emoji: Some("🎀".to_string()),
+            builtin: true,
+            fur_color: "#f7dce4".to_string(),
+            fur_secondary_color: Some("#3a3444".to_string()),
+            outline_color: Some("#2b2434".to_string()),
+            pattern: Some("solid".to_string()),
+            ear_outer_color: Some("#3a3444".to_string()),
+            ear_inner_color: Some("#f4a6b8".to_string()),
+            tail_color: Some("#3a3444".to_string()),
+            tail_tip_color: Some("#f4a6b8".to_string()),
+            eye_color_top: "#6b9eff".to_string(),
+            eye_color_bottom: Some("#b8d4ff".to_string()),
+            pupil_color: Some("#1c2440".to_string()),
+            eye_catchlight: Some(true),
+            squint_color: Some("#3a3444".to_string()),
+            nose_color: Some("#f4a6b8".to_string()),
+            blush_color: Some("#ff8da6".to_string()),
+            arm_color: Some("#ffe8df".to_string()),
+            paw_color: Some("#ffe8df".to_string()),
+            accent_color: Some("#ff8da6".to_string()),
+            accent_side_color: Some("#6b9eff".to_string()),
+            model3d: Some(CatModel3DConfig {
+                model_file: "chibi_catgirl.glb".to_string(),
+                rig_profile: Some("rigify-catgirl".to_string()),
+                target_height: Some(2.5),
+                facing_yaw: None,
+                base_offset: None,
+                hide_cat_decor: Some(true),
+            }),
+            ..Default::default()
+        },
     ]
 }
 

@@ -682,7 +682,9 @@ fn handle_connection(
             );
         }
         ObsRouteDecision::CustomModel { file_name, is_head } => {
-            let bytes = crate::cats::read_custom_model_bytes(&file_name).ok();
+            let bytes = crate::cats::read_custom_model_bytes(&file_name)
+                .ok()
+                .or_else(|| load_asset(app, &format!("models/{file_name}")).map(|(b, _)| b));
             let status = if bytes.is_some() { "200 OK" } else { "404 Not Found" };
             let body = bytes.as_deref().unwrap_or_default();
             let mime = if file_name.to_ascii_lowercase().ends_with(".gltf") {

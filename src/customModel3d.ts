@@ -420,7 +420,11 @@ export class CustomModelRenderer3D {
           if (this.disposed) return;
           loader.parse(buffer, '', onSuccess, onError);
         })
-        .catch(onError);
+        .catch(() => {
+          if (this.disposed) return;
+          // Fall back to bundled public/models/<file> when not overridden in <appDataDir>/models/.
+          loader.load(this.resolveBrowserModelUrl(), onSuccess, undefined, onError);
+        });
     } else {
       loader.load(this.resolveBrowserModelUrl(), onSuccess, undefined, onError);
     }

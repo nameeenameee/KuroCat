@@ -413,4 +413,20 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
     accentColor: '#5cc8ff',
     accentSideColor: '#2563eb',
   },
+  {
+    id: 'chibi-catgirl',
+    name: 'Chibi Catgirl',
+    emoji: '🎀',
+    builtin: true,
+    furColor: '#f7dce4',
+    eyeColorTop: '#6b9eff',
+    accentColor: '#ff8da6',
+    accentSideColor: '#6b9eff',
+    model3d: {
+      modelFile: 'chibi_catgirl.glb',
+      rigProfile: 'rigify-catgirl',
+      targetHeight: 2.5,
+      hideCatDecor: true,
+    },
+  },
 ];
