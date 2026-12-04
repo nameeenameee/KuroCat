@@ -145,6 +145,13 @@ const TMP_V2 = new THREE.Vector3();
 const TMP_V3 = new THREE.Vector3();
 const TMP_V4 = new THREE.Vector3();
 const TMP_V5 = new THREE.Vector3();
+const TMP_V6 = new THREE.Vector3();
+const TMP_V7 = new THREE.Vector3();
+const TMP_V8 = new THREE.Vector3();
+const TMP_V9 = new THREE.Vector3();
+const TMP_V10 = new THREE.Vector3();
+const TMP_POLE = new THREE.Vector3();
+const TMP_ANCESTORS: THREE.Object3D[] = [];
 
 const TMP_BEZ_P0 = new THREE.Vector3();
 const TMP_BEZ_C1 = new THREE.Vector3();
@@ -225,13 +232,42 @@ function applyBoneAngles(rig: BoneRig | null, pitch: number, yaw: number, roll: 
   rig.bone.quaternion.copy(rig.restQuat).multiply(TMP_Q1).multiply(TMP_Q2).multiply(TMP_Q3);
 }
 
-function swingBoneWorld(bone: THREE.Object3D, from: THREE.Vector3, to: THREE.Vector3): void {
+function updateBoneMatrixWorldSelf(obj: THREE.Object3D): void {
+  obj.updateMatrix();
+  if (obj.parent === null) {
+    obj.matrixWorld.copy(obj.matrix);
+  } else {
+    obj.matrixWorld.multiplyMatrices(obj.parent.matrixWorld, obj.matrix);
+  }
+}
+
+function updateAncestorChainWorld(leaf: THREE.Object3D, stopAt: THREE.Object3D): void {
+  TMP_ANCESTORS.length = 0;
+  let cur: THREE.Object3D | null = leaf;
+  while (cur && cur !== stopAt) {
+    TMP_ANCESTORS.push(cur);
+    cur = cur.parent;
+  }
+  updateBoneMatrixWorldSelf(stopAt);
+  for (let i = TMP_ANCESTORS.length - 1; i >= 0; i--) {
+    updateBoneMatrixWorldSelf(TMP_ANCESTORS[i]);
+  }
+  TMP_ANCESTORS.length = 0;
+}
+
+function swingBoneWorld(
+  bone: THREE.Object3D,
+  from: THREE.Vector3,
+  to: THREE.Vector3,
+  nextBone?: THREE.Object3D,
+): void {
   if (from.lengthSq() < 1e-12 || to.lengthSq() < 1e-12) return;
   const delta = TMP_Q1.setFromUnitVectors(TMP_V4.copy(from).normalize(), TMP_V5.copy(to).normalize());
   const boneWorld = bone.getWorldQuaternion(TMP_Q2);
   const parentWorld = bone.parent ? bone.parent.getWorldQuaternion(TMP_Q3) : TMP_Q3.identity();
   bone.quaternion.copy(parentWorld.invert().multiply(delta.multiply(boneWorld)));
-  bone.updateMatrixWorld(true);
+  updateBoneMatrixWorldSelf(bone);
+  if (nextBone) updateBoneMatrixWorldSelf(nextBone);
 }
 
 export class CustomModelRenderer3D {
@@ -717,7 +753,9 @@ export class CustomModelRenderer3D {
     arm.upper.quaternion.copy(arm.upperRest);
     arm.fore.quaternion.copy(arm.foreRest);
     arm.hand.quaternion.copy(arm.handRest);
-    arm.upper.updateMatrixWorld(true);
+    updateBoneMatrixWorldSelf(arm.upper);
+    updateBoneMatrixWorldSelf(arm.fore);
+    updateBoneMatrixWorldSelf(arm.hand);
 
     const S = arm.upper.getWorldPosition(TMP_V1);
     const a = arm.lenA;
@@ -729,23 +767,23 @@ export class CustomModelRenderer3D {
     const dir = toT.multiplyScalar(1 / Math.max(rawDist, 1e-6));
     const T = TMP_V3.copy(S).addScaledVector(dir, dist);
 
-    const bend = pole.clone().addScaledVector(dir, -pole.dot(dir));
+    const bend = TMP_V6.copy(pole).addScaledVector(dir, -pole.dot(dir));
     if (bend.lengthSq() < 1e-8) bend.set(0, -1, 0);
     bend.normalize();
 
     const cosA = clamp((a * a + dist * dist - b * b) / (2 * a * dist), -1, 1);
     const sinA = Math.sqrt(1 - cosA * cosA);
-    const elbowGoal = S.clone().addScaledVector(dir, a * cosA).addScaledVector(bend, a * sinA);
+    const elbowGoal = TMP_V7.copy(S).addScaledVector(dir, a * cosA).addScaledVector(bend, a * sinA);
 
-    const E0 = arm.fore.getWorldPosition(new THREE.Vector3());
-    swingBoneWorld(arm.upper, E0.sub(S), elbowGoal.clone().sub(S));
+    const E0 = arm.fore.getWorldPosition(TMP_V8);
+    swingBoneWorld(arm.upper, E0.sub(S), TMP_V9.copy(elbowGoal).sub(S), arm.fore);
 
-    const E1 = arm.fore.getWorldPosition(new THREE.Vector3());
-    const W1 = arm.hand.getWorldPosition(new THREE.Vector3());
-    swingBoneWorld(arm.fore, W1.sub(E1), T.clone().sub(E1));
+    const E1 = arm.fore.getWorldPosition(TMP_V8);
+    const W1 = arm.hand.getWorldPosition(TMP_V9);
+    swingBoneWorld(arm.fore, W1.sub(E1), TMP_V10.copy(T).sub(E1), arm.hand);
 
-    const handQ = arm.hand.getWorldQuaternion(new THREE.Quaternion());
-    const curFinger = UP.clone().applyQuaternion(handQ);
+    const handQ = arm.hand.getWorldQuaternion(TMP_Q2);
+    const curFinger = TMP_V8.copy(UP).applyQuaternion(handQ);
     swingBoneWorld(arm.hand, curFinger, fingerDir);
   }
 
@@ -854,7 +892,8 @@ export class CustomModelRenderer3D {
       TMP_Q1.setFromRotationMatrix(TMP_M4);
       const parentQ = bones[i].parent ? bones[i].parent!.getWorldQuaternion(TMP_Q2) : TMP_Q2.identity();
       bones[i].quaternion.copy(parentQ.invert().multiply(TMP_Q1));
-      bones[i].updateMatrixWorld(true);
+      updateBoneMatrixWorldSelf(bones[i]);
+      if (i + 1 < bones.length) updateBoneMatrixWorldSelf(bones[i + 1]);
     }
   }
 
@@ -1217,7 +1256,16 @@ export class CustomModelRenderer3D {
       }
     }
 
-    this.root.updateMatrixWorld(true);
+    if (this.headBone) {
+      updateAncestorChainWorld(this.headBone.bone, this.root);
+    } else {
+      updateBoneMatrixWorldSelf(this.root);
+      updateBoneMatrixWorldSelf(this.modelHolder);
+    }
+    if (this.armL) updateAncestorChainWorld(this.armL.upper, this.root);
+    if (this.armR) updateAncestorChainWorld(this.armR.upper, this.root);
+    if (this.hairChainL?.bones[0]) updateAncestorChainWorld(this.hairChainL.bones[0], this.root);
+    if (this.hairChainR?.bones[0]) updateAncestorChainWorld(this.hairChainR.bones[0], this.root);
 
     // Sync FX anchor (anger mark, Zzz, dizzy stars) to her head center in root-aligned axes
     if (this.headBone) {
@@ -1227,7 +1275,7 @@ export class CustomModelRenderer3D {
       this.root.worldToLocal(headW);
       this.fxAnchor.position.copy(headW);
       this.fxAnchor.quaternion.identity();
-      this.fxAnchor.updateMatrixWorld(true);
+      updateBoneMatrixWorldSelf(this.fxAnchor);
     }
 
     // ---------- 3.5) Override hand goals for special states ----------
@@ -1354,7 +1402,7 @@ export class CustomModelRenderer3D {
       const fd = this.fingerTmp.copy(finger);
       fd.y -= press * 0.35 * (1 - privacy);
       fd.normalize();
-      const pole = new THREE.Vector3(
+      const pole = TMP_POLE.set(
         mix(arm.side * mix(0.65, 0.96, Math.max(crossBlend, stretch, sleep)) * (1 - privacy * 0.45), s.peekSign * 0.55, peek),
         mix(mix(mix(mix(-0.45, -0.85, privacy), 0.25, stretch), -0.08, sleep), -0.35, peek),
         mix(mix(mix(-0.6, 0.45, stretch), -0.05, sleep), -0.75, peek),
