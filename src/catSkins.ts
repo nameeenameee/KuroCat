@@ -429,4 +429,21 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
       hideCatDecor: true,
     },
   },
+  {
+    id: 'mint',
+    name: 'Mint',
+    emoji: '🌿',
+    builtin: true,
+    furColor: '#dff7f0',
+    eyeColorTop: '#4fd1c5',
+    accentColor: '#5eead4',
+    accentSideColor: '#2dd4bf',
+    model3d: {
+      modelFile: 'mint_swimsuit_animated-_neverness_to_everness.glb',
+      rigProfile: 'biped-catgirl-tail',
+      targetHeight: 2.5,
+      facingYaw: 0,
+      hideCatDecor: true,
+    },
+  },
 ];

@@ -2405,6 +2405,7 @@ async function bootstrap(): Promise<void> {
       { ...DEFAULT_BUILTIN_CATS[0], id: 'siamese', name: '暹罗猫', emoji: '☕', furColor: '#eee5d8', accentColor: '#c9a679', builtin: true },
       DEFAULT_BUILTIN_CATS[2],
       DEFAULT_BUILTIN_CATS[3],
+      DEFAULT_BUILTIN_CATS[4],
     ];
     const customN = Math.max(0, Math.min(24, Number(params.get('custom') || '0') || 0));
     for (let i = 1; i <= customN; i++) {

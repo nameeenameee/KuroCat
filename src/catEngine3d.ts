@@ -39,10 +39,11 @@ import {
 import type { CatNameTagConfig } from './catNameTag';
 import { CatNameTag3D } from './catNameTag3d';
 import {
-  CustomModelRenderer3D,
+  createCustomModel3D,
+  type BaseModel3D,
   type CustomModelDevice,
-  type HairActionMode,
-} from './customModel3d';
+  type DeskTargetProvider,
+} from './models3d';
 
 export type CollarColorId = 'none' | 'red' | 'blue' | 'pink' | 'green';
 
@@ -1519,17 +1520,23 @@ export class KuroCatEngine3D {
 
   // State machine
   private currentSkin: CatSkinConfig | null = null;
-  private customModel: CustomModelRenderer3D | null = null;
+  private customModel: BaseModel3D | null = null;
   private customModelKey = '';
   private readonly tmpCustomTargetL = new THREE.Vector3();
   private readonly tmpCustomTargetR = new THREE.Vector3();
   private readonly tmpCustomRestL = new THREE.Vector3();
   private readonly tmpCustomRestR = new THREE.Vector3();
-  private readonly tmpCustomHairL = new THREE.Vector3();
-  private readonly tmpCustomHairR = new THREE.Vector3();
-  private readonly customHairSlot = {
-    L: { keyId: '', down: false, lastActive: -100 }, // screen-left outer keys
-    R: { keyId: '', down: false, lastActive: -100 }, // screen-right outer keys
+  private readonly tmpCustomTail = new THREE.Vector3();
+  private readonly tmpCustomMouse = new THREE.Vector3();
+  private readonly customDeskProvider: DeskTargetProvider = {
+    keyTopWorld: (keyId, out) => this.desk.keyTopWorld(keyId, out),
+    mouseTopWorld: (out) => this.desk.mouseTopWorld(out),
+    gamepadLimbTargets: (outL, outR, outTail) => this.desk.gamepadLimbTargets(outL, outR, outTail),
+    leftMouseDown: false,
+    rightMouseDown: false,
+    padEnabled: false,
+    padPressed: false,
+    padActive: false,
   };
   private privacyTypingAt = -Infinity;
   private currentPalette: FurPalette3D | null = null;
@@ -3530,10 +3537,10 @@ export class KuroCatEngine3D {
     if (skin.model3d?.modelFile) {
       if (this.treatActive) this.stopTreatMode();
       if (this.crownGroup) this.crownGroup.visible = false;
-      const nextKey = `${skin.id}:${skin.model3d.modelFile}:${skin.model3d.targetHeight ?? ''}:${skin.model3d.facingYaw ?? ''}:${skin.model3d.baseOffset?.join(',') ?? ''}`;
+      const nextKey = `${skin.id}:${skin.model3d.modelFile}:${skin.model3d.rigProfile ?? ''}:${skin.model3d.targetHeight ?? ''}:${skin.model3d.facingYaw ?? ''}:${skin.model3d.baseOffset?.join(',') ?? ''}`;
       if (!this.customModel || this.customModelKey !== nextKey) {
         this.customModel?.dispose();
-        this.customModel = new CustomModelRenderer3D(skin.model3d, () => this.wakeRendering());
+        this.customModel = createCustomModel3D(skin.model3d, () => this.wakeRendering());
         this.customModelKey = nextKey;
         this.scene.add(this.customModel.root);
       }
@@ -4922,49 +4929,25 @@ export class KuroCatEngine3D {
 
     const bubble = formatBubbleForVk(vk, k.spec, this.desk.getLayoutId()) || k.spec.label || k.spec.id;
 
-    // Custom 3D model 4-zone spatial split: arms own inner comfortable keys; twintails own outer edge keys simultaneously!
-    if (this.currentSkin?.model3d?.modelFile) {
-      const fW = this.desk.keyTopWorld('f', this.tmpCustomRestL);
-      const jW = this.desk.keyTopWorld('j', this.tmpCustomRestR);
-      const rLeftX = Math.min(fW.x, jW.x);
-      const rRightX = Math.max(fW.x, jW.x);
-      const centerX = (rLeftX + rRightX) * 0.5;
-      const armMinX = rLeftX - 0.52;
-      const armMaxX = rRightX + 0.28;
+    // Allow custom 3D models to override key routing (e.g. 4-zone split or autonomous items);
+    // returning null falls through to KuroCat's standard paw/tail typing algorithm.
+    if (this.currentSkin?.model3d?.modelFile && this.customModel) {
       const keyWorld = this.desk.keyTopWorld(k.spec.id, this.tmpV1);
       const pointerBusy =
         this.leftMouseDown ||
         this.rightMouseDown ||
         (this.desk.pad.enabled && this.desk.pad.points.length > 0) ||
         this.elapsed - this.lastMouse < 2.2;
-
-      if (keyWorld.x > armMaxX) {
-        this.customHairSlot.R.keyId = k.spec.id;
-        this.customHairSlot.R.down = true;
-        this.customHairSlot.R.lastActive = this.elapsed;
+      const route = this.customModel.onKeyDown(k.spec.id, keyWorld, {
+        elapsed: this.elapsed,
+        pointerBusy,
+        keyTopWorld: (id, out) => this.desk.keyTopWorld(id, out),
+      });
+      if (route?.handled) {
         this.desk.setKeyDown(k.spec.id, true);
-        if (this.showKeyBubbles) this.spawnKeyPopup(k.spec.id, bubble, 1);
+        if (this.showKeyBubbles) this.spawnKeyPopup(k.spec.id, bubble, route.popupSide);
         return;
       }
-      if (keyWorld.x < armMinX && !pointerBusy) {
-        this.customHairSlot.L.keyId = k.spec.id;
-        this.customHairSlot.L.down = true;
-        this.customHairSlot.L.lastActive = this.elapsed;
-        this.desk.setKeyDown(k.spec.id, true);
-        if (this.showKeyBubbles) this.spawnKeyPopup(k.spec.id, bubble, -1);
-        return;
-      }
-
-      const paw = this.paws[keyWorld.x < centerX ? 'L' : 'R'];
-      paw.from.copy(paw.pos);
-      paw.keyId = k.spec.id;
-      paw.t0 = this.elapsed;
-      paw.lastActive = this.elapsed;
-      paw.dur = clamp(paw.pos.distanceTo(keyWorld) * 0.085, 0.048, 0.095);
-      paw.down = true;
-      this.desk.setKeyDown(k.spec.id, true);
-      if (this.showKeyBubbles) this.spawnKeyPopup(k.spec.id, bubble, paw.side);
-      return;
     }
 
     const useTail =
@@ -5007,8 +4990,7 @@ export class KuroCatEngine3D {
     if (this.tailTap.keyId === k.spec.id) {
       this.tailTap.down = false;
     }
-    if (this.customHairSlot.L.keyId === k.spec.id) this.customHairSlot.L.down = false;
-    if (this.customHairSlot.R.keyId === k.spec.id) this.customHairSlot.R.down = false;
+    this.customModel?.onKeyUp(k.spec.id);
     this.desk.setKeyDown(k.spec.id, false);
     if (this.paws.L.keyId === k.spec.id) this.paws.L.down = false;
     if (this.paws.R.keyId === k.spec.id) this.paws.R.down = false;
@@ -6677,62 +6659,40 @@ export class KuroCatEngine3D {
       const restLeft = fIsLeft ? fWorld : jWorld;
       const restRight = fIsLeft ? jWorld : fWorld;
 
-      let screenLeftTarget: THREE.Vector3 | null = null;
-      let screenRightTarget: THREE.Vector3 | null = null;
-      let screenLeftPress = false;
-      let screenRightPress = false;
-      let hairLeftTarget: THREE.Vector3 | null = null;
-      let hairLeftMode: HairActionMode = 'idle';
-      let hairLeftPress = false;
-      let hairRightTarget: THREE.Vector3 | null = null;
-      let hairRightPress = false;
+      const padActive =
+        device === 'trackpad' && (customMousing || this.desk.pad.points.length > 0 || this.leftMouseDown || this.rightMouseDown);
+      this.customDeskProvider.leftMouseDown = this.leftMouseDown;
+      this.customDeskProvider.rightMouseDown = this.rightMouseDown;
+      this.customDeskProvider.padEnabled = this.desk.pad.enabled;
+      this.customDeskProvider.padPressed = this.desk.pad.pressed;
+      this.customDeskProvider.padActive = padActive;
 
-      if (peeking) {
-        // Side-peek mode: desk is hidden, so disengage keyboard/mouse/gamepad clicking & typing targets.
-      } else if (device === 'gamepad') {
-        const gpRes = this.desk.gamepadLimbTargets(this.tmpGpL, this.tmpGpR, this.tmpGpTail);
-        screenLeftTarget = this.tmpGpL;
-        screenRightTarget = this.tmpGpR;
-        screenLeftPress = gpRes.leftPressed;
-        screenRightPress = gpRes.rightPressed;
-        if (gpRes.tailActive) {
-          if (this.tmpGpTail.x < 0.20) {
-            hairLeftTarget = this.tmpGpTail;
-            hairLeftMode = 'tipStrike';
-            hairLeftPress = true;
-          } else {
-            hairRightTarget = this.tmpGpTail;
-            hairRightPress = true;
-          }
-        }
-      } else {
-        // Use paw.t0 (set ONLY by onKeyDown, never by mouse/wheel/trackpad) so mousing never twitches her right arm
+      // Standard KuroCat-style paw/tail/mouse targets (consumed by models that don't override key routing)
+      let pawLeftTarget: THREE.Vector3 | null = null;
+      let pawRightTarget: THREE.Vector3 | null = null;
+      let pawLeftPress = false;
+      let pawRightPress = false;
+      let tailTarget: THREE.Vector3 | null = null;
+      let tailPress = false;
+      let mouseTarget: THREE.Vector3 | null = null;
+      let mousePress = false;
+
+      if (!peeking && device !== 'gamepad') {
         if ((this.paws.L.down || t - this.paws.L.t0 < 0.35) && this.paws.L.keyId) {
-          screenLeftTarget = this.desk.keyTopWorld(this.paws.L.keyId, this.tmpCustomTargetL);
-          screenLeftPress = this.paws.L.down;
+          pawLeftTarget = this.desk.keyTopWorld(this.paws.L.keyId, this.tmpCustomTargetL);
+          pawLeftPress = this.paws.L.down;
         }
         if ((this.paws.R.down || t - this.paws.R.t0 < 0.35) && this.paws.R.keyId) {
-          screenRightTarget = this.desk.keyTopWorld(this.paws.R.keyId, this.tmpCustomTargetR);
-          screenRightPress = this.paws.R.down;
+          pawRightTarget = this.desk.keyTopWorld(this.paws.R.keyId, this.tmpCustomTargetR);
+          pawRightPress = this.paws.R.down;
         }
-
-        // Outer-right twintail: strikes outer-right keys beyond her shorter left arm
-        if ((this.customHairSlot.R.down || t - this.customHairSlot.R.lastActive < 0.42) && this.customHairSlot.R.keyId) {
-          hairRightTarget = this.desk.keyTopWorld(this.customHairSlot.R.keyId, this.tmpCustomHairR);
-          hairRightPress = this.customHairSlot.R.down;
+        if ((this.tailTap.down || t - this.tailTap.t0 < 0.35) && this.tailTap.keyId) {
+          tailTarget = this.desk.keyTopWorld(this.tailTap.keyId, this.tmpCustomTail);
+          tailPress = this.tailTap.down;
         }
-
-        // Outer-left twintail: wraps mouse/tablet/trackpad when active, else strikes far-left keys
-        const padActive =
-          device === 'trackpad' && (customMousing || this.desk.pad.points.length > 0 || this.leftMouseDown || this.rightMouseDown);
         if (device === 'mouse' || device === 'tablet' || padActive) {
-          hairLeftTarget = this.desk.mouseTopWorld(this.tmpCustomHairL);
-          hairLeftMode = 'mouseWrap';
-          hairLeftPress = this.leftMouseDown || this.rightMouseDown || this.desk.pad.pressed;
-        } else if ((this.customHairSlot.L.down || t - this.customHairSlot.L.lastActive < 0.42) && this.customHairSlot.L.keyId) {
-          hairLeftTarget = this.desk.keyTopWorld(this.customHairSlot.L.keyId, this.tmpCustomHairL);
-          hairLeftMode = 'tipStrike';
-          hairLeftPress = this.customHairSlot.L.down;
+          mouseTarget = this.desk.mouseTopWorld(this.tmpCustomMouse);
+          mousePress = this.leftMouseDown || this.rightMouseDown || this.desk.pad.pressed;
         }
       }
 
@@ -6757,17 +6717,17 @@ export class KuroCatEngine3D {
         dt,
         elapsed: t,
         device,
-        screenLeftTarget,
-        screenRightTarget,
-        screenLeftPress,
-        screenRightPress,
-        hairLeftTarget,
-        hairLeftMode,
-        hairLeftPress,
-        hairRightTarget,
-        hairRightPress,
+        pawLeftTarget,
+        pawRightTarget,
+        pawLeftPress,
+        pawRightPress,
+        tailTarget,
+        tailPress,
+        mouseTarget,
+        mousePress,
         restLeft,
         restRight,
+        desk: this.customDeskProvider,
         lookX: mirrorRightPeek ? -gazeX : gazeX,
         lookY: gazeY,
         hairFlyIdle: true,

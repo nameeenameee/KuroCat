@@ -1,7 +1,7 @@
 /// Custom 3D character model helpers isolated from `lib.rs` to keep upstream merges clean.
 
 pub fn is_custom_model_breed(cat_breed: &str) -> bool {
-    cat_breed == "chibi-catgirl"
+    cat_breed == "chibi-catgirl" || cat_breed == "mint"
 }
 
 fn dist_sq_to_segment_2d(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {

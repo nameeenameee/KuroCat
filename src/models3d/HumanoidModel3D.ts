@@ -1,0 +1,906 @@
+import * as THREE from 'three';
+import { Spring1D, Spring3D, clamp, mix } from '../keyboard3d';
+import { BaseModel3D, type BaseFrameContext } from './BaseModel3D';
+import {
+  applyBoneAngles,
+  findBoneByPrefix,
+  makeBoneRig,
+  makeEyeLook,
+  makeEyeRig,
+  solveTwoBoneIK,
+  updateAncestorChainWorld,
+  updateBoneMatrixWorldSelf,
+  type ArmChain,
+  type BoneRig,
+  type EyeLook,
+  type EyeRig,
+} from './rigUtils';
+import type {
+  CustomModelDevice,
+  CustomModelHitZone,
+  CustomModelImpulse,
+  CustomModelUpdateState,
+} from './types';
+
+export interface ArmGoalsResult {
+  /** Target for screen-right arm (armL, character's left) */
+  screenRightTarget: THREE.Vector3 | null;
+  /** Target for screen-left arm (armR, character's right) */
+  screenLeftTarget: THREE.Vector3 | null;
+  screenRightPress: boolean;
+  screenLeftPress: boolean;
+  armDevice: CustomModelDevice;
+}
+
+export interface HumanoidBoneMap {
+  head: string;
+  chest: string;
+  chestFallback?: string;
+  eyeL: string;
+  eyeR: string;
+  spineLow: string;
+  spineMid: string;
+  shoulderL: string;
+  shoulderLFallback?: string;
+  shoulderR: string;
+  shoulderRFallback?: string;
+  upperArmL: string;
+  forearmL: string;
+  handL: string;
+  upperArmR: string;
+  forearmR: string;
+  handR: string;
+  thighL: string;
+  thighR: string;
+  shinL: string;
+  shinR: string;
+  irisBonePattern: RegExp;
+  irisMeshPattern?: RegExp;
+  eyelidScale?: number;
+  eyelidForwardOffset?: number;
+  eyeRange?: { x: number; y: number };
+  headHit?: { offsetY: number; radius: number };
+}
+
+export const RIGIFY_BONE_MAP: HumanoidBoneMap = {
+  head: 'DEF-spine.006',
+  chest: 'DEF-spine.004',
+  chestFallback: 'DEF-spine.003',
+  eyeL: 'DEF-eye.L',
+  eyeR: 'DEF-eye.R',
+  spineLow: 'DEF-spine.002',
+  spineMid: 'DEF-spine.003',
+  shoulderL: 'DEF-shoulder.L',
+  shoulderLFallback: 'ORG-shoulder.L',
+  shoulderR: 'DEF-shoulder.R',
+  shoulderRFallback: 'ORG-shoulder.R',
+  upperArmL: 'DEF-upper_arm.L',
+  forearmL: 'DEF-forearm.L',
+  handL: 'DEF-hand.L',
+  upperArmR: 'DEF-upper_arm.R',
+  forearmR: 'DEF-forearm.R',
+  handR: 'DEF-hand.R',
+  thighL: 'DEF-thigh.L',
+  thighR: 'DEF-thigh.R',
+  shinL: 'DEF-shin.L',
+  shinR: 'DEF-shin.R',
+  irisBonePattern: /^DEF[-_]?eye/i,
+};
+
+function isDescendantOf(child: THREE.Object3D, ancestor: THREE.Object3D): boolean {
+  let cur: THREE.Object3D | null = child.parent;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+const TMP_Q1 = new THREE.Quaternion();
+const TMP_Q2 = new THREE.Quaternion();
+const TMP_V1 = new THREE.Vector3();
+const TMP_V2 = new THREE.Vector3();
+const TMP_V3 = new THREE.Vector3();
+const TMP_V4 = new THREE.Vector3();
+const TMP_V5 = new THREE.Vector3();
+const TMP_POLE = new THREE.Vector3();
+
+/**
+ * Shared humanoid rig layer extending `BaseModel3D`.
+ *
+ * Provides standard Rigify bone binding (head, eyes, closed eyelids, spine, shoulders,
+ * two-bone IK arms, legs), full emotional/head/eye/leg animation, and hit-test helpers.
+ *
+ * Subclasses only need to add their own appendages (e.g. twintails, cat tail, or
+ * floating magical items) and optionally override `armMode`, `resolveArmTargets`,
+ * `onKeyDown`/`onKeyUp`, and `onUpdatePostHumanoid`.
+ */
+export abstract class HumanoidModel3D extends BaseModel3D {
+  protected headBone: BoneRig | null = null;
+  protected eyeL: EyeRig | null = null;
+  protected eyeR: EyeRig | null = null;
+
+  protected spineLow: BoneRig | null = null;
+  protected spineMid: BoneRig | null = null;
+  protected shoulderL: BoneRig | null = null;
+  protected shoulderR: BoneRig | null = null;
+
+  protected armL: ArmChain | null = null;
+  protected armR: ArmChain | null = null;
+
+  protected thighL: BoneRig | null = null;
+  protected thighR: BoneRig | null = null;
+  protected shinL: BoneRig | null = null;
+  protected shinR: BoneRig | null = null;
+  protected eyeLookL: EyeLook | null = null;
+  protected eyeLookR: EyeLook | null = null;
+
+  protected readonly irisMeshes: THREE.Mesh[] = [];
+  protected readonly closedEyelids = new THREE.Group();
+
+  // Slightly under-damped head springs so quick turns overshoot & settle with weight
+  protected readonly sHeadYaw = new Spring1D(0, 5.2, 0.66);
+  protected readonly sHeadPitch = new Spring1D(0, 5.2, 0.62);
+  protected readonly sEyeX = new Spring1D(0, 13, 0.88);
+  protected readonly sEyeY = new Spring1D(0, 13, 0.88);
+  protected readonly sLegSwing = new Spring1D(0, 1.8, 0.22);
+  protected readonly sFlail = new Spring1D(0, 2.6, 0.62);
+  protected readonly sCrossArms = new Spring1D(0, 3.4, 0.62);
+  protected readonly sEyeOpen = new Spring1D(1, 13, 0.78);
+  protected readonly sWave = new Spring1D(0, 3.0, 0.72);
+
+  /**
+   * Set to `'idle-only'` for characters that do not type with their own hands
+   * (e.g. a mage using floating magical items), keeping arms relaxed/expressive.
+   */
+  protected armMode: 'ik' | 'idle-only' = 'ik';
+
+  protected readonly goalL = new THREE.Vector3();
+  protected readonly goalR = new THREE.Vector3();
+  protected readonly fingerL = new THREE.Vector3();
+  protected readonly fingerR = new THREE.Vector3();
+  protected useHandBackOrientation = false;
+  protected readonly handBackL = new THREE.Vector3(0, 1, 0.25);
+  protected readonly handBackR = new THREE.Vector3(0, 1, 0.25);
+  protected pressDropY = 0.03;
+  private readonly fingerTmp = new THREE.Vector3();
+  private readonly wristGoalTmp = new THREE.Vector3();
+  private readonly tmpGpL = new THREE.Vector3();
+  private readonly tmpGpR = new THREE.Vector3();
+  private readonly tmpGpTail = new THREE.Vector3();
+  private readonly armGoalsOut: ArmGoalsResult = {
+    screenRightTarget: null,
+    screenLeftTarget: null,
+    screenRightPress: false,
+    screenLeftPress: false,
+    armDevice: 'keyboard',
+  };
+
+  private boneMapCache: HumanoidBoneMap = RIGIFY_BONE_MAP;
+
+  protected getBoneMap(): HumanoidBoneMap {
+    return RIGIFY_BONE_MAP;
+  }
+
+  protected override onSetupRig(scene: THREE.Group): void {
+    const map = this.getBoneMap();
+    this.boneMapCache = map;
+
+    // Rig surgery: attach orphaned eye/shoulder bones to head/chest when not already parented there
+    const headRaw = findBoneByPrefix(scene, map.head);
+    const eyeLRaw = findBoneByPrefix(scene, map.eyeL);
+    const eyeRRaw = findBoneByPrefix(scene, map.eyeR);
+    if (headRaw) {
+      if (eyeLRaw && !isDescendantOf(eyeLRaw, headRaw)) headRaw.attach(eyeLRaw);
+      if (eyeRRaw && !isDescendantOf(eyeRRaw, headRaw)) headRaw.attach(eyeRRaw);
+    }
+    const chestRaw =
+      findBoneByPrefix(scene, map.chest) ?? (map.chestFallback ? findBoneByPrefix(scene, map.chestFallback) : null);
+    const shLFallback = map.shoulderLFallback ? findBoneByPrefix(scene, map.shoulderLFallback) : null;
+    const shRFallback = map.shoulderRFallback ? findBoneByPrefix(scene, map.shoulderRFallback) : null;
+    const shLPrimary = findBoneByPrefix(scene, map.shoulderL);
+    const shRPrimary = findBoneByPrefix(scene, map.shoulderR);
+    if (chestRaw) {
+      if (shLFallback && !isDescendantOf(shLFallback, chestRaw)) chestRaw.attach(shLFallback);
+      if (shRFallback && !isDescendantOf(shRFallback, chestRaw)) chestRaw.attach(shRFallback);
+    }
+    this.root.updateMatrixWorld(true);
+
+    this.headBone = makeBoneRig(headRaw, this.root);
+    if (headRaw) {
+      const headWorld = headRaw.getWorldPosition(TMP_V1);
+      const headInRoot = this.root.worldToLocal(headWorld.clone());
+      this.headLocalY = Math.max(1.2, headInRoot.y + 0.18);
+    }
+    this.eyeL = makeEyeRig(eyeLRaw, this.root);
+    this.eyeR = makeEyeRig(eyeRRaw, this.root);
+    this.spineLow = makeBoneRig(findBoneByPrefix(scene, map.spineLow), this.root);
+    this.spineMid = makeBoneRig(findBoneByPrefix(scene, map.spineMid), this.root);
+    this.shoulderL = makeBoneRig(shLPrimary ?? shLFallback, this.root);
+    this.shoulderR = makeBoneRig(shRPrimary ?? shRFallback, this.root);
+
+    this.armL = this.makeArm(scene, 'L', 1, map);
+    this.armR = this.makeArm(scene, 'R', -1, map);
+
+    this.thighL = makeBoneRig(findBoneByPrefix(scene, map.thighL), this.root);
+    this.thighR = makeBoneRig(findBoneByPrefix(scene, map.thighR), this.root);
+    this.shinL = makeBoneRig(findBoneByPrefix(scene, map.shinL), this.root);
+    this.shinR = makeBoneRig(findBoneByPrefix(scene, map.shinR), this.root);
+    this.eyeLookL = makeEyeLook(eyeLRaw, this.root, 1);
+    this.eyeLookR = makeEyeLook(eyeRRaw, this.root, -1);
+
+    this.setupIrisAndEyelids(scene, headRaw, eyeLRaw, eyeRRaw, map);
+    this.onSetupAppendages(scene);
+  }
+
+  protected setupIrisAndEyelids(
+    scene: THREE.Group,
+    headRaw: THREE.Object3D | null,
+    eyeLRaw: THREE.Object3D | null,
+    eyeRRaw: THREE.Object3D | null,
+    map: HumanoidBoneMap = this.boneMapCache,
+  ): void {
+    scene.traverse((obj) => {
+      const sm = obj as THREE.SkinnedMesh;
+      if (!sm.isSkinnedMesh) return;
+      if (map.irisMeshPattern && map.irisMeshPattern.test(sm.name)) {
+        this.irisMeshes.push(sm);
+        return;
+      }
+      const skinIdx = sm.geometry?.attributes?.skinIndex;
+      const skinWgt = sm.geometry?.attributes?.skinWeight;
+      if (!sm.skeleton || !skinIdx) return;
+      const bones = sm.skeleton.bones;
+      let usesEye = false;
+      for (let vi = 0; vi < Math.min(skinIdx.count, 16); vi++) {
+        for (let k = 0; k < 4; k++) {
+          if (skinWgt && skinWgt.getComponent(vi, k) <= 0.1) continue;
+          const bn = bones[skinIdx.getComponent(vi, k)]?.name ?? '';
+          if (map.irisBonePattern.test(bn)) {
+            usesEye = true;
+            break;
+          }
+        }
+        if (usesEye) break;
+      }
+      if (usesEye) {
+        this.irisMeshes.push(sm);
+      }
+    });
+
+    if (headRaw && (eyeLRaw || eyeRRaw)) {
+      const lidMat = new THREE.MeshBasicMaterial({ color: 0x4a2626 });
+      const skinCoverMat = new THREE.MeshBasicMaterial({ color: 0xfbe9df });
+      const rootQ = this.root.getWorldQuaternion(new THREE.Quaternion());
+      const lidScale = map.eyelidScale ?? 1;
+      const fwdDist = map.eyelidForwardOffset ?? 0.036;
+      const fwdOffset = new THREE.Vector3(0, 0, fwdDist).applyQuaternion(rootQ);
+      for (const eyeRaw of [eyeLRaw, eyeRRaw]) {
+        if (!eyeRaw) continue;
+        const eyePair = new THREE.Group();
+        const cover = new THREE.Mesh(new THREE.CircleGeometry(0.064, 24), skinCoverMat);
+        cover.scale.set(1.16, 0.56, 1);
+        cover.position.set(0, 0.024, 0);
+        eyePair.add(cover);
+
+        const curve = new THREE.QuadraticBezierCurve3(
+          new THREE.Vector3(-0.068, 0.014, 0),
+          new THREE.Vector3(0, -0.022, 0.010),
+          new THREE.Vector3(0.068, 0.014, 0),
+        );
+        const lidMesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 14, 0.010, 6, false), lidMat);
+        lidMesh.position.set(0, 0, 0.006);
+        eyePair.add(lidMesh);
+
+        const eyeWorld = eyeRaw.getWorldPosition(new THREE.Vector3()).add(fwdOffset);
+        eyePair.position.copy(eyeWorld);
+        eyePair.quaternion.copy(rootQ);
+        eyePair.scale.setScalar(lidScale);
+        this.closedEyelids.add(eyePair);
+      }
+      headRaw.attach(this.closedEyelids);
+      this.closedEyelids.visible = false;
+    }
+  }
+
+  protected makeArm(
+    scene: THREE.Object3D,
+    s: 'L' | 'R',
+    side: 1 | -1,
+    map: HumanoidBoneMap = this.boneMapCache,
+  ): ArmChain | null {
+    const upper = findBoneByPrefix(scene, s === 'L' ? map.upperArmL : map.upperArmR);
+    const fore = findBoneByPrefix(scene, s === 'L' ? map.forearmL : map.forearmR);
+    const hand = findBoneByPrefix(scene, s === 'L' ? map.handL : map.handR);
+    if (!upper || !fore || !hand) return null;
+    const S = upper.getWorldPosition(new THREE.Vector3());
+    const E = fore.getWorldPosition(new THREE.Vector3());
+    const W = hand.getWorldPosition(new THREE.Vector3());
+    return {
+      side,
+      upper,
+      fore,
+      hand,
+      upperRest: upper.quaternion.clone(),
+      foreRest: fore.quaternion.clone(),
+      handRest: hand.quaternion.clone(),
+      lenA: S.distanceTo(E),
+      lenB: E.distanceTo(W),
+      shoulderLocal: this.root.worldToLocal(S.clone()),
+      wrist: new Spring3D(W, 8.5, 0.76),
+      press: new Spring1D(0, 15, 0.64),
+      hasWrist: false,
+    };
+  }
+
+  protected override onImpulse(kind: CustomModelImpulse, dir: 1 | -1): void {
+    switch (kind) {
+      case 'pickup':
+        this.sFlail.kick(5.0);
+        this.sHeadPitch.kick(2.2);
+        break;
+      case 'land':
+        this.sHeadPitch.kick(-2.6);
+        break;
+      case 'wakeAngry':
+        this.sHeadPitch.kick(3.0);
+        this.sHeadYaw.kick(dir * 2.4);
+        break;
+      case 'angry':
+        this.sHeadYaw.kick(dir * 3.0);
+        break;
+      case 'fallAsleep':
+        this.sHeadPitch.kick(-1.8);
+        break;
+    }
+  }
+
+  protected override onDozeStartle(): void {
+    this.sHeadPitch.kick(1.35);
+  }
+
+  protected wristGoalFor(
+    device: CustomModelDevice,
+    contact: THREE.Vector3,
+    side: 1 | -1,
+    out: THREE.Vector3,
+    fingerOut: THREE.Vector3,
+  ): void {
+    const inward = -side;
+    if (device === 'gamepad') {
+      out.set(contact.x - inward * 0.03, contact.y + 0.05, contact.z - 0.07);
+      fingerOut.set(inward * 0.45, -0.45, 0.77).normalize();
+    } else {
+      out.set(contact.x, contact.y + 0.055, contact.z - 0.075);
+      fingerOut.set(inward * 0.14, -0.70, 0.70).normalize();
+    }
+  }
+
+  /**
+   * Default KuroCat-style arm target resolution:
+   * - `gamepad`: uses `desk.gamepadLimbTargets`
+   * - `mouse` / `tablet` / active `trackpad`: screen-left arm holds mouse/pad, screen-right arm types
+   * - `keyboard`: `pawLeftTarget` / `pawRightTarget`
+   */
+  protected resolveArmTargets(
+    s: CustomModelUpdateState,
+    frame: BaseFrameContext,
+    out: ArmGoalsResult,
+  ): void {
+    const peeking = frame.peek > 0.08;
+    out.screenLeftTarget = null;
+    out.screenRightTarget = null;
+    out.screenLeftPress = false;
+    out.screenRightPress = false;
+    out.armDevice = s.device === 'gamepad' ? 'gamepad' : 'keyboard';
+
+    if (this.armMode === 'idle-only' || peeking) {
+      return;
+    }
+
+    if (s.device === 'gamepad') {
+      const gp = s.desk.gamepadLimbTargets(this.tmpGpL, this.tmpGpR, this.tmpGpTail);
+      out.screenLeftTarget = this.tmpGpL;
+      out.screenRightTarget = this.tmpGpR;
+      out.screenLeftPress = gp.leftPressed;
+      out.screenRightPress = gp.rightPressed;
+      return;
+    }
+
+    if (s.mouseTarget) {
+      out.screenLeftTarget = s.mouseTarget;
+      out.screenLeftPress = s.mousePress;
+    } else {
+      out.screenLeftTarget = s.pawLeftTarget;
+      out.screenLeftPress = s.pawLeftPress;
+    }
+    out.screenRightTarget = s.pawRightTarget;
+    out.screenRightPress = s.pawRightPress;
+  }
+
+  protected override onUpdatePreRoot(s: CustomModelUpdateState, frame: BaseFrameContext): void {
+    const fingerL = this.fingerL.set(0, -0.7, 0.7);
+    const fingerR = this.fingerR.set(0, -0.7, 0.7);
+
+    this.resolveArmTargets(s, frame, this.armGoalsOut);
+    const { screenRightTarget, screenLeftTarget, armDevice } = this.armGoalsOut;
+
+    if (this.armMode === 'ik') {
+      this.wristGoalFor(armDevice, screenRightTarget ?? s.restRight, 1, this.goalL, fingerL);
+      this.wristGoalFor(armDevice, screenLeftTarget ?? s.restLeft, -1, this.goalR, fingerR);
+      if (!screenRightTarget) this.goalL.y += 0.035;
+      if (!screenLeftTarget) this.goalR.y += 0.035;
+
+      if (frame.sleep > 0.001 || frame.drowsy > 0.01) {
+        const droop = clamp(frame.sleep + frame.drowsy * 0.35, 0, 1);
+        this.goalL.y = mix(this.goalL.y, s.restRight.y + 0.025, droop);
+        this.goalR.y = mix(this.goalR.y, s.restLeft.y + 0.025, droop);
+      }
+
+      if (this.armL && this.armR && frame.privacy < 0.5 && frame.activePose > 0.01 && frame.scruff < 0.2) {
+        for (const [arm, goal] of [
+          [this.armL, this.goalL],
+          [this.armR, this.goalR],
+        ] as const) {
+          const shoulderW = TMP_V2.copy(arm.shoulderLocal).add(this.basePos);
+          const d = TMP_V4.copy(goal).sub(shoulderW);
+          const dist = d.length();
+          const excess = Math.max(0, dist - (arm.lenA + arm.lenB) * 0.90);
+          if (excess > 0 && dist > 1e-5) {
+            frame.wantShiftX += (d.x / dist) * excess * 0.65;
+            frame.wantLean += Math.max(0, d.z / dist) * excess * 0.65;
+          }
+        }
+      }
+    }
+  }
+
+  protected override onUpdateRig(s: CustomModelUpdateState, frame: BaseFrameContext): void {
+    const {
+      dt,
+      elapsed,
+      privacy,
+      sleep,
+      drowsy,
+      yawn,
+      stretch,
+      dozeNod,
+      peek,
+      peekSlip,
+      peekEdgeX,
+      peekHeadY,
+      peekZPlane,
+      peekInwardDir,
+      scruff,
+      scruffSwing,
+      scruffBob,
+      dragSpeed,
+      cross,
+      huff,
+      dizzy,
+      dizzyPhase,
+      idleBreath,
+      activePose,
+      idlePose,
+      idleLife,
+      typingAmt,
+      recentlyTyping,
+      bodyX,
+      lean,
+      bodyYaw,
+      hopY,
+      wobble,
+    } = frame;
+
+    const sleepBreath = Math.sin(elapsed * 1.15) * 0.018 * sleep * (1 - peek);
+    const idleSway = Math.sin(elapsed * 1.15) * 0.022 * idleLife + Math.sin(elapsed * 0.75) * 0.025 * drowsy * frame.calm;
+
+    // Spine & shoulders
+    const sideLean = clamp(-bodyX * 0.30, -0.10, 0.10);
+    const idleChestBreath = Math.sin(elapsed * 2.15 - 0.35) * 0.024 * idleLife + sleepBreath * 1.4;
+    const angryChest = Math.sin(elapsed * 8.5) * 0.032 * cross;
+    const idleSpineSway = Math.cos(elapsed * 1.15) * 0.028 * idleLife;
+    applyBoneAngles(
+      this.spineLow,
+      -lean * 0.45 - sleep * 0.26 + idleChestBreath * 0.4 + angryChest * 0.4,
+      idleSway * 0.9 + huff * 0.08 * cross * (1 - typingAmt),
+      sideLean * 0.5 + idleSpineSway * 0.5 + wobble * 0.10 - scruffSwing * 0.08,
+    );
+    applyBoneAngles(
+      this.spineMid,
+      -lean * 0.55 - sleep * 0.30 + idleChestBreath * 0.8 + angryChest,
+      idleSway * 0.6 + huff * 0.12 * cross * (1 - typingAmt),
+      sideLean * 0.5 + idleSpineSway * 0.6 + wobble * 0.12 - scruffSwing * 0.10,
+    );
+    const shSleep = sleep * (1 - scruff) * (1 - peek);
+    applyBoneAngles(this.shoulderL, -0.18 * shSleep, 0.14 * shSleep, 0.10 * shSleep);
+    applyBoneAngles(this.shoulderR, -0.18 * shSleep, -0.14 * shSleep, -0.10 * shSleep);
+
+    // Dangling / kicking legs when picked up (or jumping)
+    const legSwing = this.sLegSwing.step(scruffSwing * 0.9, dt);
+    const flail = this.sFlail.step(scruff > 0.25 ? 1 : 0, dt);
+    const legActive = clamp(scruff * 1.15 + Math.abs(hopY) * 1.2 + Math.abs(legSwing) * 0.25, 0, 1);
+    if (legActive > 0.004) {
+      const kickAmp = (0.16 + dragSpeed * 0.16) * flail;
+      const kickL = Math.sin(elapsed * 10.5) * kickAmp;
+      const kickR = Math.sin(elapsed * 10.5 + Math.PI) * kickAmp;
+      const airTuck = scruff * 0.24 + clamp(scruffBob * 0.12, -0.15, 0.22) + Math.max(0, hopY) * 0.5;
+      const legLag = legSwing * 0.34;
+      const kneeBob = clamp(scruffBob * 0.22, -0.25, 0.35);
+      applyBoneAngles(this.thighL, airTuck + kickL, 0, 0.08 * scruff + legLag);
+      applyBoneAngles(this.thighR, airTuck + kickR, 0, -0.08 * scruff + legLag);
+      applyBoneAngles(this.shinL, -0.52 * scruff - kneeBob + Math.max(0, -kickL) * 0.45 - Math.max(0, hopY) * 0.6, 0, 0);
+      applyBoneAngles(this.shinR, -0.52 * scruff - kneeBob + Math.max(0, -kickR) * 0.45 - Math.max(0, hopY) * 0.6, 0, 0);
+    } else {
+      applyBoneAngles(this.thighL, 0, 0, 0);
+      applyBoneAngles(this.thighR, 0, 0, 0);
+      applyBoneAngles(this.shinL, 0, 0, 0);
+      applyBoneAngles(this.shinR, 0, 0, 0);
+    }
+
+    // Head + eyes
+    const wantCrossArms = cross > 0.05 && !recentlyTyping && sleep < 0.1 ? cross : 0;
+    const crossBlend = clamp(this.sCrossArms.step(wantCrossArms, dt), 0, 1);
+
+    const idleHeadYaw = Math.sin(elapsed * 0.85) * 0.035 * idleLife;
+    const idleHeadPitch = Math.sin(elapsed * 2.15 - 0.7) * 0.022 * idleLife;
+    const idleHeadRoll = Math.cos(elapsed * 1.15 + 0.4) * 0.032 * idleLife;
+    const peekLookBias = peek * -s.peekSign * 0.14;
+    const dizzyHeadYaw = Math.sin(dizzyPhase * 0.9) * 0.16 * dizzy;
+    const dizzyHeadRoll = Math.cos(dizzyPhase * 0.7) * 0.14 * dizzy;
+
+    const goalYaw =
+      (s.lookX * 0.24 + peekLookBias) * (1 - privacy) * (1 - sleep * 0.75) * (1 - crossBlend * 0.85) -
+      bodyYaw * 0.6 +
+      idleHeadYaw +
+      huff * 0.42 * crossBlend +
+      dizzyHeadYaw;
+    const goalPitch =
+      s.lookY * 0.16 * (1 - sleep) * (1 - crossBlend * 0.85) +
+      lean * 0.55 +
+      sleep * 0.48 -
+      drowsy * 0.16 -
+      dozeNod * 0.34 +
+      yawn * 0.24 +
+      stretch * 0.14 +
+      crossBlend * 0.24 -
+      scruff * 0.14 -
+      privacy * 0.14 -
+      idleBreath * 0.35 * activePose +
+      idleHeadPitch;
+    const goalRoll =
+      -s.lookX * 0.06 * (1 - privacy) * (1 - sleep) +
+      Math.sin(elapsed * 1.4) * 0.025 * s.petEnergy +
+      idleHeadRoll +
+      sleep * 0.06 +
+      scruffSwing * 0.16 +
+      Math.sin(elapsed * 5.0) * 0.05 * scruff +
+      Math.sin(elapsed * 0.9) * 0.08 * drowsy +
+      huff * 0.12 * crossBlend +
+      s.peekSign * 0.12 * (s.peekHover ?? 0) * peek -
+      wobble * 0.10 +
+      dizzyHeadRoll;
+
+    const headYaw = this.sHeadYaw.step(goalYaw, dt);
+    const headPitch = this.sHeadPitch.step(goalPitch, dt);
+    applyBoneAngles(this.headBone, headPitch, headYaw, goalRoll);
+
+    this.sEyeOpen.step(1, dt);
+    const eyesClosed = sleep > 0.45 || privacy > 0.45;
+    for (const m of this.irisMeshes) m.visible = !eyesClosed;
+    this.closedEyelids.visible = eyesClosed;
+
+    const scruffEyeX = scruff > 0.15 ? (Math.cos(elapsed * 8.5) * 0.008 + scruffSwing * 0.006) * scruff : 0;
+    const scruffEyeY = scruff > 0.15 ? (Math.sin(elapsed * 8.5) * 0.006 + scruffBob * 0.004) * scruff : 0;
+    const dizzyEyeX = dizzy > 0.05 ? Math.cos(dizzyPhase) * 0.012 * dizzy : 0;
+    const dizzyEyeY = dizzy > 0.05 ? Math.sin(dizzyPhase) * 0.009 * dizzy : 0;
+
+    const rawEyeTargetX =
+      (s.lookX * 0.024 * (1 - crossBlend * 0.85) + peek * -s.peekSign * 0.012 + huff * 0.014 * crossBlend) *
+        (1 - privacy) *
+        (1 - sleep) *
+        (1 - scruff) +
+      scruffEyeX +
+      dizzyEyeX;
+    const rawEyeTargetY =
+      (s.lookY * 0.015 * (1 - crossBlend * 0.85) + crossBlend * 0.011) * (1 - privacy) * (1 - sleep) * (1 - scruff) +
+      scruffEyeY +
+      dizzyEyeY;
+
+    const eyeRangeX = this.boneMapCache.eyeRange?.x ?? 0.024;
+    const eyeRangeY = this.boneMapCache.eyeRange?.y ?? 0.016;
+    const eyeScaleX = eyeRangeX / 0.024;
+    const eyeScaleY = eyeRangeY / 0.016;
+    const eyeX = clamp(
+      this.sEyeX.step(clamp(rawEyeTargetX, -0.022, 0.022), dt) * eyeScaleX,
+      -eyeRangeX,
+      eyeRangeX,
+    );
+    const eyeY = clamp(
+      this.sEyeY.step(clamp(rawEyeTargetY, -0.015, 0.015), dt) * eyeScaleY,
+      -eyeRangeY,
+      eyeRangeY,
+    );
+    for (const [eye, look] of [
+      [this.eyeL, this.eyeLookL],
+      [this.eyeR, this.eyeLookR],
+    ] as const) {
+      if (!eye) continue;
+      eye.bone.position.copy(eye.restPos).addScaledVector(eye.axisRight, eyeX).addScaledVector(eye.axisUp, eyeY);
+      eye.bone.scale.set(1, 1, 1);
+      if (look) {
+        applyBoneAngles(look.rig, 0, 0, 0);
+      }
+    }
+
+    if (this.headBone) {
+      updateAncestorChainWorld(this.headBone.bone, this.root);
+    } else {
+      updateBoneMatrixWorldSelf(this.root);
+      updateBoneMatrixWorldSelf(this.modelHolder);
+    }
+    if (this.armL) updateAncestorChainWorld(this.armL.upper, this.root);
+    if (this.armR) updateAncestorChainWorld(this.armR.upper, this.root);
+
+    // Sync FX anchor (anger mark, Zzz, dizzy stars) to head center in root-aligned axes
+    if (this.headBone) {
+      const headW = this.headBone.bone.getWorldPosition(TMP_V1);
+      const rootQ = this.root.getWorldQuaternion(TMP_Q1);
+      headW.add(TMP_V2.set(0, 0.22, 0.04).applyQuaternion(rootQ));
+      this.root.worldToLocal(headW);
+      this.fxAnchor.position.copy(headW);
+      this.fxAnchor.quaternion.identity();
+      updateBoneMatrixWorldSelf(this.fxAnchor);
+    }
+
+    // Special-state arm goal overrides
+    const fingerL = this.fingerL;
+    const fingerR = this.fingerR;
+    if (crossBlend > 0.01 && this.armL && this.armR) {
+      const shL = this.armL.upper.getWorldPosition(TMP_V2);
+      const shR = this.armR.upper.getWorldPosition(TMP_V3);
+      const chestX = (shL.x + shR.x) * 0.5;
+      const chestY = (shL.y + shR.y) * 0.5 - 0.14;
+      const chestZ = (shL.z + shR.z) * 0.5 + 0.24;
+      this.goalL.lerp(TMP_V4.set(chestX - 0.16, chestY + 0.02, chestZ + 0.01), crossBlend);
+      this.goalR.lerp(TMP_V4.set(chestX + 0.16, chestY - 0.01, chestZ + 0.045), crossBlend);
+      fingerL.lerp(TMP_V4.set(-0.92, 0.18, -0.34).normalize(), crossBlend).normalize();
+      fingerR.lerp(TMP_V4.set(0.92, 0.18, -0.34).normalize(), crossBlend).normalize();
+    }
+
+    if (yawn > 0.01 && !recentlyTyping && scruff < 0.1 && peek < 0.1 && this.headBone) {
+      const hw = this.headBone.bone.getWorldPosition(TMP_V2);
+      this.goalL.lerp(TMP_V4.set(hw.x + 0.06, hw.y + 0.13, hw.z + 0.25), yawn * 0.92);
+      fingerL.lerp(TMP_V4.set(-0.2, 0.9, 0.35).normalize(), yawn).normalize();
+    }
+
+    if (stretch > 0.01 && !recentlyTyping && scruff < 0.1 && peek < 0.1) {
+      const syLift = this.basePos.y + 1.88;
+      this.goalL.lerp(TMP_V4.set(this.basePos.x + 0.38, syLift, this.basePos.z + 0.22), stretch);
+      this.goalR.lerp(TMP_V4.set(this.basePos.x - 0.38, syLift, this.basePos.z + 0.22), stretch);
+      fingerL.lerp(TMP_V4.set(0.2, 0.95, 0.2).normalize(), stretch).normalize();
+      fingerR.lerp(TMP_V4.set(-0.2, 0.95, 0.2).normalize(), stretch).normalize();
+    }
+
+    if (scruff > 0.01) {
+      const armFlailAmp = (0.07 + dragSpeed * 0.08) * flail;
+      const flailWaveL = Math.sin(elapsed * 12.5) * armFlailAmp;
+      const flailWaveR = Math.sin(elapsed * 12.5 + 1.9) * armFlailAmp;
+      const armTrailX = scruffSwing * 0.16;
+      const armTrailY = scruffBob * 0.09 + Math.abs(scruffSwing) * 0.04;
+      const hipY = this.root.position.y + 0.88;
+      this.goalL.lerp(TMP_V4.set(this.root.position.x + 0.34 + armTrailX, hipY + armTrailY + flailWaveL, this.root.position.z + 0.18), scruff);
+      this.goalR.lerp(TMP_V4.set(this.root.position.x - 0.34 + armTrailX, hipY + armTrailY + flailWaveR, this.root.position.z + 0.18), scruff);
+      fingerL.lerp(TMP_V4.set(0.2, -0.85, 0.45).normalize(), scruff).normalize();
+      fingerR.lerp(TMP_V4.set(-0.2, -0.85, 0.45).normalize(), scruff).normalize();
+    }
+
+    if (sleep > 0.01 && scruff < 0.1 && peek < 0.1 && this.headBone) {
+      const headW = this.headBone.bone.getWorldPosition(TMP_V2);
+      const keyTopY = Math.max(s.restLeft.y, s.restRight.y);
+      const keyZ = (s.restLeft.z + s.restRight.z) * 0.5;
+      const armY = keyTopY + 0.055;
+      const armZ = Math.max(keyZ + 0.03, headW.z + 0.14);
+      this.goalL.lerp(TMP_V4.set(headW.x + 0.10, armY + 0.008, armZ + 0.015), sleep);
+      this.goalR.lerp(TMP_V4.set(headW.x - 0.10, armY - 0.008, armZ - 0.015), sleep);
+      fingerL.lerp(TMP_V4.set(-0.85, -0.15, 0.50).normalize(), sleep).normalize();
+      fingerR.lerp(TMP_V4.set(0.85, -0.15, 0.50).normalize(), sleep).normalize();
+    }
+
+    if (privacy > 0.001 && this.eyeL && this.eyeR) {
+      const eL = this.eyeL.bone.getWorldPosition(TMP_V2);
+      this.goalL.lerp(TMP_V4.set(eL.x + 0.03, eL.y - 0.04, eL.z + 0.11), privacy);
+      const eR = this.eyeR.bone.getWorldPosition(TMP_V2);
+      this.goalR.lerp(TMP_V4.set(eR.x - 0.03, eR.y - 0.04, eR.z + 0.11), privacy);
+      fingerL.lerp(TMP_V4.set(-0.15, 0.95, 0.25), privacy).normalize();
+      fingerR.lerp(TMP_V4.set(0.15, 0.95, 0.25), privacy).normalize();
+    }
+
+    const wave = this.sWave.step(peek > 0.85 && (s.peekHover ?? 0) > 0.2 ? 1 : 0, dt);
+    if (peek > 0.01) {
+      const gripX = peekEdgeX + peekInwardDir * (0.08 + (s.peekHover ?? 0) * 0.05);
+      const headWorldZ = this.headBone ? this.headBone.bone.getWorldPosition(TMP_V2).z : peekZPlane;
+      const gripZ = Math.min(peekZPlane + 0.18, headWorldZ + 0.28);
+      const leftIsUpper = s.peekSign > 0;
+      const slipGrip = Math.max(0, peekSlip) * 0.04;
+      const waveSwingX = peekInwardDir * (0.06 + Math.sin(elapsed * 6.5) * 0.08) * wave;
+      const waveSwingY = (0.08 + Math.cos(elapsed * 6.5) * 0.05) * wave;
+      const gripLX = gripX + (leftIsUpper ? waveSwingX : 0);
+      const gripRX = gripX + (leftIsUpper ? 0 : waveSwingX);
+      const gripLY =
+        peekHeadY + (leftIsUpper ? 0.34 + waveSwingY : -0.34) - slipGrip + Math.sin(elapsed * 2.4) * 0.012;
+      const gripRY =
+        peekHeadY + (leftIsUpper ? -0.34 : 0.34 + waveSwingY) - slipGrip + Math.sin(elapsed * 2.4 + Math.PI) * 0.012;
+      this.goalL.lerp(TMP_V4.set(gripLX, gripLY, gripZ + (leftIsUpper ? 0.10 * wave : 0)), peek);
+      this.goalR.lerp(TMP_V4.set(gripRX, gripRY, gripZ + (leftIsUpper ? 0 : 0.10 * wave)), peek);
+      const waveFinger = TMP_V3.set(
+        peekInwardDir * (-0.12 + Math.sin(elapsed * 6.5) * 0.34),
+        0.92,
+        0.28,
+      ).normalize();
+      fingerL.lerp(
+        leftIsUpper && wave > 0.05 ? waveFinger : TMP_V4.set(peekInwardDir * 0.7, leftIsUpper ? -0.3 : 0.3, 0.55).normalize(),
+        peek,
+      ).normalize();
+      fingerR.lerp(
+        !leftIsUpper && wave > 0.05 ? waveFinger : TMP_V4.set(peekInwardDir * 0.7, leftIsUpper ? 0.3 : -0.3, 0.55).normalize(),
+        peek,
+      ).normalize();
+    }
+
+    // Two-bone IK arms (skipped for typing when armMode === 'idle-only', still active for special states)
+    const breathe = Math.sin(elapsed * 2.0) * 0.006;
+    const armTyping = this.armMode === 'ik' ? typingAmt : 0;
+    const ikBlendL = clamp(Math.max(armTyping, privacy, peek, scruff, crossBlend, yawn, stretch, sleep), 0, 1);
+    const ikBlendR = clamp(Math.max(armTyping, privacy, peek, scruff, crossBlend, stretch, sleep), 0, 1);
+    const allowPress = this.armMode === 'ik' && crossBlend < 0.2;
+    const pressRight = allowPress && this.armGoalsOut.screenRightPress;
+    const pressLeft = allowPress && this.armGoalsOut.screenLeftPress;
+
+    for (const [arm, goal, finger, handBack, pressed, ikBlend] of [
+      [this.armL, this.goalL, fingerL, this.handBackL, pressRight, ikBlendL],
+      [this.armR, this.goalR, fingerR, this.handBackR, pressLeft, ikBlendR],
+    ] as const) {
+      if (!arm) continue;
+      const armIdleRest = clamp((this.armMode === 'idle-only' ? 1 : idlePose) * (1 - ikBlend), 0, 1);
+      if (!arm.hasWrist) {
+        arm.wrist.x.copy(goal);
+        arm.wrist.v.set(0, 0, 0);
+        arm.hasWrist = true;
+      }
+      const press = arm.press.step(pressed ? 1 : 0, dt);
+      const travel = Math.hypot(arm.wrist.x.x - goal.x, arm.wrist.x.z - goal.z);
+      const g = this.wristGoalTmp.copy(goal);
+      g.y += Math.min(0.08, travel * 0.50) - press * this.pressDropY * (1 - privacy) + breathe;
+      const w = arm.wrist.step(g, dt);
+      const fd = this.fingerTmp.copy(finger);
+      fd.y -= press * 0.35 * (1 - privacy);
+      fd.normalize();
+      const pole = TMP_POLE.set(
+        mix(arm.side * mix(0.65, 0.96, Math.max(crossBlend, stretch, sleep)) * (1 - privacy * 0.45), s.peekSign * 0.55, peek),
+        mix(mix(mix(mix(-0.45, -0.85, privacy), 0.25, stretch), -0.08, sleep), -0.35, peek),
+        mix(mix(mix(mix(-0.6, 0.35, crossBlend), 0.45, stretch), 0.15, sleep), -0.75, peek),
+      ).normalize();
+      solveTwoBoneIK(arm, w, pole, fd, this.useHandBackOrientation ? handBack : undefined);
+      if (armIdleRest > 0.001) {
+        arm.upper.quaternion.slerp(arm.upperRest, armIdleRest);
+        arm.fore.quaternion.slerp(arm.foreRest, armIdleRest);
+        arm.hand.quaternion.slerp(arm.handRest, armIdleRest);
+        const armBreath = Math.sin(elapsed * 2.15 - (arm.side > 0 ? 0.45 : 0.85)) * 0.026 * idleLife;
+        TMP_Q1.setFromAxisAngle(TMP_V1.set(1, 0, 0), armBreath);
+        arm.upper.quaternion.multiply(TMP_Q1);
+        TMP_Q1.setFromAxisAngle(TMP_V1.set(0, 0, 1), armBreath * 0.6 * arm.side);
+        arm.fore.quaternion.multiply(TMP_Q1);
+      }
+    }
+
+    this.onUpdatePostHumanoid(s, frame);
+  }
+
+  protected override onGetSettleEnergy(): number {
+    const wv = (this.armL?.wrist.v.length() ?? 0) + (this.armR?.wrist.v.length() ?? 0);
+    return (
+      Math.abs(this.sHeadYaw.v) +
+      Math.abs(this.sHeadPitch.v) +
+      Math.abs(this.sLegSwing.v) +
+      Math.abs(this.sFlail.v) +
+      Math.abs(this.sCrossArms.v) +
+      Math.abs(this.sEyeOpen.v) +
+      Math.abs(this.sWave.v) +
+      Math.abs(this.sEyeX.v) * 0.1 +
+      wv +
+      this.onGetAppendageSettleEnergy()
+    );
+  }
+
+  // ---- Hit-test helpers for subclasses ----
+  protected hitTestHead(ray: THREE.Ray, rootQuat: THREE.Quaternion): 'head' | 'nose' | 'chin' | null {
+    if (!this.headBone) return null;
+    const headCfg = this.boneMapCache.headHit;
+    const offsetY = headCfg?.offsetY ?? 0.20;
+    const radius = headCfg?.radius ?? 0.40;
+    const bandScale = radius / 0.40;
+    const closest = TMP_V1;
+    const headBase = this.headBone.bone.getWorldPosition(TMP_V3);
+    const headOffset = TMP_V4.set(0, offsetY, 0.02).applyQuaternion(rootQuat);
+    const headCenter = headOffset.add(headBase);
+    if (ray.distanceSqToPoint(headCenter) <= radius * radius) {
+      const invRootQuat = TMP_Q2.copy(rootQuat).invert();
+      ray.closestPointToPoint(headCenter, closest);
+      const localDelta = closest.sub(headCenter).applyQuaternion(invRootQuat);
+      const dx = localDelta.x;
+      const dy = localDelta.y;
+      if (Math.abs(dx) < 0.15 * bandScale && dy > -0.16 * bandScale && dy < 0.06 * bandScale) return 'nose';
+      if (Math.abs(dx) < 0.17 * bandScale && dy <= -0.16 * bandScale && dy > -0.34 * bandScale) return 'chin';
+      return 'head';
+    }
+    return null;
+  }
+
+  protected hitTestPeekingHands(ray: THREE.Ray): 'head' | null {
+    for (const arm of [this.armL, this.armR]) {
+      if (!arm) continue;
+      const pHa = arm.hand.getWorldPosition(TMP_V3);
+      if (ray.distanceSqToPoint(pHa) <= 0.16 * 0.16) {
+        return 'head';
+      }
+    }
+    return null;
+  }
+
+  protected hitTestArmsAndTorso(ray: THREE.Ray, rootQuat: THREE.Quaternion): 'body' | null {
+    const closest = TMP_V1;
+    const segClosest = TMP_V2;
+    for (const arm of [this.armL, this.armR]) {
+      if (!arm) continue;
+      const pSh = arm.upper.getWorldPosition(TMP_V3);
+      const pEl = arm.fore.getWorldPosition(TMP_V4);
+      const pHa = arm.hand.getWorldPosition(TMP_V5);
+      if (
+        ray.distanceSqToSegment(pSh, pEl, closest, segClosest) <= 0.13 * 0.13 ||
+        ray.distanceSqToSegment(pEl, pHa, closest, segClosest) <= 0.13 * 0.13
+      ) {
+        return 'body';
+      }
+    }
+    if (this.spineLow && this.spineMid) {
+      const pLow = this.spineLow.bone.getWorldPosition(TMP_V3);
+      const pMid = this.spineMid.bone.getWorldPosition(TMP_V4);
+      const downVec = TMP_V5.set(0, -0.78, 0).applyQuaternion(rootQuat);
+      const bootsBot = downVec.add(pLow);
+      if (
+        ray.distanceSqToSegment(pLow, pMid, closest, segClosest) <= 0.30 * 0.30 ||
+        ray.distanceSqToSegment(bootsBot, pLow, closest, segClosest) <= 0.24 * 0.24
+      ) {
+        return 'body';
+      }
+    }
+    return null;
+  }
+
+  public override hitTestRay(raycaster: THREE.Raycaster, isPeeking = false): CustomModelHitZone {
+    if (!this.loaded || !this.root.visible) return null;
+    this.root.updateMatrixWorld(true);
+    const ray = raycaster.ray;
+    const rootQuat = this.root.getWorldQuaternion(TMP_Q1);
+
+    const headHit = this.hitTestHead(ray, rootQuat);
+    if (headHit) return headHit;
+    if (isPeeking) return this.hitTestPeekingHands(ray);
+
+    const appendageHit = this.onHitTestAppendages(ray, rootQuat);
+    if (appendageHit) return appendageHit;
+
+    return this.hitTestArmsAndTorso(ray, rootQuat);
+  }
+
+  // ---- Appendage hooks for subclasses ----
+  protected onSetupAppendages(_scene: THREE.Group): void {}
+  protected onUpdatePostHumanoid(_s: CustomModelUpdateState, _frame: BaseFrameContext): void {}
+  protected onGetAppendageSettleEnergy(): number {
+    return 0;
+  }
+  protected onHitTestAppendages(_ray: THREE.Ray, _rootQuat: THREE.Quaternion): CustomModelHitZone {
+    return null;
+  }
+}

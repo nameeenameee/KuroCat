@@ -632,6 +632,40 @@ pub fn builtin_cats() -> Vec<CatSkinConfig> {
             }),
             ..Default::default()
         },
+        CatSkinConfig {
+            id: "mint".to_string(),
+            name: "Mint".to_string(),
+            emoji: Some("🌿".to_string()),
+            builtin: true,
+            fur_color: "#dff7f0".to_string(),
+            fur_secondary_color: Some("#2d4a46".to_string()),
+            outline_color: Some("#1e3230".to_string()),
+            pattern: Some("solid".to_string()),
+            ear_outer_color: Some("#2d4a46".to_string()),
+            ear_inner_color: Some("#f7b2c4".to_string()),
+            tail_color: Some("#2d4a46".to_string()),
+            tail_tip_color: Some("#9ce8d6".to_string()),
+            eye_color_top: "#4fd1c5".to_string(),
+            eye_color_bottom: Some("#b2f5ea".to_string()),
+            pupil_color: Some("#163834".to_string()),
+            eye_catchlight: Some(true),
+            squint_color: Some("#2d4a46".to_string()),
+            nose_color: Some("#f7b2c4".to_string()),
+            blush_color: Some("#ff9ebb".to_string()),
+            arm_color: Some("#ffeae0".to_string()),
+            paw_color: Some("#ffeae0".to_string()),
+            accent_color: Some("#5eead4".to_string()),
+            accent_side_color: Some("#2dd4bf".to_string()),
+            model3d: Some(CatModel3DConfig {
+                model_file: "mint_swimsuit_animated-_neverness_to_everness.glb".to_string(),
+                rig_profile: Some("biped-catgirl-tail".to_string()),
+                target_height: Some(2.5),
+                facing_yaw: Some(0.0),
+                base_offset: None,
+                hide_cat_decor: Some(true),
+            }),
+            ..Default::default()
+        },
     ]
 }
 
