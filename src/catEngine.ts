@@ -4484,7 +4484,7 @@ export class KuroCatEngine {
 
     const sleepAfterMs = this.embedded ? 20_000 : 28_000;
     const idleMs = now - this.lastInputAt;
-    const blockingSleep =
+    const blockingSleepExternal =
       scruffWanted ||
       dizzyActive ||
       peekWanted ||
@@ -4492,7 +4492,9 @@ export class KuroCatEngine {
       chinActive ||
       this.treatActive ||
       this.petEnergy >= 0.15 ||
-      (this.pad.enabled && this.pad.points.length > 0) ||
+      (this.pad.enabled && this.pad.points.length > 0);
+    const blockingSleep =
+      blockingSleepExternal ||
       (this.idleAct !== null && ['doze', 'yawn', 'stretch', 'groom', 'knead'].includes(this.idleAct.kind));
     if (isCatMode && !this.privacyMode && !this.asleep && !blockingSleep && idleMs > sleepAfterMs) {
       this.asleep = true;
@@ -4505,7 +4507,7 @@ export class KuroCatEngine {
       isCatMode &&
       !this.privacyMode &&
       !this.asleep &&
-      !blockingSleep &&
+      !blockingSleepExternal &&
       !this.isCross &&
       idleMs > 9_000
         ? Math.min(1, (idleMs - 9_000) / Math.max(4_000, sleepAfterMs - 9_000))
@@ -4625,7 +4627,7 @@ export class KuroCatEngine {
         this.kneadPhase = 0;
         this.nextIdleActAt = now + 5600;
         this.wakeAmbient(now);
-      } else if (!this.dozeDoneThisIdle && idleMs > dozeStartMs && idleMs < sleepAfterMs - 1500) {
+      } else if (!this.dozeDoneThisIdle && idleMs > dozeStartMs && idleMs < sleepAfterMs + 2000) {
         this.dozeDoneThisIdle = true;
         this.dozeJoltFired = false;
         this.idleAct = { kind: 'doze', t0: now, dur: 3500, side: Math.random() < 0.5 ? -1 : 1 };
@@ -4636,7 +4638,11 @@ export class KuroCatEngine {
         this.idleAct = { kind: 'yawn', t0: now, dur: 2500, side: Math.random() < 0.5 ? -1 : 1 };
         this.nextIdleActAt = now + 4200;
         this.wakeAmbient(now);
-      } else if (now >= this.nextIdleActAt && idleMs > 2600) {
+      } else if (
+        now >= this.nextIdleActAt &&
+        idleMs > 2600 &&
+        (this.dozeDoneThisIdle ? idleMs < sleepAfterMs - 4500 : idleMs < dozeStartMs - 2000)
+      ) {
         const pool: IdleFidget['kind'][] =
           idleMs > 7500
             ? ['tilt', 'ear', 'slowBlink', 'look', 'tail', 'groom', 'groom', 'stretch', 'knead', 'yawn']

@@ -6,7 +6,7 @@ import {
   type CatEarShape,
   type CatSkinConfig,
 } from './catSkins';
-import type { Character3DAdapter, Character3DFrameState } from './customCharacterTypes';
+import type { Character3DAccessoryFit, Character3DAdapter, Character3DFrameState } from './customCharacterTypes';
 import type { PlazaCharacter3DInput } from './plazaCharacter3d';
 import { formatBubbleForVk, type KeyboardLayoutId, type KeySpec } from './keyboardLayout';
 import type { PadPoint } from './trackpad';
@@ -4552,7 +4552,7 @@ export class KuroCatEngine3D {
     if (this.film) this.releaseCastHandover();
     this.currentSkin = skin;
     if (skin.id === 'naiwa') {
-      if (this.customModel) this.customModel.root.visible = false;
+      if (this.customModel) this.customModel.setVisible(false);
       if (this.plazaCustomAdapter) {
         this.plazaCustomAdapter.setVisible(false);
       }
@@ -4608,24 +4608,28 @@ export class KuroCatEngine3D {
       if (this.activeCustomAdapter) {
         this.activeCustomAdapter.setVisible(false);
       }
-      if (this.crownGroup) this.crownGroup.visible = false;
-      if (this.santaHat3d) this.santaHat3d.snapVisible(false);
       const nextKey = `${skin.id}:${skin.model3d.modelFile}:${skin.model3d.rigProfile ?? ''}:${skin.model3d.targetHeight ?? ''}:${skin.model3d.facingYaw ?? ''}:${skin.model3d.baseOffset?.join(',') ?? ''}`;
       if (!this.customModel || this.customModelKey !== nextKey) {
         this.customModel?.dispose();
-        this.customModel = createCustomModel3D(skin.model3d, () => this.wakeRendering());
+        this.customModel = createCustomModel3D(skin.model3d, () => {
+          this.syncCrownMount();
+          this.syncSantaHatMount();
+          this.wakeRendering();
+        });
         this.customModelKey = nextKey;
         this.scene.add(this.customModel.root);
       }
-      this.customModel.root.visible = true;
+      this.customModel.setVisible(true);
       this.setSeatedCatVisible(false);
+      this.syncCrownMount();
+      this.syncSantaHatMount();
       this.desk.setAccentColors(skin.accentColor || '#ff8da6', skin.accentSideColor || '#6b9eff');
       this.desk.setStyle(this.renderStyle);
       this.wakeRendering();
       return;
     }
     if (this.customModel) {
-      this.customModel.root.visible = false;
+      this.customModel.setVisible(false);
     }
 
     if (this.activeCustomAdapter && this.activeCustomAdapter !== this.plazaCustomAdapter) {
@@ -6765,11 +6769,26 @@ export class KuroCatEngine3D {
     }
   }
 
-  private syncCrownMount(): void {
-    if (!this.crownGroup) return;
+  private hasActiveCustomCharacter(): boolean {
+    if (this.currentSkin?.model3d?.modelFile && this.customModel) return true;
+    return Boolean(this.activeCustomAdapter && this.activeCustomAdapter.isReady?.() !== false);
+  }
+
+  private getActiveAccessoryFit(): Character3DAccessoryFit | null {
+    if (this.currentSkin?.model3d?.modelFile && this.customModel) {
+      return this.customModel.getAccessoryFit();
+    }
     const adapter = this.activeCustomAdapter;
     if (adapter && adapter.isReady?.() !== false) {
-      const fit = adapter.getAccessoryFit?.() ?? null;
+      return adapter.getAccessoryFit?.() ?? null;
+    }
+    return null;
+  }
+
+  private syncCrownMount(): void {
+    if (!this.crownGroup) return;
+    if (this.hasActiveCustomCharacter()) {
+      const fit = this.getActiveAccessoryFit();
       if (fit && fit.allowedSlots.includes('headTop')) {
         if (this.crownGroup.parent !== fit.headTopMount) {
           fit.headTopMount.add(this.crownGroup);
@@ -6834,9 +6853,8 @@ export class KuroCatEngine3D {
   }
 
   private canActiveBreedWearSantaHat(): boolean {
-    const adapter = this.activeCustomAdapter;
-    if (adapter && adapter.isReady?.() !== false) {
-      const fit = adapter.getAccessoryFit?.() ?? null;
+    if (this.hasActiveCustomCharacter()) {
+      const fit = this.getActiveAccessoryFit();
       return Boolean(fit && fit.allowedSlots.includes('headTop'));
     }
     return !isNonCatBreedId(this.currentSkin?.id);
@@ -6848,9 +6866,8 @@ export class KuroCatEngine3D {
       this.knittingPersisted.santaHatUnlocked &&
       this.knittingPersisted.wearSantaHat &&
       !this.crownVisible;
-    const adapter = this.activeCustomAdapter;
-    if (adapter && adapter.isReady?.() !== false) {
-      const fit = adapter.getAccessoryFit?.() ?? null;
+    if (this.hasActiveCustomCharacter()) {
+      const fit = this.getActiveAccessoryFit();
       if (fit && fit.allowedSlots.includes('headTop')) {
         if (this.santaHat3d.root.parent !== fit.headTopMount) {
           fit.headTopMount.add(this.santaHat3d.root);
@@ -6977,6 +6994,12 @@ export class KuroCatEngine3D {
   }
 
   private canActiveBreedKnit(): boolean {
+    if (
+      this.currentSkin?.id === 'chibi-catgirl' ||
+      this.currentSkin?.model3d?.rigProfile === 'rigify-catgirl'
+    ) {
+      return false;
+    }
     if (this.currentSkin?.id === 'naiwa') return true;
     return !isNonCatBreedId(this.currentSkin?.id);
   }
@@ -7040,10 +7063,7 @@ export class KuroCatEngine3D {
 
     this.sSquash.kick(-0.42);
     this.sEars.kick(2.4);
-    const customHeadMount =
-      this.activeCustomAdapter && this.activeCustomAdapter.isReady?.() !== false
-        ? this.activeCustomAdapter.getAccessoryFit?.()?.headTopMount ?? null
-        : null;
+    const customHeadMount = this.getActiveAccessoryFit()?.headTopMount ?? null;
     if (customHeadMount) {
       customHeadMount.updateMatrixWorld(true);
     } else {
@@ -8017,7 +8037,7 @@ export class KuroCatEngine3D {
     const knitAfterSec = 10;
     const sleepAfterSec = this.embedded ? 20 : 28;
     const idleSec = t - this.lastInput;
-    const blockingSleep =
+    const blockingSleepExternal =
       scruffWanted ||
       dizzyActive ||
       peekWanted ||
@@ -8025,7 +8045,9 @@ export class KuroCatEngine3D {
       chinActive ||
       this.treatActive ||
       this.petting ||
-      (this.desk.pad.enabled && this.desk.pad.points.length > 0) ||
+      (this.desk.pad.enabled && this.desk.pad.points.length > 0);
+    const blockingSleep =
+      blockingSleepExternal ||
       (this.idleAct !== null && ['doze', 'yawn', 'stretch', 'groom', 'knead'].includes(this.idleAct.kind));
     const blockingKnit =
       blockingSleep ||
@@ -8097,7 +8119,7 @@ export class KuroCatEngine3D {
     }
 
     const wantDrowsy =
-      !this.asleep && !this.knittingActive && !this.privacyMode && !blockingSleep && !this.isCross && idleSec > 9.0
+      !this.asleep && !this.knittingActive && !this.privacyMode && !blockingSleepExternal && !this.isCross && idleSec > 9.0
         ? clamp((idleSec - 9.0) / Math.max(4.0, sleepAfterSec - 9.0), 0, 1)
         : 0;
     this.drowsyAmt += (wantDrowsy - this.drowsyAmt) * approach(wantDrowsy > 0 ? 2.4 : 8.0, dt);
@@ -8216,12 +8238,16 @@ export class KuroCatEngine3D {
         this.yawnCountThisIdle++;
         this.idleAct = { kind: 'yawn', t0: t, dur: 2.5, side: Math.random() < 0.5 ? -1 : 1 };
         this.nextIdleAct = t + 3.6;
-      } else if (!this.dozeDoneThisIdle && idleSec > dozeStartSec && idleSec < sleepAfterSec - 1.5) {
+      } else if (!this.dozeDoneThisIdle && idleSec > dozeStartSec && idleSec < sleepAfterSec + 2.0) {
         this.dozeDoneThisIdle = true;
         this.dozeJoltFired = false;
         this.idleAct = { kind: 'doze', t0: t, dur: 3.5, side: Math.random() < 0.5 ? -1 : 1 };
         this.nextIdleAct = t + 4.8;
-      } else if (t >= this.nextIdleAct && idleSec > 2.6) {
+      } else if (
+        t >= this.nextIdleAct &&
+        idleSec > 2.6 &&
+        (this.dozeDoneThisIdle ? idleSec < sleepAfterSec - 4.5 : idleSec < dozeStartSec - 2.0)
+      ) {
         const pool: IdleAct3D['kind'][] =
           idleSec > 7.5
             ? ['tilt', 'ear', 'slowBlink', 'look', 'tail', 'groom', 'groom', 'stretch', 'knead', 'yawn']
@@ -8384,13 +8410,14 @@ export class KuroCatEngine3D {
     }
 
     if (isCustomModel && this.customModel && this.externalRenderHook) {
-      this.customModel.root.visible = false;
-      this.setSeatedCatVisible(true);
+      const customFishingReady = this.customModel.getAccessoryFit() !== null;
+      this.customModel.setVisible(customFishingReady);
+      this.setSeatedCatVisible(!customFishingReady);
     }
 
     if (isCustomModel && this.customModel && !this.externalRenderHook) {
       this.setSeatedCatVisible(false);
-      this.customModel.root.visible = true;
+      this.customModel.setVisible(true);
 
       const peeking = peek > 0.08 || this.peekEdge !== 'none';
       const customMousing =
@@ -8518,6 +8545,29 @@ export class KuroCatEngine3D {
         dizzy,
         dizzyPhase: this.dizzyPhase,
       });
+      if (this.santaHat3d) {
+        const customHeadTopReady = Boolean(
+          this.getActiveAccessoryFit()?.allowedSlots.includes('headTop'),
+        );
+        const showSanta =
+          customHeadTopReady &&
+          this.knittingPersisted.santaHatUnlocked &&
+          this.knittingPersisted.wearSantaHat &&
+          !this.crownVisible;
+        this.santaHat3d.update({
+          dt,
+          visible: showSanta,
+          headsetOn: false,
+          contour: this.currentContour,
+          headRoll: 0,
+          headPitch: 0,
+          headYaw: 0,
+          squash: 0,
+          scruffSwing: clamp(this.scruffSwing, -1.6, 1.6),
+          renderStyle: this.renderStyle,
+          customMount: customHeadTopReady,
+        });
+      }
       this.updateScreenEffects(dt, t, cross, dizzy);
       return;
     }
@@ -8835,9 +8885,7 @@ export class KuroCatEngine3D {
     this.placeHeadAndCollar(dt);
     if (this.santaHat3d) {
       const customHeadTopReady = Boolean(
-        this.activeCustomAdapter &&
-          this.activeCustomAdapter.isReady?.() !== false &&
-          this.activeCustomAdapter.getAccessoryFit?.()?.allowedSlots.includes('headTop'),
+        this.getActiveAccessoryFit()?.allowedSlots.includes('headTop'),
       );
       const showSanta =
         (!isNonCatBreedId(this.currentSkin?.id) || customHeadTopReady) &&
