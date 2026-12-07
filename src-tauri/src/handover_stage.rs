@@ -4,7 +4,9 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread::ThreadId;
 #[cfg(target_os = "linux")]
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, WebviewWindow};
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use tauri::{AppHandle, Emitter, Manager, PhysicalSize, Size, WebviewWindow};
 
 use crate::AppState;
@@ -78,15 +80,17 @@ fn canonical_stage_base_phys(
     let safe_dpi = if dpi.is_finite() && dpi > 0.1 { dpi } else { 1.0 };
     let canon_phys_w = (canon_log_w.max(60.0) * safe_dpi).round().max(1.0) as u32;
     let canon_phys_h = (canon_log_h.max(60.0) * safe_dpi).round().max(1.0) as u32;
-    // Allow tiny WM/fractional-DPI rounding (±8px) around canonical width, but never adopt a
-    // stale wide handover stage as the new base width.
-    let base_w = if live_phys_w > 0 && live_phys_w.abs_diff(canon_phys_w) <= 8 {
+    // Adopt the live window dimensions whenever they do not exceed canonical (+8px rounding
+    // tolerance), only snapping down to canonical when a prior delayed shrink left the window
+    // wider (#210) or stale pre-collapse bubble headroom left it taller. Never inflate above a
+    // smaller live window (e.g. clamped or shrunk window, #224).
+    let base_w = if live_phys_w > 0 && live_phys_w <= canon_phys_w.saturating_add(8) {
         live_phys_w
     } else {
         canon_phys_w
     };
-    let base_h = if live_phys_h > 0 {
-        live_phys_h.max(canon_phys_h)
+    let base_h = if live_phys_h > 0 && live_phys_h <= canon_phys_h.saturating_add(8) {
+        live_phys_h
     } else {
         canon_phys_h
     };
@@ -105,7 +109,20 @@ fn apply_stage_size(win: &WebviewWindow, phys_w: u32, phys_h: u32, dpi: f64) -> 
         )))
         .map_err(|e| e.to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS AppKit, lock bottom-left `frame.origin` in logical points so widening/shrinking
+        // never shifts the seated cat or goes stale in the hit-test geometry cache.
+        let safe_dpi = if dpi.is_finite() && dpi > 0.1 { dpi } else { 1.0 };
+        let w_log = (f64::from(phys_w) / safe_dpi).max(60.0);
+        let h_log = (f64::from(phys_h) / safe_dpi).max(60.0);
+        if crate::macos_window::apply_handover_stage_size(win, w_log, h_log) {
+            Ok(())
+        } else {
+            Err("Failed to resize macOS handover stage".into())
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = dpi;
         win.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h)))
@@ -162,8 +179,20 @@ pub(crate) fn ensure_canonical_width(app: &AppHandle) {
     });
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn right_extension(left: i32, width: u32, work_right: i64, requested: u32) -> u32 {
     (work_right - i64::from(left) - i64::from(width)).clamp(0, i64::from(requested)) as u32
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_right_extension_log(
+    live_w_log: f64,
+    base_w_log: f64,
+    avail_right_log: f64,
+    requested_log: f64,
+) -> f64 {
+    let right_room = (avail_right_log + (live_w_log - base_w_log)).max(0.0);
+    requested_log.max(0.0).min(right_room).floor().max(0.0)
 }
 
 #[tauri::command]
@@ -211,37 +240,64 @@ pub(crate) async fn begin_handover_stage(
                 (s.scale.clamp(0.2, 1.5), cw, ch)
             };
             let dpi = win.scale_factor().map_err(|e| e.to_string())?;
-            let live_size = win.inner_size().map_err(|e| e.to_string())?;
-            let (base_w_phys, base_h_phys) = canonical_stage_base_phys(
-                canon_w,
-                canon_h,
-                live_size.width,
-                live_size.height,
-                dpi,
-            );
-            let origin = win.inner_position().map_err(|e| e.to_string())?;
-            let monitor = win
-                .current_monitor()
-                .map_err(|e| e.to_string())?
-                .ok_or("No pet monitor")?;
-            let area = monitor.work_area();
-            let right = i64::from(area.position.x) + i64::from(area.size.width);
-            let extension = right_extension(
-                origin.x,
-                base_w_phys,
-                right,
-                (470.0 * scale * dpi).round() as u32,
-            );
-            #[cfg(windows)]
-            let extension = if crate::win_needs_win7_ulw() {
-                0
-            } else {
-                extension
+            #[cfg(target_os = "macos")]
+            let (base_w_phys, base_h_phys, live_w_phys, live_h_phys, extension) = {
+                if let Some((live_w_log, live_h_log, avail_right_log)) =
+                    crate::macos_window::handover_stage_frame(&win)
+                {
+                    let live_w_p = (live_w_log * dpi).round().max(1.0) as u32;
+                    let live_h_p = (live_h_log * dpi).round().max(1.0) as u32;
+                    let (bw_p, bh_p) =
+                        canonical_stage_base_phys(canon_w, canon_h, live_w_p, live_h_p, dpi);
+                    let base_w_log = f64::from(bw_p) / dpi;
+                    let ext_log = macos_right_extension_log(
+                        live_w_log,
+                        base_w_log,
+                        avail_right_log,
+                        470.0 * scale,
+                    );
+                    let ext_p = (ext_log * dpi).round().max(0.0) as u32;
+                    (bw_p, bh_p, live_w_p, live_h_p, ext_p)
+                } else {
+                    let live_size = win.inner_size().map_err(|e| e.to_string())?;
+                    let (bw_p, bh_p) = canonical_stage_base_phys(
+                        canon_w,
+                        canon_h,
+                        live_size.width,
+                        live_size.height,
+                        dpi,
+                    );
+                    (bw_p, bh_p, live_size.width, live_size.height, 0)
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (base_w_phys, base_h_phys, live_w_phys, live_h_phys, extension) = {
+                let live_size = win.inner_size().map_err(|e| e.to_string())?;
+                let (bw_p, bh_p) = canonical_stage_base_phys(
+                    canon_w,
+                    canon_h,
+                    live_size.width,
+                    live_size.height,
+                    dpi,
+                );
+                let origin = win.inner_position().map_err(|e| e.to_string())?;
+                let monitor = win
+                    .current_monitor()
+                    .map_err(|e| e.to_string())?
+                    .ok_or("No pet monitor")?;
+                let area = monitor.work_area();
+                let right = i64::from(area.position.x) + i64::from(area.size.width);
+                let ext = right_extension(
+                    origin.x,
+                    bw_p,
+                    right,
+                    (470.0 * scale * dpi).round() as u32,
+                );
+                #[cfg(windows)]
+                let ext = if crate::win_needs_win7_ulw() { 0 } else { ext };
+                (bw_p, bh_p, live_size.width, live_size.height, ext)
             };
             let target_w_phys = base_w_phys.saturating_add(extension);
-            if target_w_phys != live_size.width {
-                apply_stage_size(&win, target_w_phys, base_h_phys, dpi)?;
-            }
             let bounds = StageBounds {
                 base_width: f64::from(base_w_phys) / dpi,
                 base_height: f64::from(base_h_phys) / dpi,
@@ -250,6 +306,14 @@ pub(crate) async fn begin_handover_stage(
                 offset_x: 0.0,
                 offset_y: 0.0,
             };
+            if extension == 0 && target_w_phys == live_w_phys {
+                // No room to expand rightward (e.g. bottom-right corner, #224): skip native resize
+                // and return unexpanded bounds (width == base_width) so frontend falls back immediately.
+                return Ok(bounds);
+            }
+            if target_w_phys != live_w_phys || base_h_phys != live_h_phys {
+                apply_stage_size(&win, target_w_phys, base_h_phys, dpi)?;
+            }
             holder.0.lock().unwrap().active = Some(Active {
                 id: stage_id,
                 bounds,
@@ -328,7 +392,7 @@ pub(crate) fn hit_width(app: &AppHandle, dpi: f64, actual: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_stage_base_phys, right_extension};
+    use super::{canonical_stage_base_phys, macos_right_extension_log, right_extension};
     #[test]
     fn clips_extension_at_the_current_monitor_without_moving_the_host() {
         assert_eq!(right_extension(200, 420, 1920, 470), 470);
@@ -354,5 +418,50 @@ mod tests {
             canonical_stage_base_phys(420.0, 440.0, 1335, 660, 1.5),
             (630, 660)
         );
+    }
+
+    #[test]
+    fn canonical_stage_base_never_inflates_smaller_window_or_keeps_stale_headroom_height() {
+        // Smaller-than-canonical live window (e.g. WM-clamped or smaller live rect, #224)
+        // must keep its live width and height instead of inflating to canonical.
+        assert_eq!(
+            canonical_stage_base_phys(420.0, 440.0, 360, 380, 1.0),
+            (360, 380)
+        );
+        assert_eq!(
+            canonical_stage_base_phys(420.0, 440.0, 540, 560, 1.5),
+            (540, 560)
+        );
+        // Stale pre-collapse tall bubble-headroom height must snap down to canonical height (#224)
+        assert_eq!(
+            canonical_stage_base_phys(420.0, 440.0, 420, 610, 1.0),
+            (420, 440)
+        );
+        assert_eq!(
+            canonical_stage_base_phys(420.0, 440.0, 890, 620, 1.0),
+            (420, 440)
+        );
+        // Tiny ±8px height rounding is still preserved
+        assert_eq!(
+            canonical_stage_base_phys(420.0, 440.0, 420, 446, 1.0),
+            (420, 446)
+        );
+        // Zero live dimensions fall back cleanly to canonical
+        assert_eq!(
+            canonical_stage_base_phys(420.0, 440.0, 0, 0, 1.0),
+            (420, 440)
+        );
+    }
+
+    #[test]
+    fn macos_right_extension_clamps_to_visible_frame_and_recovers_stale_wide_width() {
+        // Plenty of room to the right -> full 470pt stage extension
+        assert_eq!(macos_right_extension_log(420.0, 420.0, 800.0, 470.0), 470.0);
+        // Near right edge (e.g. default bottom-right 28pt margin) -> clamps cleanly without shifting left
+        assert_eq!(macos_right_extension_log(420.0, 420.0, 28.4, 470.0), 28.0);
+        // Flush with right bezel -> zero extension
+        assert_eq!(macos_right_extension_log(420.0, 420.0, 0.0, 470.0), 0.0);
+        // Previously stuck-wide window (live=890, base=420, avail_right=100) still recovers true 570pt room -> capped to 470pt
+        assert_eq!(macos_right_extension_log(890.0, 420.0, 100.0, 470.0), 470.0);
     }
 }

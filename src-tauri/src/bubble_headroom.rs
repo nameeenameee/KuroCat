@@ -46,6 +46,8 @@ pub(crate) struct BubbleInsetsLog {
     pub top: f64,
     pub left: f64,
     pub right: f64,
+    pub base_width: f64,
+    pub base_height: f64,
     pub epoch: u64,
     pub stale: bool,
 }
@@ -315,6 +317,8 @@ fn apply_headroom_on_main(
     let base_y = pos_y + safe_cur.top;
     let base_w = (win_w as i32 - safe_cur.left - safe_cur.right).max(1);
     let base_h = (win_h as i32 - safe_cur.top).max(1);
+    let base_width_log = f64::from(base_w) / dpi;
+    let base_height_log = f64::from(base_h) / dpi;
 
     let clamped_top_log = if requested_top_log.is_finite() {
         requested_top_log.clamp(0.0, MAX_HEADROOM_LOG)
@@ -367,11 +371,24 @@ fn apply_headroom_on_main(
         right: target_right_phys,
     };
     if target_phys == cur.phys && safe_cur == cur.phys {
-        return Ok(BubbleInsetsLog {
+        let settled = BubbleInsetsLog {
+            top: f64::from(cur.phys.top) / dpi,
+            left: f64::from(cur.phys.left) / dpi,
+            right: f64::from(cur.phys.right) / dpi,
+            base_width: base_width_log,
+            base_height: base_height_log,
             epoch: cur.epoch,
             stale: false,
-            ..cur.log
-        });
+        };
+        if (cur.log.base_width - base_width_log).abs() > 0.01
+            || (cur.log.base_height - base_height_log).abs() > 0.01
+        {
+            let mut guard = holder.0.lock().unwrap();
+            if guard.epoch == cur.epoch && guard.phys == cur.phys {
+                guard.log = settled;
+            }
+        }
+        return Ok(settled);
     }
 
     let new_x = base_x - target_phys.left;
@@ -427,6 +444,8 @@ fn apply_headroom_on_main(
         top: f64::from(actual_phys.top) / dpi,
         left: f64::from(actual_phys.left) / dpi,
         right: f64::from(actual_phys.right) / dpi,
+        base_width: base_width_log,
+        base_height: base_height_log,
         epoch: guard.epoch,
         stale: false,
     };
@@ -476,6 +495,15 @@ fn apply_headroom_on_main(
         clamped_horiz_log,
     )
     .ok_or("Failed to apply macOS bubble headroom")?;
+    let (base_width, base_height) = win
+        .outer_size()
+        .ok()
+        .map(|sz| {
+            let win_w = f64::from(sz.width) / dpi;
+            let win_h = f64::from(sz.height) / dpi;
+            ((win_w - left - right).max(1.0), (win_h - top).max(1.0))
+        })
+        .unwrap_or((cur.log.base_width, cur.log.base_height));
     let stale_result = {
         let mut guard = holder.0.lock().unwrap();
         if let Some(exp) = expected_epoch {
@@ -490,6 +518,8 @@ fn apply_headroom_on_main(
                     top,
                     left,
                     right,
+                    base_width,
+                    base_height,
                     epoch: guard.epoch,
                     stale: false,
                 };
@@ -507,6 +537,8 @@ fn apply_headroom_on_main(
                 top,
                 left,
                 right,
+                base_width,
+                base_height,
                 epoch: guard.epoch,
                 stale: false,
             };
@@ -607,6 +639,8 @@ pub(crate) fn notify_resize_settled(app: &AppHandle) {
             top: 0.0,
             left: 0.0,
             right: 0.0,
+            base_width: 0.0,
+            base_height: 0.0,
             epoch: guard.epoch,
             stale: false,
         };
@@ -615,8 +649,71 @@ pub(crate) fn notify_resize_settled(app: &AppHandle) {
     let _ = app.emit_to("main", "kuro-bubble-headroom-reset", epoch);
 }
 
+/// Re-evaluates active bubble headroom against the window's post-drag monitor `work_area`
+/// without collapsing to 0 first (#232).
+/// - When no apron is active, returns immediately (zero native window calls, zero events).
+/// - When the post-drag monitor still accommodates the exact same physical insets, performs
+///   zero native window moves/resizes and zero epoch bumps.
+/// - When dragged flush against a monitor bezel or across monitors so insets change, applies
+///   a single atomic frame update, bumps `epoch`, and emits `kuro-bubble-headroom-sync`.
+pub(crate) fn reclamp_after_drag(app: &AppHandle) {
+    let initial_epoch = {
+        let holder = app.state::<BubbleHeadroom>();
+        let cur = *holder.0.lock().unwrap();
+        if !cur.phys.is_active() && !cur.log.is_active() {
+            return;
+        }
+        cur.epoch
+    };
+
+    let res = on_window_thread(app, move |app| {
+        let cur = {
+            let holder = app.state::<BubbleHeadroom>();
+            let snapshot = *holder.0.lock().unwrap();
+            snapshot
+        };
+        if cur.epoch != initial_epoch || (!cur.phys.is_active() && !cur.log.is_active()) {
+            return Ok(None);
+        }
+        let req_top = cur.log.top;
+        let req_horiz = cur.log.left + cur.log.right;
+        let prev_phys = cur.phys;
+        let prev_log = cur.log;
+
+        let actual = apply_headroom_on_main(app, req_top, req_horiz, Some(cur.epoch))?;
+        if actual.stale {
+            return Ok(None);
+        }
+
+        let holder = app.state::<BubbleHeadroom>();
+        let mut guard = holder.0.lock().unwrap();
+        if guard.epoch != cur.epoch {
+            return Ok(None);
+        }
+        let phys_changed = guard.phys != prev_phys;
+        let log_changed = (actual.top - prev_log.top).abs() >= 0.5
+            || (actual.left - prev_log.left).abs() >= 0.5
+            || (actual.right - prev_log.right).abs() >= 0.5;
+        if !phys_changed && !log_changed {
+            return Ok(None);
+        }
+        guard.epoch = guard.epoch.wrapping_add(1);
+        let synced = BubbleInsetsLog {
+            epoch: guard.epoch,
+            stale: false,
+            ..actual
+        };
+        guard.log = synced;
+        Ok(Some(synced))
+    });
+
+    if let Ok(Some(actual_log)) = res {
+        let _ = app.emit_to("main", "kuro-bubble-headroom-sync", actual_log);
+    }
+}
+
 /// Synchronously collapses any active top/left/right bubble aprons before an anchor-sensitive
-/// native window operation (reset position, drag end, DPI change).
+/// native window operation (reset position, peek-edge snap, DPI change).
 /// Emits `kuro-bubble-headroom-reset` so the frontend unlocks stage locks and re-syncs.
 pub(crate) fn collapse(app: &AppHandle) {
     let (epoch, active) = bump_epoch(app);
@@ -690,6 +787,8 @@ mod tests {
             top: 48.0,
             left: 90.0,
             right: 90.0,
+            base_width: 100.0,
+            base_height: 102.0,
             epoch: 3,
             stale: false,
         };
@@ -735,5 +834,119 @@ mod tests {
         assert_eq!(compute_horizontal_extension(800, 126, 0, 1920, 0), (0, 0));
         assert_eq!(compute_horizontal_extension(800, 126, 0, 1920, -20), (0, 0));
         assert_eq!(compute_horizontal_extension(0, 126, 0, 126, 154), (0, 0));
+    }
+
+    #[test]
+    fn bubble_insets_log_serializes_base_dimensions_as_camel_case() {
+        let insets = BubbleInsetsLog {
+            top: 52.5,
+            left: 77.0,
+            right: 77.5,
+            base_width: 126.4,
+            base_height: 102.4,
+            epoch: 7,
+            stale: false,
+        };
+        let json = serde_json::to_value(insets).expect("BubbleInsetsLog must serialize");
+        assert_eq!(json["top"], 52.5);
+        assert_eq!(json["left"], 77.0);
+        assert_eq!(json["right"], 77.5);
+        assert_eq!(json["baseWidth"], 126.4);
+        assert_eq!(json["baseHeight"], 102.4);
+        assert_eq!(json["epoch"], 7);
+        assert_eq!(json["stale"], false);
+        assert!(json.get("base_width").is_none());
+        assert!(json.get("base_height").is_none());
+
+        let def_json = serde_json::to_value(BubbleInsetsLog::default()).unwrap();
+        assert_eq!(def_json["baseWidth"], 0.0);
+        assert_eq!(def_json["baseHeight"], 0.0);
+        assert_eq!(def_json["top"], 0.0);
+        assert_eq!(def_json["left"], 0.0);
+        assert_eq!(def_json["right"], 0.0);
+    }
+
+    #[test]
+    fn reclamp_math_adjusts_aprons_across_top_side_bezels_and_secondary_monitors() {
+        let pet_w = 126;
+        let req_top = 90;
+        let req_horiz = 154;
+
+        // 1. Center of primary monitor (0..1920, work_top=0): full top + symmetric horizontal.
+        let center_top = compute_top_extension(500, 0, req_top);
+        let (center_l, center_r) = compute_horizontal_extension(800, pet_w, 0, 1920, req_horiz);
+        assert_eq!((center_top, center_l, center_r), (90, 77, 77));
+
+        // 2. Dragged near top-right bezel: top clamps to remaining room while horizontal spills left.
+        let top_right_top = compute_top_extension(24, 0, center_top);
+        let (tr_l, tr_r) = compute_horizontal_extension(1794, pet_w, 0, 1920, center_l + center_r);
+        assert_eq!((top_right_top, tr_l, tr_r), (24, 154, 0));
+
+        // 3. Dragged flush to top-left bezel: top clamps to 0 while horizontal spills fully right.
+        let top_left_top = compute_top_extension(0, 0, req_top);
+        let (tl_l, tl_r) = compute_horizontal_extension(0, pet_w, 0, 1920, tr_l + tr_r);
+        assert_eq!((top_left_top, tl_l, tl_r), (0, 0, 154));
+
+        // 4. Dragged back to monitor interior: horizontal re-centers cleanly from asymmetric (0, 154).
+        let (recentered_l, recentered_r) =
+            compute_horizontal_extension(800, pet_w, 0, 1920, tl_l + tl_r);
+        assert_eq!((recentered_l, recentered_r), (77, 77));
+
+        // 5. Dragged onto a secondary monitor left/above primary with negative coordinates.
+        let sec_top = compute_top_extension(-170, -200, req_top);
+        let (sec_l, sec_r) = compute_horizontal_extension(-1900, pet_w, -1920, 0, req_horiz);
+        assert_eq!((sec_top, sec_l, sec_r), (30, 20, 134));
+    }
+
+    #[test]
+    fn fractional_dpi_round_trip_preserves_exact_stage_and_window_dimensions() {
+        for dpi in [1.0_f64, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for (base_log_w, base_log_h) in [(100.0_f64, 102.0_f64), (240.0, 200.0)] {
+                let base_w = (base_log_w * dpi).round() as i32;
+                let base_h = (base_log_h * dpi).round() as i32;
+                let work_right = (1920.0 * dpi).round() as i32;
+                let base_x = (1780.0 * dpi).round() as i32;
+                let base_y = (44.0 * dpi).round() as i32;
+
+                let req_top = (72.0 * dpi).round() as i32;
+                let req_horiz = (154.0 * dpi).round() as i32;
+
+                let top_phys = compute_top_extension(base_y, 0, req_top);
+                let (left_phys, right_phys) =
+                    compute_horizontal_extension(base_x, base_w, 0, work_right, req_horiz);
+
+                let win_x = base_x - left_phys;
+                let win_y = base_y - top_phys;
+                let win_w = base_w + left_phys + right_phys;
+                let win_h = base_h + top_phys;
+
+                let phys = BubbleInsetsPhys {
+                    top: top_phys,
+                    left: left_phys,
+                    right: right_phys,
+                };
+                let safe = sanitize_insets_for_window(phys, f64::from(win_w), f64::from(win_h));
+                assert_eq!(safe, phys);
+
+                // Stripping insets recovers exact base pet origin & dimensions with zero drift.
+                assert_eq!(win_x + safe.left, base_x);
+                assert_eq!(win_y + safe.top, base_y);
+                assert_eq!(win_w - safe.left - safe.right, base_w);
+                assert_eq!(win_h - safe.top, base_h);
+
+                // Logical BubbleInsetsLog preserves exact fractional-DPI total window dimensions.
+                let log = BubbleInsetsLog {
+                    top: f64::from(phys.top) / dpi,
+                    left: f64::from(phys.left) / dpi,
+                    right: f64::from(phys.right) / dpi,
+                    base_width: f64::from(base_w) / dpi,
+                    base_height: f64::from(base_h) / dpi,
+                    epoch: 1,
+                    stale: false,
+                };
+                assert!((log.left + log.base_width + log.right - f64::from(win_w) / dpi).abs() < 1e-9);
+                assert!((log.top + log.base_height - f64::from(win_h) / dpi).abs() < 1e-9);
+            }
+        }
     }
 }

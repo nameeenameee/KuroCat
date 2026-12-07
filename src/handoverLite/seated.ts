@@ -21,22 +21,35 @@ export async function prepareSeat(
   const [sx, sy, w, h, x, y] = regions[0];
   const bodyRole = slot === 0 ? 'seat-body-0' : 'seat-body-1';
   const restRole = slot === 0 ? 'seat-rest-0' : 'seat-rest-1';
-  const { canvas: body, ctx } = acquirePooledCanvas(bodyRole, x + w, y + h, false);
-  ctx.drawImage(coverage, sx, sy, w, h, x, y, w, h);
-  for (const [px, py, pw, ph, left, top] of patches[id]) {
-    if (left < sx || left >= sx + w || top < sy || top >= sy + h) continue;
-    const dx = x + left - sx, dy = y + top - sy;
-    ctx.clearRect(dx, dy, pw, ph);
-    ctx.drawImage(coverage, px, py, pw, ph, dx, dy, pw, ph);
+  const isRagdoll = id === 'ragdoll';
+  const { canvas: body, ctx } = acquirePooledCanvas(
+    bodyRole,
+    isRagdoll ? Math.max(x + w, 822) : x + w,
+    y + h,
+    false,
+  );
+  if (isRagdoll) {
+    // New 3D Ragdoll seat sprite carries its own alpha (cheek fluff, white chest ruff & plush plume tail).
+    ctx.drawImage(coat, 0, 0, 520, h, 302, y, 520, h);
+  } else {
+    ctx.drawImage(coverage, sx, sy, w, h, x, y, w, h);
+    for (const [px, py, pw, ph, left, top] of patches[id]) {
+      if (left < sx || left >= sx + w || top < sy || top >= sy + h) continue;
+      const dx = x + left - sx, dy = y + top - sy;
+      ctx.clearRect(dx, dy, pw, ph);
+      ctx.drawImage(coverage, px, py, pw, ph, dx, dy, pw, ph);
+    }
+    ctx.globalCompositeOperation = 'source-in';
+    ctx.drawImage(coat, sx, sy, w, h, x, y, w, h);
+    ctx.globalCompositeOperation = 'source-over';
   }
-  ctx.globalCompositeOperation = 'source-in';
-  ctx.drawImage(coat, sx, sy, w, h, x, y, w, h);
-  ctx.globalCompositeOperation = 'source-over';
   const { canvas: rest, ctx: seated } = acquirePooledCanvas(restRole, body.width, body.height, false);
   seated.drawImage(body, 0, 0);
   const width = paws.width / castIds.length;
   const sourceX = castIds.indexOf(id) * width;
-  seated.drawImage(paws, sourceX, 0, width, paws.height, 422, 529, width, paws.height);
+  if (!isRagdoll) {
+    seated.drawImage(paws, sourceX, 0, width, paws.height, 422, 529, width, paws.height);
+  }
   function drawLiftingPaw(ctx: CanvasRenderingContext2D, progress: number) {
     // On the first two rise cels the far toes are still in front of the belly.
     // The rising chest foreshortens the pad before the standing legs take over.

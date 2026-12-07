@@ -3277,6 +3277,24 @@ mod mac_impl {
         });
     }
 
+    fn dispatch_gamepad(app: &AppHandle, snap: GamepadSnapshot) {
+        if let Ok(json) = serde_json::to_string(&snap) {
+            // `lib.rs` mirrors `kuro-gamepad` into OBS via `handle.listen`, which does not fire
+            // when bypassing `app.emit`, so push directly to OBS here (#161).
+            crate::obs::set_gamepad_state(snap.active, &json);
+            let dispatched =
+                crate::macos_window::eval_main_json_dispatch("__kuroDispatchGamepad", &json);
+            if !dispatched {
+                let _ = app.emit_to("main", "kuro-gamepad", snap);
+            }
+            if crate::is_live_window_open() {
+                let _ = app.emit_to("live", "kuro-gamepad", snap);
+            }
+        } else {
+            let _ = app.emit("kuro-gamepad", snap);
+        }
+    }
+
     pub fn run_loop(app: AppHandle, paused_guard: Arc<AtomicBool>) {
         let shared = Arc::new((Mutex::new(MacHidShared::default()), Condvar::new()));
         spawn_hid_runloop_thread(Arc::clone(&shared), Arc::clone(&paused_guard));
@@ -3287,7 +3305,7 @@ mod mac_impl {
                 if last_emitted.active {
                     last_emitted = GamepadSnapshot::default();
                     GAMEPAD_ACTIVE.store(false, Ordering::Relaxed);
-                    let _ = app.emit("kuro-gamepad", last_emitted);
+                    dispatch_gamepad(&app, last_emitted);
                 }
                 std::thread::sleep(Duration::from_millis(600));
                 continue;
@@ -3306,7 +3324,7 @@ mod mac_impl {
                 if last_emitted.active {
                     last_emitted = GamepadSnapshot::default();
                     GAMEPAD_ACTIVE.store(false, Ordering::Relaxed);
-                    let _ = app.emit("kuro-gamepad", last_emitted);
+                    dispatch_gamepad(&app, last_emitted);
                 }
                 let (lock, cvar) = &*shared;
                 if let Ok(guard) = lock.lock() {
@@ -3334,7 +3352,7 @@ mod mac_impl {
             if snap.differs_visibly(&last_emitted) {
                 last_emitted = snap;
                 GAMEPAD_ACTIVE.store(is_active, Ordering::Relaxed);
-                let _ = app.emit("kuro-gamepad", snap);
+                dispatch_gamepad(&app, snap);
             }
 
             let wait_ms = if is_active { 16 } else { 200 };

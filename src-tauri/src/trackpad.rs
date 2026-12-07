@@ -121,11 +121,16 @@ pub fn watch(app: AppHandle) {
                     points: previous.clone(),
                 };
                 crate::obs::broadcast_input(&event);
-                if crate::is_live_window_open() {
+                // Dispatch directly via cached `WebviewWindow::eval(&self)` to avoid
+                // `app.emit_to()`'s `tao::EventLoopProxy::clone()` leak on macOS (#161).
+                let dispatched = serde_json::to_string(&event).ok().is_some_and(|json| {
+                    crate::macos_window::eval_main_json_dispatch("__kuroDispatchInput", &json)
+                });
+                if !dispatched {
                     let _ = app.emit_to("main", "kuro-input", event.clone());
+                }
+                if crate::is_live_window_open() {
                     let _ = app.emit_to("live", "kuro-input", event);
-                } else {
-                    let _ = app.emit_to("main", "kuro-input", event);
                 }
             }
             if enabled {

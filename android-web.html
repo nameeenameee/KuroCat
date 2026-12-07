@@ -262,6 +262,59 @@
         background: rgba(255, 255, 255, 0.12);
         color: #e2e8f0;
       }
+
+      /* One-time persistent red-heart speech bubble above the handmade Santa Hat (stays until tapped ×) */
+      .santa-hat-bubble {
+        position: absolute;
+        top: 6px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 24;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        max-width: calc(100% - 10px);
+        padding: 4.5px 6px 4.5px 8.5px;
+        border-radius: 13px;
+        background: rgba(24, 18, 22, 0.94);
+        border: 1px solid rgba(244, 114, 114, 0.7);
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.44);
+        color: #fff6ed;
+        font-size: 10.5px;
+        font-weight: 600;
+        line-height: 1.28;
+        touch-action: none;
+        pointer-events: auto;
+      }
+      .santa-hat-bubble.hidden {
+        display: none !important;
+      }
+      .santa-hat-bubble-icon {
+        flex-shrink: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        filter: drop-shadow(0 0 3px rgba(244, 63, 94, 0.45));
+      }
+      .santa-hat-bubble-text {
+        min-width: 0;
+        overflow-wrap: break-word;
+      }
+      .santa-hat-bubble-close {
+        flex-shrink: 0;
+        appearance: none;
+        border: 0;
+        background: rgba(255, 255, 255, 0.14);
+        color: #fff1eb;
+        font-size: 13px;
+        line-height: 1;
+        width: 21px;
+        height: 21px;
+        border-radius: 50%;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
     </style>
   </head>
   <body>
@@ -271,6 +324,15 @@
       <canvas id="fishing-hud-canvas" class="fishing-hud-canvas hidden"></canvas>
       <div id="fishing-top-bar" class="fishing-top-bar hidden" role="toolbar" aria-label="Fishing Controls"></div>
       <div id="fishing-crown-choice" class="fishing-crown-choice hidden" role="dialog" aria-label="Golden Crown Choice"></div>
+      <div id="santa-hat-bubble" class="santa-hat-bubble hidden" role="status" aria-live="polite">
+        <span class="santa-hat-bubble-icon" aria-hidden="true">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="#f43f5e" aria-hidden="true">
+            <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
+          </svg>
+        </span>
+        <span class="santa-hat-bubble-text" id="santa-hat-bubble-text">趁主人你休息，我亲手织了一顶圣诞帽！</span>
+        <button class="santa-hat-bubble-close" id="btn-santa-hat-bubble-close" type="button" aria-label="关闭提示">×</button>
+      </div>
     </div>
     <script type="module" src="/src/androidEntry.ts"></script>
   </body>

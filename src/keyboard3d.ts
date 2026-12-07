@@ -18,6 +18,7 @@ import {
 } from './keyboardLayout';
 import type { KeyboardOrientation } from './tailKeyTypes';
 export { GAMEPAD_BTN, type GamepadInputState } from './gamepadTypes';
+export type MouseStyle = 'classic' | 'critter';
 import { GAMEPAD_BTN, type GamepadInputState } from './gamepadTypes';
 import { t } from './i18n';
 
@@ -816,6 +817,7 @@ export class KeyboardAndMouse3D {
   private boardH = 0.115;
   private capH = 0.056;
   private boardWidth = 2.4;
+  private boardMaxPawZ = -0.1425;
 
   // Scratch objects (zero per-frame GC allocations)
   private readonly tmpPos = new THREE.Vector3();
@@ -828,15 +830,27 @@ export class KeyboardAndMouse3D {
   private readonly hitPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private readonly hitPt = new THREE.Vector3();
 
-  // Cordless 3D KuroCat Mini Mouse
+  // Cordless 3D KuroCat Mini Mouse (Classic oval + Minimalist Critter Form B)
   private readonly mouseShape = new THREE.Group();
+  private readonly classicMouseRoot = new THREE.Group();
+  private readonly critterMouseRoot = new THREE.Group();
+  private mouseStyle: MouseStyle = 'classic';
   private readonly mouseBodyMat: THREE.MeshBasicMaterial;
+  private readonly critterBodyMat: THREE.MeshBasicMaterial;
+  private readonly critterEarMat: THREE.MeshBasicMaterial;
+  private readonly critterWheelMat: THREE.MeshBasicMaterial;
+  private readonly critterLeftEar = new THREE.Group();
+  private readonly critterRightEar = new THREE.Group();
+  private readonly critterTailTube: TaperTube3D;
+  private critterTailPhase = 0;
+  private critterTailLag = 0;
+  private critterTailVel = 0;
   private readonly leftBtnMat: THREE.MeshBasicMaterial;
   private readonly rightBtnMat: THREE.MeshBasicMaterial;
   private readonly wheelMat: THREE.MeshBasicMaterial;
   private readonly mouseLabelLMat: THREE.MeshBasicMaterial;
   private readonly mouseLabelRMat: THREE.MeshBasicMaterial;
-  private readonly mouseHome = new THREE.Vector3(-1.32, 0.015, 1.04);
+  private readonly mouseHome = new THREE.Vector3(-1.16, 0.015, 0.62);
   private readonly mouseOffset = new THREE.Vector3();
   private readonly mouseTarget = new THREE.Vector3();
   private readonly mouseFollow = new Spring3D(new THREE.Vector3(), 5.5, 0.78);
@@ -1118,7 +1132,7 @@ export class KeyboardAndMouse3D {
     lblR.position.set(-MW * 0.42, onTop(-MW * 0.42, ML * 0.48) + 0.009, ML * 0.48);
     lblR.renderOrder = 8;
 
-    this.mouseShape.add(
+    this.classicMouseRoot.add(
       mouseShadow,
       baseSkirt,
       dome,
@@ -1129,8 +1143,241 @@ export class KeyboardAndMouse3D {
       lblL,
       lblR,
     );
+    this.mouseShape.add(this.classicMouseRoot);
     this.mouseShape.userData.leftBtn = leftBtn;
     this.mouseShape.userData.rightBtn = rightBtn;
+
+    // Build Minimalist Warm-Grey Critter Mouse (Scheme B: sculpted matte-grey teardrop + pink inner ears + micro pink nose + curved pink tail)
+    const CMW = 0.168;
+    const CMH = 0.104;
+    const CML = 0.236;
+    const critterHalfW = (zNorm: number) =>
+      CMW * (1 - 0.13 * zNorm - 0.10 * Math.max(0, zNorm) ** 2 + 0.05 * Math.max(0, -zNorm));
+    const critterDomeGeo = new THREE.SphereGeometry(1, 32, 18, 0, Math.PI * 2, 0, Math.PI / 2);
+    const cq = critterDomeGeo.attributes.position;
+    const critterColors: number[] = [];
+    const cTop = new THREE.Color('#cfd3dd');
+    const cMid = new THREE.Color('#aeb4c2');
+    const cRim = new THREE.Color('#838a9b');
+    const cc = new THREE.Color();
+    for (let i = 0; i < cq.count; i++) {
+      const ux = cq.getX(i);
+      const uy = cq.getY(i);
+      const uz = cq.getZ(i);
+      const wScale = 1 - 0.13 * uz - 0.10 * Math.max(0, uz) ** 2 + 0.05 * Math.max(0, -uz);
+      const hScale = 1 - 0.16 * uz;
+      cq.setXYZ(i, ux * wScale, uy * hScale, uz);
+      const tTop = smoothstep(0.06, 0.80, uy);
+      if (tTop < 0.5) {
+        cc.copy(cRim).lerp(cMid, tTop * 2);
+      } else {
+        cc.copy(cMid).lerp(cTop, (tTop - 0.5) * 2);
+      }
+      critterColors.push(cc.r, cc.g, cc.b);
+    }
+    critterDomeGeo.setAttribute('color', new THREE.Float32BufferAttribute(critterColors, 3));
+
+    const critterShadow = new THREE.Mesh(
+      new THREE.PlaneGeometry(CMW * 3.15, CML * 2.85),
+      new THREE.MeshBasicMaterial({ map: this.shadowTex, transparent: true, depthWrite: false, opacity: 0.78 }),
+    );
+    critterShadow.rotation.x = -Math.PI / 2;
+    critterShadow.position.set(0, 0.002, 0.012);
+
+    const critterSkirtGeo = new THREE.CylinderGeometry(1, 0.96, 0.018, 28);
+    const sq = critterSkirtGeo.attributes.position;
+    for (let i = 0; i < sq.count; i++) {
+      const sx = sq.getX(i);
+      const sz = sq.getZ(i);
+      const wScale = 1 - 0.13 * sz - 0.10 * Math.max(0, sz) ** 2 + 0.05 * Math.max(0, -sz);
+      sq.setX(i, sx * CMW * 0.96 * wScale);
+      sq.setZ(i, sz * CML * 0.96);
+    }
+    const critterSkirt = new THREE.Mesh(
+      critterSkirtGeo,
+      new THREE.MeshBasicMaterial({ color: '#7b8190' }),
+    );
+    critterSkirt.position.y = 0.008;
+
+    this.critterBodyMat = new THREE.MeshBasicMaterial({ vertexColors: true, color: '#ffffff' });
+    const critterDome = new THREE.Mesh(critterDomeGeo, this.critterBodyMat);
+    critterDome.scale.set(CMW, CMH, CML);
+    critterDome.position.y = 0.012;
+
+    const onCritterTop = (x: number, z: number) => {
+      const zn = clamp(z / CML, -0.99, 0.99);
+      const hw = Math.max(0.01, critterHalfW(zn));
+      return (
+        0.012 +
+        CMH *
+          (1 - 0.16 * zn) *
+          Math.sqrt(Math.max(0, 1 - (x / hw) ** 2 - zn ** 2))
+      );
+    };
+
+    // Crisp hairline L/R split seams (stopping cleanly before the micro pink nose tip)
+    const cSeamMat = new THREE.MeshBasicMaterial({ color: '#5f6574', depthTest: true });
+    const cvSeam = new TaperTube3D(12, 4, cSeamMat, 6);
+    cvSeam.update(
+      (t, out) => {
+        const z = mix(0.004, CML * 0.78, t);
+        out.set(0, onCritterTop(0, z) + 0.003, z);
+      },
+      () => 0.0034,
+    );
+    const chSeam = new TaperTube3D(14, 4, cSeamMat, 6);
+    chSeam.update(
+      (t, out) => {
+        const z = -0.008 + 0.014 * Math.cos(Math.PI * (t - 0.5));
+        const hw = critterHalfW(z / CML) * 0.94;
+        const x = mix(-hw, hw, t);
+        out.set(x, onCritterTop(x, z) + 0.003, z);
+      },
+      () => 0.0034,
+    );
+    const mergedCritterSeamsGeo = mergeStaticGeometries([
+      { geo: cvSeam.mesh.geometry },
+      { geo: chSeam.mesh.geometry },
+    ]);
+    cvSeam.mesh.geometry.dispose();
+    chSeam.mesh.geometry.dispose();
+    const critterSeams = new THREE.Mesh(mergedCritterSeamsGeo, cSeamMat);
+    critterSeams.renderOrder = 6;
+
+    // Curved surface-hugging L/R click highlight patches
+    const makeCritterBtnPatch = (sideSign: -1 | 1) => {
+      const geo = new THREE.PlaneGeometry(1, 1, 8, 8);
+      const pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const u = pos.getX(i) + 0.5;
+        const v = pos.getY(i) + 0.5;
+        const ang = (1 - v) * (Math.PI * 0.45);
+        const rad = 0.08 + u * 0.84;
+        const z = Math.max(0.006, Math.sin(ang) * rad * CML * 0.84);
+        const hw = critterHalfW(z / CML) * 0.92;
+        const x = sideSign * Math.max(0.010, Math.cos(ang) * rad * hw);
+        pos.setXYZ(i, x, onCritterTop(x, z) + 0.004, z);
+      }
+      geo.computeVertexNormals();
+      return geo;
+    };
+    const critterLeftBtn = new THREE.Mesh(makeCritterBtnPatch(1), this.leftBtnMat);
+    critterLeftBtn.renderOrder = 5;
+    critterLeftBtn.visible = false;
+    const critterRightBtn = new THREE.Mesh(makeCritterBtnPatch(-1), this.rightBtnMat);
+    critterRightBtn.renderOrder = 5;
+    critterRightBtn.visible = false;
+
+    // Recessed dark slot + sleek scroll wheel
+    const critterWheelSlot = new THREE.Mesh(
+      new THREE.SphereGeometry(1, 12, 8),
+      new THREE.MeshBasicMaterial({ color: '#2f323b', depthTest: true }),
+    );
+    critterWheelSlot.scale.set(0.021, 0.011, 0.044);
+    critterWheelSlot.position.set(0, onCritterTop(0, CML * 0.40) + 0.002, CML * 0.40);
+    critterWheelSlot.renderOrder = 6;
+
+    this.critterWheelMat = new THREE.MeshBasicMaterial({ color: '#787e8d', depthTest: true });
+    const critterWheel = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 8), this.critterWheelMat);
+    critterWheel.scale.set(0.015, 0.013, 0.035);
+    critterWheel.position.set(0, onCritterTop(0, CML * 0.40) + 0.006, CML * 0.40);
+    critterWheel.renderOrder = 7;
+
+    // Subtle L/R engraved legends
+    const cLblL = new THREE.Mesh(lblGeo.clone(), this.mouseLabelLMat);
+    cLblL.position.set(CMW * 0.38, onCritterTop(CMW * 0.38, CML * 0.44) + 0.009, CML * 0.44);
+    cLblL.renderOrder = 8;
+    const cLblR = new THREE.Mesh(lblGeo.clone(), this.mouseLabelRMat);
+    cLblR.position.set(-CMW * 0.38, onCritterTop(-CMW * 0.38, CML * 0.44) + 0.009, CML * 0.44);
+    cLblR.renderOrder = 8;
+
+    // Minimalist micro pink nose-tip accent dot (pure silhouette suggestion, zero cartoon face!)
+    const noseGeo = new THREE.SphereGeometry(1, 16, 12);
+    const nq = noseGeo.attributes.position;
+    const nColors: number[] = [];
+    const nTop = new THREE.Color('#ffbfd0');
+    const nBase = new THREE.Color('#eb8da4');
+    for (let i = 0; i < nq.count; i++) {
+      const t = smoothstep(-0.3, 0.85, nq.getY(i));
+      cc.copy(nBase).lerp(nTop, t);
+      nColors.push(cc.r, cc.g, cc.b);
+    }
+    noseGeo.setAttribute('color', new THREE.Float32BufferAttribute(nColors, 3));
+    const critterNose = new THREE.Mesh(
+      noseGeo,
+      new THREE.MeshBasicMaterial({ vertexColors: true, depthTest: true }),
+    );
+    critterNose.scale.set(0.023, 0.015, 0.017);
+    critterNose.position.set(0, onCritterTop(0, CML * 0.90) + 0.004, CML * 0.92);
+    critterNose.renderOrder = 8;
+
+    // Sculpted round matte-grey ears with whisper-pink concave inner hollows
+    const earOuterGeo = new THREE.SphereGeometry(1, 22, 14);
+    const eq = earOuterGeo.attributes.position;
+    const earColors: number[] = [];
+    const eTop = new THREE.Color('#c7ccd6');
+    const eBot = new THREE.Color('#8b92a3');
+    for (let i = 0; i < eq.count; i++) {
+      const t = smoothstep(-0.6, 0.85, eq.getY(i));
+      cc.copy(eBot).lerp(eTop, t);
+      earColors.push(cc.r, cc.g, cc.b);
+    }
+    earOuterGeo.setAttribute('color', new THREE.Float32BufferAttribute(earColors, 3));
+    this.critterEarMat = new THREE.MeshBasicMaterial({ vertexColors: true, color: '#ffffff' });
+
+    const earInnerGeo = new THREE.SphereGeometry(1, 18, 12);
+    const eiq = earInnerGeo.attributes.position;
+    const earInColors: number[] = [];
+    const eiHi = new THREE.Color('#f5c5d1');
+    const eiDeep = new THREE.Color('#e299ad');
+    for (let i = 0; i < eiq.count; i++) {
+      const t = smoothstep(-0.5, 0.75, eiq.getY(i));
+      cc.copy(eiDeep).lerp(eiHi, t);
+      earInColors.push(cc.r, cc.g, cc.b);
+    }
+    earInnerGeo.setAttribute('color', new THREE.Float32BufferAttribute(earInColors, 3));
+    const earInnerMat = new THREE.MeshBasicMaterial({ vertexColors: true });
+
+    const buildCritterEar = (targetGroup: THREE.Group, sideSign: -1 | 1) => {
+      const outer = new THREE.Mesh(earOuterGeo, this.critterEarMat);
+      outer.scale.set(0.062, 0.056, 0.024);
+      const inner = new THREE.Mesh(earInnerGeo, earInnerMat);
+      inner.scale.set(0.041, 0.036, 0.015);
+      inner.position.set(0, 0.002, 0.014);
+      targetGroup.add(outer, inner);
+      targetGroup.position.set(sideSign * CMW * 0.86, 0.072, -CML * 0.01);
+      targetGroup.rotation.set(0.38, sideSign * 0.24, -sideSign * 0.44);
+      targetGroup.userData.baseY = 0.072;
+      targetGroup.userData.baseRz = -sideSign * 0.44;
+    };
+    buildCritterEar(this.critterLeftEar, 1);
+    buildCritterEar(this.critterRightEar, -1);
+
+    // Dynamic curved matte-pink silicone tail sweeping cleanly to -X (away from keyboard)
+    const critterTailMat = new THREE.MeshBasicMaterial({ color: '#e8aebc', depthTest: true });
+    this.critterTailTube = new TaperTube3D(14, 6, critterTailMat, 4);
+    this.updateCritterTailMesh(0);
+
+    this.critterMouseRoot.add(
+      critterShadow,
+      critterSkirt,
+      critterDome,
+      critterLeftBtn,
+      critterRightBtn,
+      critterSeams,
+      critterWheelSlot,
+      critterWheel,
+      cLblL,
+      cLblR,
+      critterNose,
+      this.critterLeftEar,
+      this.critterRightEar,
+      this.critterTailTube.mesh,
+    );
+    this.critterMouseRoot.visible = false;
+    this.mouseShape.add(this.critterMouseRoot);
+    this.mouseShape.userData.critterLeftBtn = critterLeftBtn;
+    this.mouseShape.userData.critterRightBtn = critterRightBtn;
 
     // Optional macOS Magic Trackpad (tapered aluminum wedge + glass surface + touch dots + click ripple)
     const padW = this.padWidth;
@@ -1923,6 +2170,49 @@ export class KeyboardAndMouse3D {
     this.mouseBodyMat.vertexColors = is3D;
     this.mouseBodyMat.color.set(is3D ? '#ffffff' : '#f4f4f0');
     this.mouseBodyMat.needsUpdate = true;
+    this.critterBodyMat.vertexColors = is3D;
+    this.critterBodyMat.color.set(is3D ? '#ffffff' : '#c2c6d0');
+    this.critterBodyMat.needsUpdate = true;
+    this.critterEarMat.vertexColors = is3D;
+    this.critterEarMat.color.set(is3D ? '#ffffff' : '#b8bdc9');
+    this.critterEarMat.needsUpdate = true;
+  }
+
+  public setMouseStyle(style: MouseStyle): void {
+    this.mouseStyle = style === 'critter' ? 'critter' : 'classic';
+    const isCritter = this.mouseStyle === 'critter';
+    this.classicMouseRoot.visible = !isCritter;
+    this.critterMouseRoot.visible = isCritter;
+  }
+
+  public getMouseStyle(): MouseStyle {
+    return this.mouseStyle;
+  }
+
+  private updateCritterTailMesh(sway: number): void {
+    // Graceful S-curve sweeping backward (-Z) and outward to viewer-left (-X), clearly visible past the arm & safely inside 420px viewport
+    const p0x = -0.012;
+    const p0z = -0.222;
+    const p1x = -0.132 + sway * 0.016;
+    const p1z = -0.340;
+    const p2x = -0.262 + sway * 0.034;
+    const p2z = -0.212 + sway * 0.010;
+    const p3x = -0.225 + sway * 0.050;
+    const p3z = -0.072 + sway * 0.014;
+    this.critterTailTube.update(
+      (t, out) => {
+        const inv = 1 - t;
+        const b0 = inv * inv * inv;
+        const b1 = 3 * inv * inv * t;
+        const b2 = 3 * inv * t * t;
+        const b3 = t * t * t;
+        const x = b0 * p0x + b1 * p1x + b2 * p2x + b3 * p3x;
+        const z = b0 * p0z + b1 * p1z + b2 * p2z + b3 * p3z;
+        const y = 0.032 * (1 - 0.35 * t) + Math.sin(t * Math.PI) * 0.014;
+        out.set(x, y, z);
+      },
+      (t) => mix(0.0155, 0.0082, t),
+    );
   }
 
   public setTrackpad(enabled: boolean): void {
@@ -1955,11 +2245,18 @@ export class KeyboardAndMouse3D {
       return;
     }
 
+    const orientationChanged = Boolean(this.sideInstanced) && this.orientation !== orientation;
     this.whiteKeyboard = white;
     const finish = macbookFinishes[white ? 'white' : 'black'];
     this.macSideColor.set(white ? finish.side : '#18191c');
     this.layoutId = layoutId;
     this.orientation = orientation;
+    if (orientationChanged) {
+      this.mouseTarget.x = -this.mouseTarget.x;
+      this.mouseTarget.z = -this.mouseTarget.z;
+      this.tabletPenTarget.x = 2 * this.tabletPadCenterX - this.tabletPenTarget.x;
+      this.tabletPenTarget.z = -this.tabletPenTarget.z;
+    }
     this.keys.clear();
     this.keysByIndex.length = 0;
     this.activeKeys.clear();
@@ -1991,6 +2288,7 @@ export class KeyboardAndMouse3D {
     const W = layout.totalUnits * U + 0.14;
     const D = layout.totalRows * U + 0.14;
     this.boardWidth = W;
+    this.boardMaxPawZ = (1.55 - layout.totalRows * 0.5) * U;
     this.boardH = mac ? 0.042 : 0.112;
     this.capH = mac ? 0.016 : layoutId === '108' ? 0.048 : layoutId === '98' ? 0.052 : 0.056;
 
@@ -2000,9 +2298,9 @@ export class KeyboardAndMouse3D {
       .applyQuaternion(this.boardGroup.quaternion)
       .add(this.boardGroup.position);
     this.mouseHome.set(
-      layoutId === '108' ? -1.46 : layoutId === '98' ? -1.32 : -1.16,
+      layoutId === '108' ? -1.42 : layoutId === '98' ? -1.33 : -1.16,
       0.015,
-      0.96,
+      layoutId === '98' ? 0.60 : 0.62,
     );
     this.tabletHome.set(
       layoutId === '108' ? -1.56 : layoutId === '98' ? -1.42 : -1.26,
@@ -2257,6 +2555,49 @@ export class KeyboardAndMouse3D {
       .applyMatrix4(this.boardGroup.matrixWorld);
   }
 
+  /**
+   * Clamped paw typing target within the cozy upper-2-row reachable box on the keyboard.
+   * Keys pressed beyond this box still depress & light up normally, while the cat's paw taps
+   * rhythmically at the farthest comfortable boundary so the 3D arm never over-stretches!
+   */
+  public pawKeyTopWorld(id: string, pawSide: -1 | 1, out = new THREE.Vector3()): THREE.Vector3 {
+    const k = this.keys.get(id);
+    this.deskGroup.updateMatrixWorld(false);
+    this.boardGroup.updateMatrixWorld(false);
+    if (!k) return out.set(pawSide * 0.26, this.boardH + this.capH, 0.90);
+    const halfSpan = Math.max(0.4, this.boardWidth * 0.5 - 0.12);
+    const minX = Math.max(-halfSpan, pawSide < 0 ? -1.10 : -0.42);
+    const maxX = Math.min(halfSpan, pawSide < 0 ? -0.06 : 0.76);
+    const clampedX = clamp(k.x, minX, maxX);
+    const clampedZ = Math.min(k.z, this.boardMaxPawZ);
+    const wasClamped = Math.abs(clampedX - k.x) > 1e-4 || Math.abs(clampedZ - k.z) > 1e-4;
+    const pressDrop = k.depth * (wasClamped ? 0.65 : 1.0);
+    return out
+      .set(clampedX, this.boardH + 0.008 + this.capH - pressDrop, clampedZ)
+      .applyMatrix4(this.boardGroup.matrixWorld);
+  }
+
+  /**
+   * Clamped tail typing target matching the exact same upper-2-row reachable box as front paws
+   * so the plump 3D tail never over-stretches past the bottom/outer keyboard boundaries.
+   */
+  public tailKeyTopWorld(id: string, out = new THREE.Vector3()): THREE.Vector3 {
+    const k = this.keys.get(id);
+    this.deskGroup.updateMatrixWorld(false);
+    this.boardGroup.updateMatrixWorld(false);
+    if (!k) return out.set(0.72, this.boardH + this.capH, 0.90);
+    const halfSpan = Math.max(0.4, this.boardWidth * 0.5 - 0.12);
+    const minX = Math.max(-halfSpan, -0.18);
+    const maxX = Math.min(halfSpan, 1.05);
+    const clampedX = clamp(k.x, minX, maxX);
+    const clampedZ = Math.min(k.z, this.boardMaxPawZ);
+    const wasClamped = Math.abs(clampedX - k.x) > 1e-4 || Math.abs(clampedZ - k.z) > 1e-4;
+    const pressDrop = k.depth * (wasClamped ? 0.65 : 1.0);
+    return out
+      .set(clampedX, this.boardH + 0.008 + this.capH - pressDrop, clampedZ)
+      .applyMatrix4(this.boardGroup.matrixWorld);
+  }
+
   public isRightEdgeTailKey(id: string): boolean {
     const k = this.keys.get(id);
     if (!k) return false;
@@ -2269,13 +2610,16 @@ export class KeyboardAndMouse3D {
     if (this.pad.enabled) {
       this.pad.onPointerMove(cx, cy);
     }
-    this.mouseTarget.set((cx - 0.5) * 0.22, 0, (cy - 0.5) * 0.14);
+    // Mirror mouse & tablet travel when facing the cat ('cat' orientation, #230);
+    // padGroup is already rotated by Math.PI in rebuildBoard(), so leave pad.onPointerMove unflipped.
+    const dir = this.orientation === 'cat' ? -1 : 1;
+    this.mouseTarget.set(clamp((cx - 0.5) * 0.14 * dir, -0.08, 0.08), 0, (cy - 0.5) * 0.11 * dir);
     const padHalfW = (this.tabletPadW - 0.06) * 0.5;
     const padHalfD = (this.tabletPadD - 0.06) * 0.5;
     this.tabletPenTarget.set(
-      this.tabletPadCenterX + (cx - 0.5) * 2 * padHalfW,
+      this.tabletPadCenterX + (cx - 0.5) * 2 * padHalfW * dir,
       0,
-      (cy - 0.5) * 2 * padHalfD,
+      (cy - 0.5) * 2 * padHalfD * dir,
     );
   }
 
@@ -2407,12 +2751,43 @@ export class KeyboardAndMouse3D {
     // Hide transparent L/R click highlight patches completely when not pressed (saves 2 alpha draw calls!)
     const leftBtn = this.mouseShape.userData.leftBtn as THREE.Mesh | undefined;
     const rightBtn = this.mouseShape.userData.rightBtn as THREE.Mesh | undefined;
-    this.leftBtnMat.opacity = 0.88 * this.leftPress;
-    this.rightBtnMat.opacity = 0.88 * this.rightPress;
-    if (leftBtn) leftBtn.visible = this.leftPress > 0.005;
-    if (rightBtn) rightBtn.visible = this.rightPress > 0.005;
+    const critterLeftBtn = this.mouseShape.userData.critterLeftBtn as THREE.Mesh | undefined;
+    const critterRightBtn = this.mouseShape.userData.critterRightBtn as THREE.Mesh | undefined;
+    const isCritter = this.mouseStyle === 'critter';
+    this.leftBtnMat.opacity = (isCritter ? 0.62 : 0.88) * this.leftPress;
+    this.rightBtnMat.opacity = (isCritter ? 0.62 : 0.88) * this.rightPress;
+    if (leftBtn) leftBtn.visible = !isCritter && this.leftPress > 0.005;
+    if (rightBtn) rightBtn.visible = !isCritter && this.rightPress > 0.005;
+    if (critterLeftBtn) critterLeftBtn.visible = isCritter && this.leftPress > 0.005;
+    if (critterRightBtn) critterRightBtn.visible = isCritter && this.rightPress > 0.005;
 
     this.wheelMat.color.set('#555966').lerp(this.hitColor, this.wheelGlow);
+    if (isCritter) {
+      this.critterWheelMat.color.set('#787e8d').lerp(this.hitColor, this.wheelGlow);
+      // Subtle tactile ear dip when L/R clicked
+      const lBaseY = (this.critterLeftEar.userData.baseY as number) ?? 0.072;
+      const lBaseRz = (this.critterLeftEar.userData.baseRz as number) ?? -0.44;
+      this.critterLeftEar.position.y = lBaseY - 0.011 * this.leftPress;
+      this.critterLeftEar.rotation.z = lBaseRz - 0.16 * this.leftPress;
+
+      const rBaseY = (this.critterRightEar.userData.baseY as number) ?? 0.072;
+      const rBaseRz = (this.critterRightEar.userData.baseRz as number) ?? 0.44;
+      this.critterRightEar.position.y = rBaseY - 0.011 * this.rightPress;
+      this.critterRightEar.rotation.z = rBaseRz + 0.16 * this.rightPress;
+
+      // Smooth phase-accumulated tail sway + velocity lag (zero frequency-sweep glitches)
+      if (!this.pad.enabled) {
+        const vx = this.mouseFollow.v.x;
+        const speed = Math.hypot(vx, this.mouseFollow.v.z);
+        const freq = 2.0 + Math.min(3.5, speed * 2.2);
+        this.critterTailPhase = (this.critterTailPhase + dt * freq) % (Math.PI * 2);
+        const force = -vx * 2.8 - this.critterTailLag * 18 - this.critterTailVel * 5.6;
+        this.critterTailVel += force * dt;
+        this.critterTailLag = clamp(this.critterTailLag + this.critterTailVel * dt, -1.2, 1.2);
+        const sway = Math.sin(this.critterTailPhase) * 0.35 + this.critterTailLag;
+        this.updateCritterTailMesh(sway);
+      }
+    }
 
     const anyPress = Math.max(this.leftPress, this.rightPress);
     this.mouseShape.scale.set(1 + 0.03 * anyPress, 1 - 0.10 * anyPress, 1);

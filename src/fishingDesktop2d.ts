@@ -4,23 +4,51 @@ import type {
   Fishing2DRenderContext,
   KuroCatEngine,
 } from './catEngine';
+import { isNonCatBreedId } from './catSkins';
 import { drawGoldenCrown2D } from './fishing2dCrown';
 import kurocatSailIconUrl from './assets/kurocat-sail-icon.webp';
 import { onLocaleChange, t } from './i18n';
+
+function traceRoundRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const rad = Math.max(0, Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5));
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
 import {
+  CASUAL_BITE_WAIT_MIN_S,
   CROWN_BONUS_CASTS,
   FISHING_TEST_PICKER_ENABLED,
   FISHING_UNLIMITED_CASTS_TEST,
   KEYS_PER_FISHING_CAST,
   cloneFishingSnapshot,
+  hasFishingTreatStock,
+  isFishingUnlimitedCasts,
+  normalizeFishingRuleMode,
   normalizeFishingSceneId,
   normalizeFishingTreatFlavor,
+  rollFishingWaitDuration,
   type DesktopFishingCallbacks,
   type DesktopFishingLike,
   type FishingCatchId,
   type FishingMenuCommand,
   type FishingPlayMode,
   type FishingReelMode,
+  type FishingRuleMode,
   type FishingSceneId,
   type FishingSnapshot,
   type FishingTreatFlavor,
@@ -300,51 +328,49 @@ function drawMysteryBubbleIcon2D(
   y: number,
   locked: boolean,
 ): void {
-  const r = 10.2;
+  const r = 10.6;
   c.save();
   c.translate(x, y);
 
-  const halo = c.createRadialGradient(0, 0, 2, 0, 0, r + 5);
-  halo.addColorStop(0, locked ? 'rgba(212, 240, 68, 0.34)' : 'rgba(186, 238, 255, 0.28)');
-  halo.addColorStop(1, 'rgba(186, 238, 255, 0)');
+  // High-contrast coral buoy aura (warms to bright gold halo when locked inside the catch bar)
+  const halo = c.createRadialGradient(0, 0, 2, 0, 0, r + 6);
+  halo.addColorStop(0, locked ? 'rgba(254, 240, 138, 0.56)' : 'rgba(255, 107, 74, 0.44)');
+  halo.addColorStop(1, 'rgba(255, 107, 74, 0)');
   c.fillStyle = halo;
   c.beginPath();
-  c.arc(0, 0, r + 5, 0, Math.PI * 2);
+  c.arc(0, 0, r + 6, 0, Math.PI * 2);
   c.fill();
 
-  const bodyG = c.createRadialGradient(-3.4, -3.8, 1.2, 0, 0, r);
-  bodyG.addColorStop(0, 'rgba(255, 255, 255, 0.72)');
-  bodyG.addColorStop(0.45, locked ? 'rgba(212, 240, 68, 0.30)' : 'rgba(125, 211, 252, 0.28)');
-  bodyG.addColorStop(0.85, locked ? 'rgba(134, 239, 172, 0.42)' : 'rgba(56, 189, 248, 0.44)');
-  bodyG.addColorStop(1, 'rgba(224, 248, 255, 0.78)');
+  // Solid high-chroma coral-red nautical buoy orb (dual complement to deep ocean blue & lime/gold catch bar)
+  const bodyG = c.createRadialGradient(-3.2, -3.6, 1.5, 0, 0, r);
+  bodyG.addColorStop(0, '#ff9472');
+  bodyG.addColorStop(0.42, '#ff4d4f');
+  bodyG.addColorStop(1, '#b91c1c');
   c.fillStyle = bodyG;
   c.beginPath();
   c.arc(0, 0, r, 0, Math.PI * 2);
   c.fill();
 
-  c.strokeStyle = locked ? '#f7fee7' : 'rgba(224, 248, 255, 0.92)';
-  c.lineWidth = 1.45;
+  // Crisp bright rim (switches to warm gold ring on lock-in)
+  c.strokeStyle = locked ? '#fef08a' : '#fff5f5';
+  c.lineWidth = locked ? 2.0 : 1.7;
   c.stroke();
 
-  c.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-  c.lineWidth = 1.6;
-  c.lineCap = 'round';
+  // Upper-left glossy specular highlight
+  c.fillStyle = 'rgba(255, 255, 255, 0.45)';
   c.beginPath();
-  c.arc(0, 0, r - 2.6, Math.PI * 1.12, Math.PI * 1.44);
-  c.stroke();
-  c.fillStyle = 'rgba(251, 207, 232, 0.72)';
-  c.beginPath();
-  c.arc(4.2, 4.4, 1.35, 0, Math.PI * 2);
+  c.ellipse(-3.6, -4.4, 2.8, 1.5, -0.6, 0, Math.PI * 2);
   c.fill();
 
-  c.font = '900 13px "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
+  // Bold pure-white mystery "?" emblem with deep crimson-ink outline
+  c.font = '900 14.5px "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
   c.textAlign = 'center';
   c.textBaseline = 'middle';
   c.lineJoin = 'round';
-  c.strokeStyle = 'rgba(9, 20, 38, 0.82)';
-  c.lineWidth = 2.6;
+  c.strokeStyle = 'rgba(69, 10, 10, 0.88)';
+  c.lineWidth = 2.8;
   c.strokeText('?', 0, 1.0);
-  c.fillStyle = locked ? '#fefce8' : '#ffffff';
+  c.fillStyle = '#ffffff';
   c.fillText('?', 0, 1.0);
   c.restore();
 }
@@ -887,6 +913,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
   // Dynamic gameplay state
   private phase: FishingPhase = 'idle';
   private phaseTime = 0;
+  private castConsumedOnLine = false;
   private castPower = 0.72;
   private chargePower = 0.2;
   private chargeDir = 1;
@@ -1041,10 +1068,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
       this.topDragHandleEl.title = t('fishing.bar_drag_title');
     }
     if (this.topCastsPillEl) {
-      const keysPerCast = Math.max(1, this.snap.keysPerCast || KEYS_PER_FISHING_CAST);
-      this.topCastsPillEl.title = FISHING_UNLIMITED_CASTS_TEST
-        ? t('fishing.bar_casts_unlimited_title')
-        : t('fishing.bar_casts_title', { keys: keysPerCast });
+      this.topCastsPillEl.title = this.getCastsPillTitle();
     }
     if (this.topExitBtn) {
       this.topExitBtn.textContent = t('fishing.bar_exit');
@@ -1086,6 +1110,21 @@ export class DesktopFishingController2D implements DesktopFishingLike {
   // ===========================================================================
   // PUBLIC API (100% PARITY WITH DesktopFishingController)
   // ===========================================================================
+
+  private hasUnlimitedCasts(): boolean {
+    return isFishingUnlimitedCasts(this.snap);
+  }
+
+  private getCastsPillTitle(): string {
+    const keysPerCast = Math.max(1, this.snap.keysPerCast || KEYS_PER_FISHING_CAST);
+    if (FISHING_UNLIMITED_CASTS_TEST) {
+      return t('fishing.bar_casts_unlimited_title');
+    }
+    if (this.snap.ruleMode === 'casual') {
+      return t('fishing.bar_casts_casual_title');
+    }
+    return t('fishing.bar_casts_title', { keys: keysPerCast });
+  }
 
   public isActive(): boolean {
     return this.active;
@@ -1169,13 +1208,13 @@ export class DesktopFishingController2D implements DesktopFishingLike {
       !this.isPrivacyActive() &&
       !this.isTreatActive() &&
       this.snap.playMode === 'companion' &&
-      (FISHING_UNLIMITED_CASTS_TEST || this.snap.fishingCasts > 0)
+      (this.hasUnlimitedCasts() || this.snap.fishingCasts > 0)
     ) {
       this.startCast(0.68);
     } else {
       this.phase = 'idle';
       this.phaseTime = 0;
-      if (!FISHING_UNLIMITED_CASTS_TEST && this.snap.fishingCasts <= 0) {
+      if (!this.hasUnlimitedCasts() && this.snap.fishingCasts <= 0) {
         this.showNoCastsNotice();
       }
     }
@@ -1186,9 +1225,10 @@ export class DesktopFishingController2D implements DesktopFishingLike {
   public stop(): void {
     if (!this.active) return;
     // Refund an unused in-flight line if user exits before a bite/reel/catch completes (exact 3D parity!)
-    if (!FISHING_UNLIMITED_CASTS_TEST && (this.phase === 'casting' || this.phase === 'waiting')) {
+    if (this.castConsumedOnLine && (this.phase === 'casting' || this.phase === 'waiting')) {
       this.snap.fishingCasts += 1;
     }
+    this.castConsumedOnLine = false;
     this.active = false;
     this.snap.active = false;
     this.cancelActiveFishingHold();
@@ -1282,11 +1322,51 @@ export class DesktopFishingController2D implements DesktopFishingLike {
       this.phase === 'idle' &&
       !this.isPrivacyActive() &&
       !this.isTreatActive() &&
-      (FISHING_UNLIMITED_CASTS_TEST || this.snap.fishingCasts > 0)
+      (this.hasUnlimitedCasts() || this.snap.fishingCasts > 0)
     ) {
       this.startCast(0.66);
     }
     this.syncToolbarUI();
+  }
+
+  public setRuleMode(mode: FishingRuleMode): void {
+    const next = normalizeFishingRuleMode(mode);
+    const nextTyping = next === 'focus';
+    if (this.snap.ruleMode === next && this.snap.typingCountEnabled === nextTyping) return;
+    this.snap.ruleMode = next;
+    this.snap.typingCountEnabled = nextTyping;
+    if (this.active) {
+      if (this.phase === 'waiting') {
+        const luckyMul = this.snap.luckyCastsLeft > 0 ? 0.8 : 1.0;
+        if (next === 'focus') {
+          const focusTarget = rollFishingWaitDuration('focus', this.snap.luckyCastsLeft);
+          if (this.waitDuration > focusTarget) {
+            this.waitDuration = Math.max(this.phaseTime + 0.5, focusTarget);
+          }
+        } else if (this.waitDuration < CASUAL_BITE_WAIT_MIN_S * luckyMul) {
+          this.waitDuration = Math.max(
+            this.waitDuration,
+            rollFishingWaitDuration('casual', this.snap.luckyCastsLeft),
+          );
+        }
+      } else if (
+        this.phase === 'idle' &&
+        next === 'casual' &&
+        this.snap.playMode === 'companion' &&
+        !this.isPrivacyActive() &&
+        !this.isTreatActive()
+      ) {
+        this.startCast(0.66);
+      } else if (
+        this.phase === 'idle' &&
+        !this.hasUnlimitedCasts() &&
+        this.snap.fishingCasts <= 0
+      ) {
+        this.showNoCastsNotice();
+      }
+      this.syncToolbarUI();
+    }
+    this.emitSnapshot();
   }
 
   public setReelMode(_mode: FishingReelMode): void {
@@ -1306,12 +1386,13 @@ export class DesktopFishingController2D implements DesktopFishingLike {
         this.phase === 'idle' &&
         !this.isPrivacyActive() &&
         !this.isTreatActive() &&
-        (FISHING_UNLIMITED_CASTS_TEST || this.snap.fishingCasts > 0)
+        (this.hasUnlimitedCasts() || this.snap.fishingCasts > 0)
       ) {
         this.startCast(0.66);
       } else if (next === 'manual' && (this.phase === 'waiting' || this.phase === 'casting')) {
-        if (!FISHING_UNLIMITED_CASTS_TEST) {
+        if (this.castConsumedOnLine) {
           this.snap.fishingCasts += 1;
+          this.castConsumedOnLine = false;
         }
         this.phase = 'idle';
         this.phaseTime = 0;
@@ -1337,11 +1418,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
   }
 
   public setTypingCountEnabled(enabled: boolean): void {
-    const next = Boolean(enabled);
-    if (this.snap.typingCountEnabled === next) return;
-    this.snap.typingCountEnabled = next;
-    this.syncToolbarUI();
-    this.emitSnapshot();
+    this.setRuleMode(enabled ? 'focus' : 'casual');
   }
 
   public exchangeTreat(flavor: FishingTreatFlavor): boolean {
@@ -1354,15 +1431,13 @@ export class DesktopFishingController2D implements DesktopFishingLike {
   }
 
   public feedTreat(flavor: FishingTreatFlavor): boolean {
+    if (isNonCatBreedId(this.engine.catBreed)) return false;
     const flv = normalizeFishingTreatFlavor(flavor);
-    if (this.snap.treatBag[flv] >= 1) {
-      this.snap.treatBag[flv] -= 1;
-    } else if (this.snap.ingredients[flv] >= 1) {
-      this.snap.ingredients[flv] -= 1;
-    } else {
+    if (this.isPrivacyActive()) return false;
+    if (!hasFishingTreatStock(this.snap, flv)) {
       return false;
     }
-    this.emitSnapshot();
+    // Defer stock deduction until feeding actually completes in the host callback (#239).
     this.callbacks.onStartTreatFeeding(flv);
     return true;
   }
@@ -1391,7 +1466,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
         this.snap.playMode === 'companion' &&
         !this.isPrivacyActive() &&
         !this.isTreatActive() &&
-        (FISHING_UNLIMITED_CASTS_TEST || this.snap.fishingCasts > 0) &&
+        (this.hasUnlimitedCasts() || this.snap.fishingCasts > 0) &&
         this.phase === 'idle'
       ) {
         this.startCast(0.66);
@@ -1449,6 +1524,9 @@ export class DesktopFishingController2D implements DesktopFishingLike {
         break;
       case 'stop':
         this.stop();
+        break;
+      case 'set-rule-mode':
+        this.setRuleMode(cmd.mode);
         break;
       case 'set-reel-mode':
         this.setReelMode(cmd.mode);
@@ -1574,16 +1652,21 @@ export class DesktopFishingController2D implements DesktopFishingLike {
   }
 
   private startCast(power: number): void {
-    if (!FISHING_UNLIMITED_CASTS_TEST && this.snap.fishingCasts <= 0) {
+    const unlimited = this.hasUnlimitedCasts();
+    if (!unlimited && this.snap.fishingCasts <= 0) {
       this.phase = 'idle';
       this.phaseTime = 0;
+      this.castConsumedOnLine = false;
       this.showNoCastsNotice();
       this.sfx.playEscape();
       this.syncToolbarUI();
       return;
     }
-    if (!FISHING_UNLIMITED_CASTS_TEST) {
+    if (!unlimited) {
       this.snap.fishingCasts -= 1;
+      this.castConsumedOnLine = true;
+    } else {
+      this.castConsumedOnLine = false;
     }
     this.castPower = clamp(power, 0.25, 1);
     this.phase = 'casting';
@@ -1599,8 +1682,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
   private enterWaiting(): void {
     this.phase = 'waiting';
     this.phaseTime = 0;
-    const base = 6.0 + Math.random() * 4.0;
-    this.waitDuration = base * (this.snap.luckyCastsLeft > 0 ? 0.8 : 1.0);
+    this.waitDuration = rollFishingWaitDuration(this.snap.ruleMode, this.snap.luckyCastsLeft);
     this.jigCooldown = 0;
     this.jigReduceCount = 0;
     const bt = this.getBobberTarget();
@@ -1612,6 +1694,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
   private startBiteNow(): void {
     this.currentFish = this.pickFish();
     const isCrown = this.currentFish.id === 'crown';
+    this.castConsumedOnLine = false;
     this.phase = 'bite';
     this.phaseTime = 0;
     this.biteWindow = isCrown ? 4.5 : this.snap.playMode === 'companion' ? 3.2 : 2.3;
@@ -1960,18 +2043,18 @@ export class DesktopFishingController2D implements DesktopFishingLike {
       targetBend = -0.1;
       this.resultTimer -= safeDt;
       if (this.resultTimer <= 0) {
-        if (this.snap.playMode === 'companion' && (FISHING_UNLIMITED_CASTS_TEST || this.snap.fishingCasts > 0)) {
+        if (this.snap.playMode === 'companion' && (this.hasUnlimitedCasts() || this.snap.fishingCasts > 0)) {
           this.startCast(0.5 + Math.random() * 0.4);
         } else {
           this.phase = 'idle';
           this.phaseTime = 0;
-          if (this.snap.playMode === 'companion' && !FISHING_UNLIMITED_CASTS_TEST && this.snap.fishingCasts <= 0) {
+          if (this.snap.playMode === 'companion' && !this.hasUnlimitedCasts() && this.snap.fishingCasts <= 0) {
             this.showNoCastsNotice();
           }
         }
       }
     } else if (this.phase === 'idle') {
-      if (this.snap.playMode === 'companion' && (FISHING_UNLIMITED_CASTS_TEST || this.snap.fishingCasts > 0) && this.phaseTime >= 1.0) {
+      if (this.snap.playMode === 'companion' && (this.hasUnlimitedCasts() || this.snap.fishingCasts > 0) && this.phaseTime >= 1.0) {
         this.startCast(0.55 + Math.random() * 0.35);
       }
     }
@@ -2363,32 +2446,55 @@ export class DesktopFishingController2D implements DesktopFishingLike {
       // Billowing triangular cream canvas mainsail pointing outward-left (zero overlap with cat/DaFeiYu!)
       c.save();
       c.beginPath();
-      c.moveTo(-2, -92);
-      c.quadraticCurveTo(-24 - sailBreath * 0.6, -54, -64 - sailBreath, -20);
-      c.quadraticCurveTo(-30, -16 - sailBreath * 0.4, -2, -18);
+      c.moveTo(-2, -94);
+      c.quadraticCurveTo(-32 - sailBreath * 0.6, -56, -72 - sailBreath, -19);
+      c.quadraticCurveTo(-34, -15 - sailBreath * 0.4, -2, -17);
       c.closePath();
       c.clip();
-      const sailG = c.createLinearGradient(-66, -92, 0, -18);
+      const sailG = c.createLinearGradient(-74, -94, 0, -17);
       sailG.addColorStop(0, '#ffffff');
       sailG.addColorStop(0.65, '#f9fbff');
       sailG.addColorStop(1, '#eef3fa');
       c.fillStyle = sailG;
-      c.fillRect(-74, -96, 78, 86);
+      c.fillRect(-82, -98, 86, 88);
       // Classic crimson + navy nautical sail stripe band along lower sail
       c.fillStyle = '#e03b49';
-      c.fillRect(-74, -34, 78, 6.2);
+      c.fillRect(-82, -27, 86, 5.2);
       c.fillStyle = '#1e3a5f';
-      c.fillRect(-74, -27.8, 78, 3.4);
-      // Official KuroCat App Icon cleanly printed on the white mainsail belly!
+      c.fillRect(-82, -21.8, 86, 2.8);
+      // Bold, oversized official KuroCat App Icon cleanly printed on the white mainsail belly!
       const sailIcon = getSailIconImage();
       if (sailIcon) {
-        const iSize = 22;
-        const ix = -17 - sailBreath * 0.24 - iSize * 0.5;
-        const iy = -47 - iSize * 0.5;
+        const iSize = 42;
+        const ix = -4 - sailBreath * 0.24 - iSize;
+        const iy = -29 - iSize;
+        const r = iSize * 0.22;
+        const sw = sailIcon.naturalWidth;
+        const sh = sailIcon.naturalHeight;
         c.save();
+        c.beginPath();
+        traceRoundRectPath(c, ix, iy, iSize, iSize, r);
+        c.clip();
         c.imageSmoothingEnabled = true;
         c.imageSmoothingQuality = 'high';
-        c.drawImage(sailIcon, ix, iy, iSize, iSize);
+        c.drawImage(
+          sailIcon,
+          sw * 0.085,
+          sh * 0.09,
+          sw * 0.83,
+          sh * 0.83,
+          ix,
+          iy,
+          iSize,
+          iSize,
+        );
+        c.restore();
+        c.save();
+        c.strokeStyle = 'rgba(120, 98, 72, 0.28)';
+        c.lineWidth = 0.8;
+        c.beginPath();
+        traceRoundRectPath(c, ix, iy, iSize, iSize, r);
+        c.stroke();
         c.restore();
       }
       c.restore();
@@ -2397,9 +2503,9 @@ export class DesktopFishingController2D implements DesktopFishingLike {
       c.strokeStyle = '#6e4c2e';
       c.lineWidth = 1.6;
       c.beginPath();
-      c.moveTo(-2, -92);
-      c.quadraticCurveTo(-24 - sailBreath * 0.6, -54, -64 - sailBreath, -20);
-      c.quadraticCurveTo(-30, -16 - sailBreath * 0.4, -2, -18);
+      c.moveTo(-2, -94);
+      c.quadraticCurveTo(-32 - sailBreath * 0.6, -56, -72 - sailBreath, -19);
+      c.quadraticCurveTo(-34, -15 - sailBreath * 0.4, -2, -17);
       c.closePath();
       c.stroke();
 
@@ -2407,8 +2513,8 @@ export class DesktopFishingController2D implements DesktopFishingLike {
       c.strokeStyle = '#8c4f24';
       c.lineWidth = 3.2;
       c.beginPath();
-      c.moveTo(2, -18);
-      c.lineTo(-66 - sailBreath * 0.7, -19);
+      c.moveTo(2, -17);
+      c.lineTo(-74 - sailBreath * 0.7, -18);
       c.stroke();
 
       // Thin taut white forestay rigging rope from masthead to boom tip
@@ -2416,7 +2522,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
       c.lineWidth = 1.1;
       c.beginPath();
       c.moveTo(0, -94);
-      c.lineTo(-68 - sailBreath * 0.7, -19);
+      c.lineTo(-74 - sailBreath * 0.7, -18);
       c.stroke();
 
       // Golden brass masthead finial
@@ -2604,6 +2710,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
 
   private drawHeadOverlay2D(rc: Fishing2DRenderContext): void {
     const c = rc.ctx;
+    const hasCustomHat = !rc.isDaFeiYu && Boolean(this.callbacks.hasCustomHeadAccessory?.());
     if (this.snap.crownUnlocked && this.snap.wearCrown) {
       const crownScale = rc.isDaFeiYu ? 1.08 : 1.0;
       const crownOffY = rc.isDaFeiYu ? -6 : -9;
@@ -2611,7 +2718,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
     } else if (rc.isDaFeiYu) {
       // Stylish jauntily tilted straw sunhat proportioned for DaFeiYu's larger chibi head & ahoge!
       drawStrawHat2D(c, rc.crownX + 6, rc.crownY - 6, rc.headTilt + 0.11, 1.16);
-    } else {
+    } else if (!hasCustomHat) {
       drawStrawHat2D(c, rc.crownX, rc.crownY - 10, rc.headTilt, 1.0);
     }
 
@@ -3705,12 +3812,9 @@ export class DesktopFishingController2D implements DesktopFishingLike {
     handle.textContent = '✥';
     handle.title = t('fishing.bar_drag_title');
 
-    const keysPerCast = Math.max(1, this.snap.keysPerCast || KEYS_PER_FISHING_CAST);
     const pill = document.createElement('span');
     pill.className = 'kc-fish-casts-pill';
-    pill.title = FISHING_UNLIMITED_CASTS_TEST
-      ? t('fishing.bar_casts_unlimited_title')
-      : t('fishing.bar_casts_title', { keys: keysPerCast });
+    pill.title = this.getCastsPillTitle();
     const casts = document.createElement('span');
     const prog = document.createElement('span');
     prog.className = 'kc-fish-typing-prog';
@@ -3849,17 +3953,19 @@ export class DesktopFishingController2D implements DesktopFishingLike {
 
   private syncToolbarUI(): void {
     const keysPerCast = Math.max(1, this.snap.keysPerCast || KEYS_PER_FISHING_CAST);
+    const unlimited = this.hasUnlimitedCasts();
     if (this.topCastsPillEl) {
       this.topCastsPillEl.classList.toggle(
         'empty',
-        !FISHING_UNLIMITED_CASTS_TEST && this.snap.fishingCasts <= 0,
+        !unlimited && this.snap.fishingCasts <= 0,
       );
+      this.topCastsPillEl.title = this.getCastsPillTitle();
     }
     if (this.topCastsEl) {
-      this.topCastsEl.textContent = FISHING_UNLIMITED_CASTS_TEST ? '🎣 ∞' : `🎣 ×${this.snap.fishingCasts}`;
+      this.topCastsEl.textContent = unlimited ? '🎣 ∞' : `🎣 ×${this.snap.fishingCasts}`;
     }
     if (this.topProgEl) {
-      if (FISHING_UNLIMITED_CASTS_TEST || !this.snap.typingCountEnabled) {
+      if (unlimited || !this.snap.typingCountEnabled) {
         this.topProgEl.textContent = '';
         this.topProgEl.style.display = 'none';
       } else {
@@ -3978,7 +4084,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
     this.holding = true;
 
     if (this.phase === 'idle') {
-      if (!FISHING_UNLIMITED_CASTS_TEST && this.snap.fishingCasts <= 0) {
+      if (!this.hasUnlimitedCasts() && this.snap.fishingCasts <= 0) {
         this.holding = false;
         this.showNoCastsNotice();
         this.sfx.playEscape();
@@ -3996,7 +4102,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
             : 0.9
           : 0.65;
       if (this.phaseTime < lockout || this.crownChoicePending) return;
-      if (!FISHING_UNLIMITED_CASTS_TEST && this.snap.fishingCasts <= 0) {
+      if (!this.hasUnlimitedCasts() && this.snap.fishingCasts <= 0) {
         this.holding = false;
         this.showNoCastsNotice();
         this.sfx.playEscape();
@@ -4118,7 +4224,7 @@ export class DesktopFishingController2D implements DesktopFishingLike {
         } else if (this.phase === 'escaped' && this.phaseTime < 0.65) {
           return;
         }
-        if (!FISHING_UNLIMITED_CASTS_TEST && this.snap.fishingCasts <= 0) {
+        if (!this.hasUnlimitedCasts() && this.snap.fishingCasts <= 0) {
           this.holding = false;
           this.showNoCastsNotice();
           this.sfx.playEscape();

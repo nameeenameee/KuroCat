@@ -397,7 +397,7 @@ pub fn normalize_cat_name_tags(
             break;
         }
         let id = k.trim().to_string();
-        if id.is_empty() || id == "dafeiyu" {
+        if id.is_empty() || crate::cats::is_non_cat_breed(&id) {
             continue;
         }
         out.insert(
@@ -823,6 +823,9 @@ pub fn load_settings() -> AppSettings {
             parsed.tail_key_mode = normalize_tail_key_mode(&parsed.tail_key_mode);
             parsed.tail_key_ids = normalize_tail_key_ids(&parsed.tail_key_ids);
             parsed.render_mode = normalize_render_mode(&parsed.render_mode);
+            if parsed.render_mode == "2d" && parsed.cat_breed == "naiwa" {
+                parsed.cat_breed = "black".to_string();
+            }
             parsed.live_chroma_color = normalize_live_chroma_color(&parsed.live_chroma_color);
             parsed.collar_color = normalize_collar_color(&parsed.collar_color);
             parsed.cat_name_tags = normalize_cat_name_tags(parsed.cat_name_tags);

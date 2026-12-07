@@ -19,6 +19,8 @@ interface KuroPetListener {
     fun onPetVisibilityChanged(visible: Boolean) {}
     fun onFishingStateChanged(state: KuroFishingState, source: String) {}
     fun onOverlayFishingCommand(action: String, arg: String? = null) {}
+    fun onKnittingStateChanged(state: KuroKnittingState, source: String) {}
+    fun onOverlayKnittingCommand(action: String, arg: String? = null) {}
 }
 
 object KuroEventBus {
@@ -171,6 +173,18 @@ object KuroEventBus {
     fun postOverlayFishingCommand(action: String, arg: String? = null) {
         mainHandler.post {
             listeners.forEach { it.onOverlayFishingCommand(action, arg) }
+        }
+    }
+
+    fun postKnittingStateChanged(state: KuroKnittingState, source: String) {
+        mainHandler.post {
+            listeners.forEach { it.onKnittingStateChanged(state, source) }
+        }
+    }
+
+    fun postOverlayKnittingCommand(action: String, arg: String? = null) {
+        mainHandler.post {
+            listeners.forEach { it.onOverlayKnittingCommand(action, arg) }
         }
     }
 }

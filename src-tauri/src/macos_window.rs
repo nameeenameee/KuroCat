@@ -193,6 +193,8 @@ pub fn set_window_bubble_insets(
                 right: current_log.2,
                 epoch: 0,
                 stale: false,
+                base_width: 0.0,
+                base_height: 0.0,
             },
             frame.size.width,
             frame.size.height,
@@ -280,6 +282,8 @@ pub fn set_window_bubble_insets(
                     right,
                     epoch: 0,
                     stale: false,
+                    base_width: 0.0,
+                    base_height: 0.0,
                 },
                 actual.size.width,
                 actual.size.height,
@@ -289,7 +293,89 @@ pub fn set_window_bubble_insets(
     })
 }
 
+/// Reads `"main"`'s live AppKit logical dimensions and available rightward work-area room
+/// `(live_w_log, live_h_log, avail_right_log)` on the main thread for 老吴换班 stage expansion.
+pub fn handover_stage_frame(window: &WebviewWindow) -> Option<(f64, f64, f64)> {
+    with_native_window(window, |mtm, native| {
+        let frame = native.frame();
+        let vis_opt = native
+            .screen()
+            .or_else(|| NSScreen::screens(mtm).firstObject())
+            .map(|screen| screen.visibleFrame());
+        let avail_right = vis_opt
+            .map(|vis| {
+                ((vis.origin.x + vis.size.width) - (frame.origin.x + frame.size.width)).max(0.0)
+            })
+            .unwrap_or(0.0);
+        (
+            frame.size.width.max(1.0),
+            frame.size.height.max(1.0),
+            avail_right,
+        )
+    })
+}
+
+/// Atomically resizes `"main"` in AppKit logical points while locking bottom-left `frame.origin`
+/// so the seated pet never shifts horizontally or vertically during 老吴换班 stage expand/restore.
+pub fn apply_handover_stage_size(
+    window: &WebviewWindow,
+    width_log: f64,
+    height_log: f64,
+) -> bool {
+    with_native_window(window, |_, native| {
+        let mut frame = native.frame();
+        let target_w = width_log.max(60.0);
+        let target_h = height_log.max(60.0);
+        if (frame.size.width - target_w).abs() >= 0.5
+            || (frame.size.height - target_h).abs() >= 0.5
+        {
+            frame.size.width = target_w;
+            frame.size.height = target_h;
+            native.setFrame_display(frame, true);
+            crate::invalidate_macos_window_geom_cache();
+        }
+    })
+    .is_some()
+}
+
 static YIELDED_BELOW_RDP: AtomicBool = AtomicBool::new(false);
+static MAIN_WEBVIEW_WINDOW: OnceLock<WebviewWindow> = OnceLock::new();
+static PET_SHOULD_BE_VISIBLE: AtomicBool = AtomicBool::new(false);
+static PET_ALWAYS_ON_TOP: AtomicBool = AtomicBool::new(true);
+static PET_YIELD_ON_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+static SPACE_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static LAST_SPACE_BOUNCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Registers `"main"` once at startup so hot-path JS dispatch (`eval`) and main-thread AppKit
+/// queries borrow `&'static WebviewWindow` without cloning `tao::EventLoopProxy` (which leaks a
+/// `CFRunLoopSource` per clone in tao 0.37.3, #161).
+pub fn register_main_window(win: WebviewWindow) {
+    let _ = MAIN_WEBVIEW_WINDOW.set(win);
+}
+
+/// Dispatches a serialized JSON payload directly to `window.<fn_name>(payload)` on `"main"`
+/// via `WebviewWindow::eval(&self)` with zero `tao::EventLoopProxy::clone()` calls (#161).
+pub fn eval_main_json_dispatch(fn_name: &str, json_payload: &str) -> bool {
+    let Some(win) = MAIN_WEBVIEW_WINDOW.get() else {
+        return false;
+    };
+    let js = format!("window.{fn_name}&&window.{fn_name}({json_payload})");
+    win.eval(&js).is_ok()
+}
+
+/// Records whether the desktop pet is logically supposed to be visible so the
+/// `NSWorkspaceActiveSpaceDidChangeNotification` self-heal watcher never resurrects an
+/// intentionally hidden or paused pet (#228).
+pub fn set_pet_should_be_visible(visible: bool) {
+    PET_SHOULD_BE_VISIBLE.store(visible, Ordering::Release);
+}
+
+#[inline]
+fn cached_main_if_same(window: &WebviewWindow) -> Option<&'static WebviewWindow> {
+    MAIN_WEBVIEW_WINDOW
+        .get()
+        .filter(|cached| cached.label() == window.label())
+}
 
 fn collect_screen_rect_pairs(
     mtm: MainThreadMarker,
@@ -314,9 +400,8 @@ fn apply_main_window_level_on_main(
     menu_open_override: Option<bool>,
 ) {
     let menu_open = menu_open_override.unwrap_or_else(|| {
-        app.state::<AppState>()
-            .menu_open
-            .load(Ordering::Acquire)
+        let state = app.state::<AppState>();
+        state.menu_open.load(Ordering::Acquire) || state.wardrobe_open.load(Ordering::Acquire)
     });
     let yielded = YIELDED_BELOW_RDP.load(Ordering::Acquire);
     let (main_level, _) = crate::macos_window_levels(always_on_top, menu_open, yielded);
@@ -324,50 +409,135 @@ fn apply_main_window_level_on_main(
     native.setLevel(main_level);
 }
 
-fn sync_main_level_on_main(app: &AppHandle, menu_open: bool) {
+fn sync_main_level_on_main(app: &AppHandle, panel_open_override: Option<bool>) {
     let always_on_top = app
         .state::<AppState>()
         .settings
         .lock()
         .map(|s| s.always_on_top)
         .unwrap_or(true);
-    if let Some(main_win) = app.get_webview_window("main") {
+    if let Some(main_win) = MAIN_WEBVIEW_WINDOW.get() {
+        let _ = with_native_window(main_win, |_, native| {
+            apply_main_window_level_on_main(app, native, always_on_top, panel_open_override);
+        });
+    } else if let Some(main_win) = app.get_webview_window("main") {
         let _ = with_native_window(&main_win, |_, native| {
-            apply_main_window_level_on_main(app, native, always_on_top, Some(menu_open));
+            apply_main_window_level_on_main(app, native, always_on_top, panel_open_override);
         });
     }
 }
 
-/// Restores `"main"` back to `NSStatusWindowLevel` (when `always_on_top && !yielded_rdp`)
-/// after the macOS settings panel closes (#168).
+/// Restores `"main"` back to `NSStatusWindowLevel` (when `always_on_top && !yielded_rdp` and
+/// neither the side menu nor the wardrobe panel is currently open) after a panel closes (#168).
 pub fn on_menu_closed(app: &AppHandle) {
     if MainThreadMarker::new().is_some() {
-        sync_main_level_on_main(app, false);
+        sync_main_level_on_main(app, None);
+        return;
+    }
+    if let Some(main_win) = MAIN_WEBVIEW_WINDOW.get() {
+        let _ = app.run_on_main_thread(move || {
+            sync_main_level_on_main(main_win.app_handle(), None);
+        });
         return;
     }
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        sync_main_level_on_main(&handle, false);
+        sync_main_level_on_main(&handle, None);
     });
+}
+
+fn read_logical_origin_on_main(
+    win: &WebviewWindow,
+    raw_ins: crate::bubble_headroom::BubbleInsetsLog,
+) -> Option<(f64, f64)> {
+    with_native_window(win, |_, native| {
+        let frame = native.frame();
+        let ins = crate::bubble_headroom::sanitize_log_insets_for_window(
+            raw_ins,
+            frame.size.width,
+            frame.size.height,
+        );
+        (frame.origin.x + ins.left, frame.origin.y)
+    })
 }
 
 /// Returns the current pet logical AppKit origin `(origin.x + bubble_left, origin.y)` for
 /// DPI-independent persistence across mixed-DPI displays & macOS 26/27 restarts (#169).
 pub fn current_logical_origin(window: &WebviewWindow) -> Option<(f64, f64)> {
     let raw_ins = crate::bubble_headroom::insets_log(window.app_handle());
-    let win = window.clone();
-    run_on_main_sync(window.app_handle(), move |_| {
-        with_native_window(&win, |_, native| {
-            let frame = native.frame();
-            let ins = crate::bubble_headroom::sanitize_log_insets_for_window(
-                raw_ins,
-                frame.size.width,
-                frame.size.height,
-            );
-            (frame.origin.x + ins.left, frame.origin.y)
+    if let Some(main_win) = cached_main_if_same(window) {
+        run_on_main_sync(main_win.app_handle(), move |_| {
+            read_logical_origin_on_main(main_win, raw_ins)
         })
-    })
-    .flatten()
+        .flatten()
+    } else {
+        let win = window.clone();
+        run_on_main_sync(window.app_handle(), move |_| {
+            read_logical_origin_on_main(&win, raw_ins)
+        })
+        .flatten()
+    }
+}
+
+fn resize_anchored_on_main(
+    win: &WebviewWindow,
+    width: f64,
+    height: f64,
+    peek: &str,
+) -> Option<(i32, i32, f64, f64)> {
+    let app = win.app_handle();
+    crate::bubble_headroom::collapse_for_resize_on_main_thread(app);
+    let (preferred, should_show) = {
+        let state = app.state::<AppState>();
+        let s = state.settings.lock().unwrap();
+        let paused = state.paused_guard.load(Ordering::Relaxed);
+        (s.display_id.clone(), !crate::should_hide_desktop_pet(&s) && !paused)
+    };
+    let result = with_native_window(win, |mtm, native| {
+        let size = NSSize::new(width.max(1.0), height.max(1.0));
+        let old = native.frame();
+        let connected = displays(mtm);
+        let screen_pairs = collect_screen_rect_pairs(mtm);
+        let target = if peek == "none" {
+            if let Some(display) = preferred
+                .as_deref()
+                .and_then(|id| target_display(&connected, Some(id)))
+            {
+                bottom_right_frame(display.visible_frame, size)
+            } else {
+                let (nx, ny, nw, nh) = crate::macos_anchored_resize_frame(
+                    (old.origin.x, old.origin.y, old.size.width, old.size.height),
+                    size.width,
+                    size.height,
+                    peek,
+                    &screen_pairs,
+                );
+                NSRect::new(NSPoint::new(nx, ny), NSSize::new(nw, nh))
+            }
+        } else {
+            let (nx, ny, nw, nh) = crate::macos_anchored_resize_frame(
+                (old.origin.x, old.origin.y, old.size.width, old.size.height),
+                size.width,
+                size.height,
+                peek,
+                &screen_pairs,
+            );
+            NSRect::new(NSPoint::new(nx, ny), NSSize::new(nw, nh))
+        };
+        native.setFrame_display(target, true);
+        if should_show {
+            native.orderFrontRegardless();
+        }
+        crate::invalidate_macos_window_geom_cache();
+        let actual = native.frame();
+        let pos = win.outer_position().ok();
+        let (px, py) = pos
+            .map(|p| (p.x, p.y))
+            .unwrap_or((actual.origin.x.round() as i32, actual.origin.y.round() as i32));
+        (px, py, actual.origin.x, actual.origin.y)
+    });
+    crate::bubble_headroom::notify_resize_settled(app);
+    result
 }
 
 /// Atomically resizes `"main"` on the AppKit main thread in logical points, anchored to
@@ -380,64 +550,59 @@ pub fn resize_anchored(
     height: f64,
     peek_edge: &str,
 ) -> Option<(i32, i32, f64, f64)> {
-    let win = window.clone();
     let peek = peek_edge.to_string();
+    if let Some(main_win) = cached_main_if_same(window) {
+        return run_on_main_sync(main_win.app_handle(), move |_| {
+            resize_anchored_on_main(main_win, width, height, &peek)
+        })
+        .flatten();
+    }
+    let win = window.clone();
     run_on_main_sync(window.app_handle(), move |_| {
-        let app = win.app_handle();
-        crate::bubble_headroom::collapse_for_resize_on_main_thread(app);
-        let (preferred, should_show) = {
-            let state = app.state::<AppState>();
-            let s = state.settings.lock().unwrap();
-            let paused = state.paused_guard.load(Ordering::Relaxed);
-            (s.display_id.clone(), !crate::should_hide_desktop_pet(&s) && !paused)
-        };
-        let result = with_native_window(&win, |mtm, native| {
-            let size = NSSize::new(width.max(1.0), height.max(1.0));
-            let old = native.frame();
-            let connected = displays(mtm);
-            let screen_pairs = collect_screen_rect_pairs(mtm);
-            let target = if peek == "none" {
-                if let Some(display) = preferred
-                    .as_deref()
-                    .and_then(|id| target_display(&connected, Some(id)))
-                {
-                    bottom_right_frame(display.visible_frame, size)
-                } else {
-                    let (nx, ny, nw, nh) = crate::macos_anchored_resize_frame(
-                        (old.origin.x, old.origin.y, old.size.width, old.size.height),
-                        size.width,
-                        size.height,
-                        &peek,
-                        &screen_pairs,
-                    );
-                    NSRect::new(NSPoint::new(nx, ny), NSSize::new(nw, nh))
-                }
-            } else {
-                let (nx, ny, nw, nh) = crate::macos_anchored_resize_frame(
-                    (old.origin.x, old.origin.y, old.size.width, old.size.height),
-                    size.width,
-                    size.height,
-                    &peek,
-                    &screen_pairs,
-                );
-                NSRect::new(NSPoint::new(nx, ny), NSSize::new(nw, nh))
-            };
-            native.setFrame_display(target, true);
-            if should_show {
-                native.orderFrontRegardless();
-            }
-            crate::invalidate_macos_window_geom_cache();
-            let actual = native.frame();
-            let pos = win.outer_position().ok();
-            let (px, py) = pos
-                .map(|p| (p.x, p.y))
-                .unwrap_or((actual.origin.x.round() as i32, actual.origin.y.round() as i32));
-            (px, py, actual.origin.x, actual.origin.y)
-        });
-        crate::bubble_headroom::notify_resize_settled(app);
-        result
+        resize_anchored_on_main(&win, width, height, &peek)
     })
     .flatten()
+}
+
+fn ensure_on_screen_on_main(
+    win: &WebviewWindow,
+    order_front: bool,
+) -> Option<(i32, i32, f64, f64)> {
+    let healed = with_native_window(win, |mtm, native| {
+        let cur = native.frame();
+        let screen_pairs = collect_screen_rect_pairs(mtm);
+        let (hx, hy, hw, hh) = crate::macos_clamp_frame_to_screens(
+            (cur.origin.x, cur.origin.y, cur.size.width, cur.size.height),
+            &screen_pairs,
+        );
+        let moved = (hx - cur.origin.x).abs() > 0.5 || (hy - cur.origin.y).abs() > 0.5;
+        if moved {
+            native.setFrame_display(
+                NSRect::new(NSPoint::new(hx, hy), NSSize::new(hw, hh)),
+                true,
+            );
+            crate::invalidate_macos_window_geom_cache();
+        }
+        if order_front {
+            native.orderFrontRegardless();
+        }
+        if moved {
+            let actual = native.frame();
+            let (px, py) = win
+                .outer_position()
+                .ok()
+                .map(|p| (p.x, p.y))
+                .unwrap_or((actual.origin.x.round() as i32, actual.origin.y.round() as i32));
+            Some((px, py, actual.origin.x, actual.origin.y))
+        } else {
+            None
+        }
+    })
+    .flatten();
+    ensure_frontmost_app_watcher_on_main();
+    ensure_display_sleep_watcher_on_main(win.app_handle());
+    ensure_space_change_watcher_on_main();
+    healed
 }
 
 /// Verifies `"main"` lies on at least one connected `NSScreen`; if corrupted or stranded on a
@@ -447,130 +612,161 @@ pub fn ensure_on_screen(
     window: &WebviewWindow,
     order_front: bool,
 ) -> Option<(i32, i32, f64, f64)> {
+    if let Some(main_win) = cached_main_if_same(window) {
+        return run_on_main_sync(main_win.app_handle(), move |_| {
+            ensure_on_screen_on_main(main_win, order_front)
+        })
+        .flatten();
+    }
     let win = window.clone();
     run_on_main_sync(window.app_handle(), move |_| {
-        ensure_frontmost_app_watcher_on_main();
-        ensure_display_sleep_watcher_on_main(win.app_handle());
-        with_native_window(&win, |mtm, native| {
-            let cur = native.frame();
-            let screen_pairs = collect_screen_rect_pairs(mtm);
-            let (hx, hy, hw, hh) = crate::macos_clamp_frame_to_screens(
-                (cur.origin.x, cur.origin.y, cur.size.width, cur.size.height),
-                &screen_pairs,
-            );
-            let moved = (hx - cur.origin.x).abs() > 0.5 || (hy - cur.origin.y).abs() > 0.5;
-            if moved {
-                native.setFrame_display(
-                    NSRect::new(NSPoint::new(hx, hy), NSSize::new(hw, hh)),
-                    true,
-                );
-                crate::invalidate_macos_window_geom_cache();
-            }
-            if order_front {
-                native.orderFrontRegardless();
-            }
-            if moved {
-                let actual = native.frame();
-                let (px, py) = win
-                    .outer_position()
-                    .ok()
-                    .map(|p| (p.x, p.y))
-                    .unwrap_or((actual.origin.x.round() as i32, actual.origin.y.round() as i32));
-                Some((px, py, actual.origin.x, actual.origin.y))
-            } else {
-                None
-            }
-        })
-        .flatten()
+        ensure_on_screen_on_main(&win, order_front)
     })
     .flatten()
 }
 
-/// Synchronously configures `"main"` at startup on macOS: sets collectionBehavior/level without
-/// async races, restores pinned display / DPI-independent `mac_origin` / legacy `(x, y)` with
-/// automatic off-screen self-heal, and orders front when visible (#169, #104).
+#[allow(clippy::too_many_arguments)]
+fn setup_initial_window_on_main(
+    win: &WebviewWindow,
+    always_on_top: bool,
+    yield_on_fullscreen: bool,
+    should_show: bool,
+    display_id: Option<String>,
+    mac_origin: Option<(f64, f64)>,
+    legacy_pos: Option<(i32, i32)>,
+) -> Option<(i32, i32, f64, f64)> {
+    let persist = with_native_window(win, |mtm, native| {
+        // If `tauri.conf.json` created `"main"` already visible, atomically order it out
+        // before setting `collectionBehavior` / `level` / frame so macOS 26 Tahoe WindowServer
+        // registers the window fresh across all Spaces and fullscreen Spaces (#228).
+        if native.isVisible() {
+            native.orderOut(None);
+        }
+        apply_fullscreen_behavior_on_main(
+            win.app_handle(),
+            native,
+            always_on_top,
+            yield_on_fullscreen,
+        );
+        let size = native.frame().size;
+        let connected = displays(mtm);
+        let screen_pairs = collect_screen_rect_pairs(mtm);
+        let mut needs_persist = false;
+
+        if let Some(id) = display_id.as_deref() {
+            if let Some(display) = target_display(&connected, Some(id)) {
+                native.setFrame_display(bottom_right_frame(display.visible_frame, size), true);
+            }
+        } else if let Some((mx, my)) = mac_origin {
+            let (hx, hy, hw, hh) = crate::macos_clamp_frame_to_screens(
+                (mx, my, size.width, size.height),
+                &screen_pairs,
+            );
+            if (hx - mx).abs() > 0.5 || (hy - my).abs() > 0.5 {
+                needs_persist = true;
+            }
+            native.setFrame_display(
+                NSRect::new(NSPoint::new(hx, hy), NSSize::new(hw, hh)),
+                true,
+            );
+        } else if let Some((lx, ly)) = legacy_pos {
+            let _ = win.set_position(tauri::PhysicalPosition::new(lx, ly));
+            let cur = native.frame();
+            let (hx, hy, hw, hh) = crate::macos_clamp_frame_to_screens(
+                (cur.origin.x, cur.origin.y, cur.size.width, cur.size.height),
+                &screen_pairs,
+            );
+            if (hx - cur.origin.x).abs() > 0.5 || (hy - cur.origin.y).abs() > 0.5 {
+                native.setFrame_display(
+                    NSRect::new(NSPoint::new(hx, hy), NSSize::new(hw, hh)),
+                    true,
+                );
+            }
+            // Always migrate legacy PhysicalPosition into DPI-independent mac_origin_x/y.
+            needs_persist = true;
+        } else if let Some(display) = target_display(&connected, None) {
+            native.setFrame_display(bottom_right_frame(display.visible_frame, size), true);
+        }
+
+        if should_show {
+            native.orderFrontRegardless();
+        }
+        crate::invalidate_macos_window_geom_cache();
+
+        if needs_persist {
+            let actual = native.frame();
+            let (px, py) = win
+                .outer_position()
+                .ok()
+                .map(|p| (p.x, p.y))
+                .unwrap_or((actual.origin.x.round() as i32, actual.origin.y.round() as i32));
+            Some((px, py, actual.origin.x, actual.origin.y))
+        } else {
+            None
+        }
+    })
+    .flatten();
+
+    // Install workspace observers strictly AFTER collectionBehavior / orderFrontRegardless
+    // so `NSWorkspace::sharedWorkspace()` initialization never races initial window setup (#228).
+    ensure_frontmost_app_watcher_on_main();
+    ensure_display_sleep_watcher_on_main(win.app_handle());
+    ensure_space_change_watcher_on_main();
+    persist
+}
+
+/// Synchronously configures `"main"` at startup on macOS: registers the zero-clone window cache,
+/// bounces an already-visible startup window through `orderOut` before applying `collectionBehavior`
+/// / `level` / frame so macOS 26 Tahoe WindowServer registers Space & fullscreen affinity fresh,
+/// restores pinned display / DPI-independent `mac_origin` / legacy `(x, y)` with automatic
+/// off-screen self-heal, orders front when visible, and installs workspace watchers afterwards
+/// (#228, #169, #161, #104).
 pub fn setup_initial_window(
     window: &WebviewWindow,
     settings: &crate::config::AppSettings,
     should_show: bool,
 ) -> Option<(i32, i32, f64, f64)> {
-    let win = window.clone();
+    // Register `"main"` once at startup (single clone) so subsequent hot paths stay zero-clone.
+    register_main_window(window.clone());
+    set_pet_should_be_visible(should_show);
+
     let always_on_top = settings.always_on_top;
     let yield_on_fullscreen = settings.yield_on_fullscreen;
+    PET_ALWAYS_ON_TOP.store(always_on_top, Ordering::Release);
+    PET_YIELD_ON_FULLSCREEN.store(yield_on_fullscreen, Ordering::Release);
+
     let display_id = settings.display_id.clone();
     let mac_origin = settings.mac_origin_x.zip(settings.mac_origin_y);
     let legacy_pos = settings.x.zip(settings.y);
 
-    run_on_main_sync(window.app_handle(), move |_| {
-        ensure_frontmost_app_watcher_on_main();
-        ensure_display_sleep_watcher_on_main(win.app_handle());
-        with_native_window(&win, |mtm, native| {
-            apply_fullscreen_behavior_on_main(
-                win.app_handle(),
-                native,
+    if let Some(main_win) = cached_main_if_same(window) {
+        run_on_main_sync(main_win.app_handle(), move |_| {
+            setup_initial_window_on_main(
+                main_win,
                 always_on_top,
                 yield_on_fullscreen,
-            );
-            let size = native.frame().size;
-            let connected = displays(mtm);
-            let screen_pairs = collect_screen_rect_pairs(mtm);
-            let mut needs_persist = false;
-
-            if let Some(id) = display_id.as_deref() {
-                if let Some(display) = target_display(&connected, Some(id)) {
-                    native.setFrame_display(bottom_right_frame(display.visible_frame, size), true);
-                }
-            } else if let Some((mx, my)) = mac_origin {
-                let (hx, hy, hw, hh) = crate::macos_clamp_frame_to_screens(
-                    (mx, my, size.width, size.height),
-                    &screen_pairs,
-                );
-                if (hx - mx).abs() > 0.5 || (hy - my).abs() > 0.5 {
-                    needs_persist = true;
-                }
-                native.setFrame_display(
-                    NSRect::new(NSPoint::new(hx, hy), NSSize::new(hw, hh)),
-                    true,
-                );
-            } else if let Some((lx, ly)) = legacy_pos {
-                let _ = win.set_position(tauri::PhysicalPosition::new(lx, ly));
-                let cur = native.frame();
-                let (hx, hy, hw, hh) = crate::macos_clamp_frame_to_screens(
-                    (cur.origin.x, cur.origin.y, cur.size.width, cur.size.height),
-                    &screen_pairs,
-                );
-                if (hx - cur.origin.x).abs() > 0.5 || (hy - cur.origin.y).abs() > 0.5 {
-                    native.setFrame_display(
-                        NSRect::new(NSPoint::new(hx, hy), NSSize::new(hw, hh)),
-                        true,
-                    );
-                }
-                // Always migrate legacy PhysicalPosition into DPI-independent mac_origin_x/y.
-                needs_persist = true;
-            } else if let Some(display) = target_display(&connected, None) {
-                native.setFrame_display(bottom_right_frame(display.visible_frame, size), true);
-            }
-
-            if should_show {
-                native.orderFrontRegardless();
-            }
-            crate::invalidate_macos_window_geom_cache();
-
-            if needs_persist {
-                let actual = native.frame();
-                let (px, py) = win
-                    .outer_position()
-                    .ok()
-                    .map(|p| (p.x, p.y))
-                    .unwrap_or((actual.origin.x.round() as i32, actual.origin.y.round() as i32));
-                Some((px, py, actual.origin.x, actual.origin.y))
-            } else {
-                None
-            }
+                should_show,
+                display_id,
+                mac_origin,
+                legacy_pos,
+            )
         })
         .flatten()
-    })
-    .flatten()
+    } else {
+        let win = window.clone();
+        run_on_main_sync(window.app_handle(), move |_| {
+            setup_initial_window_on_main(
+                &win,
+                always_on_top,
+                yield_on_fullscreen,
+                should_show,
+                display_id,
+                mac_origin,
+                legacy_pos,
+            )
+        })
+        .flatten()
+    }
 }
 
 pub fn resize_pinned(window: &WebviewWindow, width: f64, height: f64) {
@@ -607,37 +803,29 @@ fn apply_fullscreen_behavior_on_main(
     always_on_top: bool,
     yield_on_fullscreen: bool,
 ) {
+    PET_ALWAYS_ON_TOP.store(always_on_top, Ordering::Release);
+    PET_YIELD_ON_FULLSCREEN.store(yield_on_fullscreen, Ordering::Release);
     if !always_on_top {
         // Clear any lingering Remote Desktop / fullscreen-game yield flag when always-on-top is
         // disabled so re-enabling always-on-top later never stays stuck at NSNormalWindowLevel.
         YIELDED_BELOW_RDP.store(false, Ordering::Release);
     }
-    let mut behavior = native.collectionBehavior();
-    behavior.remove(Behavior::MoveToActiveSpace | Behavior::Managed | Behavior::Transient);
-    behavior.insert(Behavior::CanJoinAllSpaces | Behavior::Stationary);
-    behavior.remove(
-        Behavior::FullScreenPrimary | Behavior::FullScreenAuxiliary | Behavior::FullScreenNone,
+    // Accessory apps can otherwise hide windows on deactivation; keep the desktop pet visible (#228).
+    native.setHidesOnDeactivate(false);
+
+    let next_bits = crate::apply_macos_collection_behavior_bits(
+        native.collectionBehavior().bits(),
+        always_on_top,
+        yield_on_fullscreen,
+        objc2::available!(macos = 13.0),
     );
-
-    if yield_on_fullscreen {
-        if objc2::available!(macos = 13.0) {
-            behavior.remove(
-                Behavior::Primary | Behavior::Auxiliary | Behavior::CanJoinAllApplications,
-            );
-        }
-        behavior.insert(Behavior::FullScreenNone);
-    } else if objc2::available!(macos = 13.0) {
-        behavior.remove(Behavior::Primary | Behavior::Auxiliary);
-        behavior.insert(Behavior::CanJoinAllApplications);
-    } else {
-        behavior.insert(Behavior::FullScreenAuxiliary);
-    }
-
-    native.setCollectionBehavior(behavior);
+    native.setCollectionBehavior(Behavior::from_bits_retain(next_bits));
     apply_main_window_level_on_main(app, native, always_on_top, None);
 }
 
 pub fn configure_fullscreen(window: &WebviewWindow, always_on_top: bool, yield_on_fullscreen: bool) {
+    PET_ALWAYS_ON_TOP.store(always_on_top, Ordering::Release);
+    PET_YIELD_ON_FULLSCREEN.store(yield_on_fullscreen, Ordering::Release);
     if MainThreadMarker::new().is_some() {
         let _ = with_native_window(window, |_, native| {
             apply_fullscreen_behavior_on_main(
@@ -649,11 +837,24 @@ pub fn configure_fullscreen(window: &WebviewWindow, always_on_top: bool, yield_o
         });
         return;
     }
-    let window = window.clone();
-    let _ = window.clone().run_on_main_thread(move || {
-        let _ = with_native_window(&window, |_, native| {
+    if let Some(main_win) = cached_main_if_same(window) {
+        let _ = main_win.run_on_main_thread(move || {
+            let _ = with_native_window(main_win, |_, native| {
+                apply_fullscreen_behavior_on_main(
+                    main_win.app_handle(),
+                    native,
+                    always_on_top,
+                    yield_on_fullscreen,
+                );
+            });
+        });
+        return;
+    }
+    let win_clone = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let _ = with_native_window(&win_clone, |_, native| {
             apply_fullscreen_behavior_on_main(
-                window.app_handle(),
+                win_clone.app_handle(),
                 native,
                 always_on_top,
                 yield_on_fullscreen,
@@ -716,14 +917,15 @@ pub fn ensure_display_sleep_watcher_on_main(app: &AppHandle) {
     if DISPLAY_SLEEP_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let app_screens_sleep = app.clone();
-    let app_system_sleep = app.clone();
-    let app_session_resign = app.clone();
-    let app_screens_wake = app.clone();
-    let app_system_wake = app.clone();
-    let app_session_active = app.clone();
-    let app_screen_lock = app.clone();
-    let app_screen_unlock = app.clone();
+    let shared_app = std::sync::Arc::new(app.clone());
+    let app_screens_sleep = std::sync::Arc::clone(&shared_app);
+    let app_system_sleep = std::sync::Arc::clone(&shared_app);
+    let app_session_resign = std::sync::Arc::clone(&shared_app);
+    let app_screens_wake = std::sync::Arc::clone(&shared_app);
+    let app_system_wake = std::sync::Arc::clone(&shared_app);
+    let app_session_active = std::sync::Arc::clone(&shared_app);
+    let app_screen_lock = std::sync::Arc::clone(&shared_app);
+    let app_screen_unlock = shared_app;
     objc2::rc::autoreleasepool(|_| {
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
         let screens_sleep = NSString::from_str("NSWorkspaceScreensDidSleepNotification");
@@ -812,6 +1014,72 @@ pub fn ensure_display_sleep_watcher_on_main(app: &AppHandle) {
                     );
                 }
             }
+        }
+    });
+}
+
+/// Observes `NSWorkspaceActiveSpaceDidChangeNotification` on the main queue and self-heals
+/// macOS 26 Tahoe WindowServer regressions where `"main"` loses Space/fullscreen affinity
+/// despite `CanJoinAllSpaces | Stationary | FullScreenAuxiliary | CanJoinAllApplications` (#228).
+pub fn ensure_space_change_watcher_on_main() {
+    if SPACE_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let space_changed = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
+        let on_space_change = RcBlock::new(move |_: NonNull<NSNotification>| {
+            objc2::rc::autoreleasepool(|_| {
+                if !PET_SHOULD_BE_VISIBLE.load(Ordering::Acquire) || is_display_sleeping() {
+                    return;
+                }
+                let on_top = PET_ALWAYS_ON_TOP.load(Ordering::Acquire);
+                let yield_fs = PET_YIELD_ON_FULLSCREEN.load(Ordering::Acquire);
+                if !on_top || yield_fs {
+                    return;
+                }
+                let Some(main_win) = MAIN_WEBVIEW_WINDOW.get() else {
+                    return;
+                };
+                let app = main_win.app_handle();
+                {
+                    let state = app.state::<AppState>();
+                    if state.paused_guard.load(Ordering::Acquire)
+                        || state.dragging.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                }
+                let _ = with_native_window(main_win, |_, native| {
+                    if native.isOnActiveSpace() {
+                        return;
+                    }
+                    apply_fullscreen_behavior_on_main(app, native, on_top, yield_fs);
+                    native.orderFrontRegardless();
+                    if !native.isOnActiveSpace() {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let prev_ms = LAST_SPACE_BOUNCE_MS.load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(prev_ms) >= 1_000 {
+                            LAST_SPACE_BOUNCE_MS.store(now_ms, Ordering::Relaxed);
+                            native.orderOut(None);
+                            apply_fullscreen_behavior_on_main(app, native, on_top, yield_fs);
+                            native.orderFrontRegardless();
+                        }
+                    }
+                });
+            });
+        });
+        // NSWorkspace's notification center retains this observer for the app's lifetime.
+        unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*space_changed),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_space_change,
+            );
         }
     });
 }
@@ -935,22 +1203,33 @@ pub fn cached_frontmost_app() -> MacFrontmostApp {
         .unwrap_or_default()
 }
 
+fn read_main_window_geom_on_main(win: &WebviewWindow) -> Option<(bool, f64, i32, i32, u32, u32)> {
+    let visible = win.is_visible().unwrap_or(false);
+    if !visible {
+        return Some((false, 1.0, 0, 0, 1, 1));
+    }
+    let sf = win.scale_factor().unwrap_or(1.0);
+    let pos = win.outer_position().ok()?;
+    let size = win.outer_size().ok()?;
+    Some((true, sf, pos.x, pos.y, size.width, size.height))
+}
+
 /// Queries `(visible, scale_factor, outer_x, outer_y, outer_w, outer_h)` in a single main-thread
 /// hop wrapped in an `autoreleasepool` so background loops never issue 4 separate cross-thread
-/// Tauri window round-trips or leak autoreleased AppKit objects (#161).
+/// Tauri window round-trips, leak autoreleased AppKit objects, or clone `tao::Proxy` (#161).
 pub fn query_main_window_geom(window: &WebviewWindow) -> Option<(bool, f64, i32, i32, u32, u32)> {
-    let win = window.clone();
-    run_on_main_sync(window.app_handle(), move |_| {
-        let visible = win.is_visible().unwrap_or(false);
-        if !visible {
-            return Some((false, 1.0, 0, 0, 1, 1));
-        }
-        let sf = win.scale_factor().unwrap_or(1.0);
-        let pos = win.outer_position().ok()?;
-        let size = win.outer_size().ok()?;
-        Some((true, sf, pos.x, pos.y, size.width, size.height))
-    })
-    .flatten()
+    if let Some(main_win) = cached_main_if_same(window) {
+        run_on_main_sync(main_win.app_handle(), move |_| {
+            read_main_window_geom_on_main(main_win)
+        })
+        .flatten()
+    } else {
+        let win = window.clone();
+        run_on_main_sync(window.app_handle(), move |_| {
+            read_main_window_geom_on_main(&win)
+        })
+        .flatten()
+    }
 }
 
 /// Checks whether the frontmost macOS application is a Remote Desktop / screen-sharing client
@@ -1320,23 +1599,29 @@ pub fn trim_idle_memory(app: &AppHandle, force: bool) {
     });
 }
 
+fn sync_rdp_yield_level_on_main(win: &WebviewWindow) {
+    let app = win.app_handle();
+    let always_on_top = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| s.always_on_top)
+        .unwrap_or(true);
+    let _ = with_native_window(win, |_, native| {
+        apply_main_window_level_on_main(app, native, always_on_top, None);
+    });
+}
+
 /// Smoothly yields KuroCat from `NSStatusWindowLevel` down to `NSNormalWindowLevel` while a
 /// Remote Desktop app is active, then restores the appropriate level when switching away (#40, #168).
 pub fn set_yielded_below_remote_desktop(window: &WebviewWindow, yielded: bool) {
     YIELDED_BELOW_RDP.store(yielded, Ordering::Release);
-    let window = window.clone();
-    let _ = window.clone().run_on_main_thread(move || {
-        let app = window.app_handle();
-        let always_on_top = app
-            .state::<AppState>()
-            .settings
-            .lock()
-            .map(|s| s.always_on_top)
-            .unwrap_or(true);
-        let _ = with_native_window(&window, |_, native| {
-            apply_main_window_level_on_main(app, native, always_on_top, None);
-        });
-    });
+    if let Some(main_win) = cached_main_if_same(window) {
+        let _ = main_win.run_on_main_thread(move || sync_rdp_yield_level_on_main(main_win));
+        return;
+    }
+    let win_clone = window.clone();
+    let _ = window.run_on_main_thread(move || sync_rdp_yield_level_on_main(&win_clone));
 }
 
 static DISPLAY_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -1425,19 +1710,23 @@ pub fn restore_pinned_position(app: &AppHandle) {
         let paused = state.paused_guard.load(Ordering::Relaxed);
         (s.display_id.clone(), !crate::should_hide_desktop_pet(&s) && !paused)
     };
-    let Some(window) = app.get_webview_window("main") else {
-        return;
+    let apply = |window: &WebviewWindow| {
+        if let Some(id) = preferred.as_deref() {
+            place(window, Some(id));
+        } else if let Some((px, py, mx, my)) = ensure_on_screen(window, should_show) {
+            let state = app.state::<AppState>();
+            let mut s = state.settings.lock().unwrap();
+            s.x = Some(px);
+            s.y = Some(py);
+            s.mac_origin_x = Some(mx);
+            s.mac_origin_y = Some(my);
+            save_settings(&s);
+        }
     };
-    if let Some(id) = preferred.as_deref() {
-        place(&window, Some(id));
-    } else if let Some((px, py, mx, my)) = ensure_on_screen(&window, should_show) {
-        let state = app.state::<AppState>();
-        let mut s = state.settings.lock().unwrap();
-        s.x = Some(px);
-        s.y = Some(py);
-        s.mac_origin_x = Some(mx);
-        s.mac_origin_y = Some(my);
-        save_settings(&s);
+    if let Some(window) = MAIN_WEBVIEW_WINDOW.get() {
+        apply(window);
+    } else if let Some(window) = app.get_webview_window("main") {
+        apply(&window);
     }
 }
 
@@ -1471,8 +1760,13 @@ fn selector_state_on_main(app: &AppHandle, mtm: MainThreadMarker) -> crate::Disp
 }
 
 pub fn selector_state(app: &AppHandle) -> crate::DisplaySelectorState {
-    let handle = app.clone();
-    run_on_main_sync(app, move |mtm| selector_state_on_main(&handle, mtm)).unwrap_or_else(|| {
+    let res = if let Some(main_win) = MAIN_WEBVIEW_WINDOW.get() {
+        run_on_main_sync(app, move |mtm| selector_state_on_main(main_win.app_handle(), mtm))
+    } else {
+        let handle = app.clone();
+        run_on_main_sync(app, move |mtm| selector_state_on_main(&handle, mtm))
+    };
+    res.unwrap_or_else(|| {
         let preferred = app
             .state::<AppState>()
             .settings
@@ -1489,17 +1783,23 @@ pub fn selector_state(app: &AppHandle) -> crate::DisplaySelectorState {
 }
 
 fn apply_display_selection_on_main(app: &AppHandle, preferred: Option<String>) {
-    let Some(window) = app.get_webview_window("main") else {
+    let owned_fallback;
+    let window: &WebviewWindow = if let Some(cached) = MAIN_WEBVIEW_WINDOW.get() {
+        cached
+    } else if let Some(found) = app.get_webview_window("main") {
+        owned_fallback = found;
+        &owned_fallback
+    } else {
         return;
     };
     if let Some(id) = preferred.as_deref() {
         crate::handover_stage::cancel(app);
-        if !place(&window, Some(id)) {
+        if !place(window, Some(id)) {
             return;
         }
     }
     let position = window.outer_position().ok();
-    let logical_origin = current_logical_origin(&window);
+    let logical_origin = current_logical_origin(window);
     let state = app.state::<AppState>();
     let updated = {
         let mut settings = state.settings.lock().unwrap();
@@ -1520,12 +1820,20 @@ fn apply_display_selection_on_main(app: &AppHandle, preferred: Option<String>) {
 }
 
 pub fn select_display(app: &AppHandle, preferred: Option<String>) -> crate::DisplaySelectorState {
-    let handle = app.clone();
-    run_on_main_sync(app, move |mtm| {
-        apply_display_selection_on_main(&handle, preferred);
-        selector_state_on_main(&handle, mtm)
-    })
-    .unwrap_or_else(|| {
+    let res = if let Some(main_win) = MAIN_WEBVIEW_WINDOW.get() {
+        run_on_main_sync(app, move |mtm| {
+            let handle = main_win.app_handle();
+            apply_display_selection_on_main(handle, preferred);
+            selector_state_on_main(handle, mtm)
+        })
+    } else {
+        let handle = app.clone();
+        run_on_main_sync(app, move |mtm| {
+            apply_display_selection_on_main(&handle, preferred);
+            selector_state_on_main(&handle, mtm)
+        })
+    };
+    res.unwrap_or_else(|| {
         let current = app
             .state::<AppState>()
             .settings
@@ -1551,19 +1859,13 @@ pub fn handle_display_menu(app: &AppHandle, item_id: &str) {
 }
 
 fn configure_menu_native_window(native: &NSWindow) {
-    let mut behavior = native.collectionBehavior();
-    behavior.remove(Behavior::MoveToActiveSpace | Behavior::Managed | Behavior::Transient);
-    behavior.insert(Behavior::CanJoinAllSpaces | Behavior::Stationary);
-    behavior.remove(
-        Behavior::FullScreenPrimary | Behavior::FullScreenAuxiliary | Behavior::FullScreenNone,
+    let next_bits = crate::apply_macos_collection_behavior_bits(
+        native.collectionBehavior().bits(),
+        true,
+        false,
+        objc2::available!(macos = 13.0),
     );
-    if objc2::available!(macos = 13.0) {
-        behavior.remove(Behavior::Primary | Behavior::Auxiliary);
-        behavior.insert(Behavior::CanJoinAllApplications);
-    } else {
-        behavior.insert(Behavior::FullScreenAuxiliary);
-    }
-    native.setCollectionBehavior(behavior);
+    native.setCollectionBehavior(Behavior::from_bits_retain(next_bits));
     // `NSModalPanelWindowLevel` (8): strictly above normal apps (0) and `"main"` while menu is
     // open (`NSFloatingWindowLevel` = 3), yet strictly below macOS built-in SCIM IME candidates
     // (~20), menu bar (24), third-party IMK IMEs (25), and native `<select>` popups (101) (#168).
@@ -1571,7 +1873,7 @@ fn configure_menu_native_window(native: &NSWindow) {
 }
 
 fn activate_menu_native(app: &AppHandle, mtm: MainThreadMarker, native: &NSWindow) {
-    sync_main_level_on_main(app, true);
+    sync_main_level_on_main(app, Some(true));
     configure_menu_native_window(native);
     #[allow(deprecated)]
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
@@ -1616,10 +1918,10 @@ pub fn present_menu_window(
     window: &WebviewWindow,
     tray_anchor_pt: Option<(i32, i32)>,
 ) {
-    let app = app.clone();
-    let window = window.clone();
-    let _ = window.clone().run_on_main_thread(move || {
-        let _ = with_native_window(&window, |mtm, native| {
+    let win_clone = window.clone();
+    let _ = app.run_on_main_thread(move || {
+        let app = win_clone.app_handle();
+        let _ = with_native_window(&win_clone, |mtm, native| {
             configure_menu_native_window(native);
             if let Some((ax, ay)) = tray_anchor_pt {
                 if let Some((frame, vis, _sf)) =
@@ -1651,18 +1953,23 @@ pub fn present_menu_window(
                     );
                 }
             }
-            activate_menu_native(&app, mtm, native);
-            *app.state::<AppState>().menu_opened_at.lock().unwrap() = std::time::Instant::now();
+            activate_menu_native(app, mtm, native);
+            let state = app.state::<AppState>();
+            if win_clone.label() == "wardrobe" {
+                *state.wardrobe_opened_at.lock().unwrap() = std::time::Instant::now();
+            } else {
+                *state.menu_opened_at.lock().unwrap() = std::time::Instant::now();
+            }
         });
     });
 }
 
 pub fn activate_menu_window(window: &WebviewWindow) {
-    let window = window.clone();
-    let _ = window.clone().run_on_main_thread(move || {
-        let app = window.app_handle().clone();
-        let _ = with_native_window(&window, |mtm, native| {
-            activate_menu_native(&app, mtm, native);
+    let win_clone = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let app = win_clone.app_handle();
+        let _ = with_native_window(&win_clone, |mtm, native| {
+            activate_menu_native(app, mtm, native);
         });
     });
 }
@@ -1762,8 +2069,14 @@ pub fn clamp_drag_origin(
 }
 
 fn query_drag_snapshot_on_main(app: &AppHandle) -> Option<DragSnapshot> {
-    let window = app.get_webview_window("main")?;
-    with_native_window(&window, |mtm, native| {
+    let owned_fallback;
+    let window: &WebviewWindow = if let Some(cached) = MAIN_WEBVIEW_WINDOW.get() {
+        cached
+    } else {
+        owned_fallback = app.get_webview_window("main")?;
+        &owned_fallback
+    };
+    with_native_window(window, |mtm, native| {
         let frame = native.frame();
         let screens: Vec<ScreenRects> = NSScreen::screens(mtm)
             .iter()
@@ -1818,13 +2131,17 @@ pub fn drag_snapshot(app: &AppHandle) -> Option<DragSnapshot> {
         return query_drag_snapshot_on_main(app);
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let handle = app.clone();
-    if app
-        .run_on_main_thread(move || {
+    let sent = if let Some(main_win) = MAIN_WEBVIEW_WINDOW.get() {
+        app.run_on_main_thread(move || {
+            let _ = tx.send(query_drag_snapshot_on_main(main_win.app_handle()));
+        })
+    } else {
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
             let _ = tx.send(query_drag_snapshot_on_main(&handle));
         })
-        .is_err()
-    {
+    };
+    if sent.is_err() {
         return None;
     }
     rx.recv_timeout(std::time::Duration::from_millis(250))
@@ -1837,12 +2154,26 @@ pub fn set_window_origin(app: &AppHandle, x: f64, y: f64) {
         return;
     }
     if MainThreadMarker::new().is_some() {
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = MAIN_WEBVIEW_WINDOW.get() {
+            let _ = with_native_window(window, |_, native| {
+                native.setFrameOrigin(NSPoint::new(x, y));
+                crate::invalidate_macos_window_geom_cache();
+            });
+        } else if let Some(window) = app.get_webview_window("main") {
             let _ = with_native_window(&window, |_, native| {
                 native.setFrameOrigin(NSPoint::new(x, y));
                 crate::invalidate_macos_window_geom_cache();
             });
         }
+        return;
+    }
+    if let Some(window) = MAIN_WEBVIEW_WINDOW.get() {
+        let _ = app.run_on_main_thread(move || {
+            let _ = with_native_window(window, |_, native| {
+                native.setFrameOrigin(NSPoint::new(x, y));
+                crate::invalidate_macos_window_geom_cache();
+            });
+        });
         return;
     }
     let handle = app.clone();

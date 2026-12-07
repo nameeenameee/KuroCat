@@ -73,13 +73,17 @@ pub fn build_tray_items(s: &AppSettings, paused: bool) -> Vec<TrayItemSpec> {
     items.push(TrayItemSpec::item(
         "feed_treat",
         t(lang, "tray.feed_treat"),
-        s.cat_breed != "dafeiyu",
+        !crate::cats::is_non_cat_breed(&s.cat_breed),
     ));
     items.push(TrayItemSpec::separator());
 
     // Breeds submenu
     items.push(TrayItemSpec::submenu_start(t(lang, "tray.breed_menu")));
+    let hide_naiwa = s.render_mode == "2d";
     for cat in all_cats() {
+        if hide_naiwa && cat.id == "naiwa" {
+            continue;
+        }
         items.push(TrayItemSpec::check(
             format!("breed:{}", cat.id),
             format_tray_breed_label(lang, &cat),
@@ -591,6 +595,9 @@ pub fn handle_tray_action(app: &AppHandle, id: &str) {
             let mut changed = true;
             if let Some(breed) = id.strip_prefix("breed:") {
                 patch.cat_breed = breed.to_string();
+                if breed == "naiwa" && patch.render_mode == "2d" {
+                    patch.render_mode = "3d".to_string();
+                }
             } else if let Some(pct_s) = id.strip_prefix("scale:") {
                 if let Ok(pct) = pct_s.parse::<f64>() {
                     patch.scale = (pct / 100.0).clamp(0.20, 1.50);

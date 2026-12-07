@@ -9,12 +9,14 @@ export interface CatSpot {
   opacity?: number;
 }
 
-export type CatPattern = 'solid' | 'bicolor' | 'tuxedo' | 'tabby' | 'calico' | 'siamese';
-export type CatFaceShape = 'round' | 'square' | 'wide' | 'fox' | 'oval';
-export type CatEarShape = 'cat' | 'round' | 'tall' | 'small' | 'wide' | 'folded' | 'floppy';
+export type CatPattern = 'solid' | 'bicolor' | 'tuxedo' | 'tabby' | 'calico' | 'siamese' | 'shaded';
+export type CatFaceShape = 'round' | 'square' | 'wide' | 'fox' | 'oval' | 'yuumi';
+export type CatTailStyle = 'classic' | 'plume';
+export type CatEyeCatchlightStyle = 'none' | 'single' | 'double' | 'star';
+export type CatEarShape = 'cat' | 'round' | 'tall' | 'small' | 'wide' | 'folded' | 'floppy' | 'none';
 export type CatPupilShape = 'oval' | 'round' | 'slit' | 'dot' | 'star';
 export type CatNoseShape = 'cat' | 'round' | 'wide' | 'small' | 'none';
-export type CatMouthShape = 'w' | 'smile' | 'flat' | 'open' | 'blep' | 'none';
+export type CatMouthShape = 'w' | 'smile' | 'flat' | 'blep' | 'none';
 export type CatEyebrowStyle = 'none' | 'soft' | 'thick' | 'angry' | 'worried';
 
 export interface CatContourResolved {
@@ -89,11 +91,16 @@ export interface CatSkinConfig {
   tailTipColor?: string;
   tailFluffy?: boolean;
   tailStripes?: boolean;
+  tailGradient?: boolean;
+  tailHidden?: boolean;
+  tailStyle?: CatTailStyle;
 
   eyeColorTop: string;
   eyeColorBottom?: string;
   pupilColor?: string;
   eyeCatchlight?: boolean;
+  eyeCatchlightStyle?: CatEyeCatchlightStyle;
+  eyeEyeliner?: boolean;
   eyeRimColor?: string;
   squintColor?: string;
   squintGlowColor?: string;
@@ -176,12 +183,18 @@ export interface ResolvedSkin {
   tailTipColor: string;
   tailFluffy: boolean;
   tailStripes: boolean;
+  tailGradient: boolean;
+  tailCalicoBands: boolean;
+  tailHidden: boolean;
+  tailStyle: CatTailStyle;
   eyeColorTop: string;
   eyeColorBottom: string;
   rightEyeColorTop: string;
   rightEyeColorBottom: string;
   pupilColor: string;
   eyeCatchlight: boolean;
+  eyeCatchlightStyle: CatEyeCatchlightStyle;
+  eyeEyeliner: boolean;
   eyeRimColor: string | null;
   squintColor: string;
   squintGlowColor: string | null;
@@ -207,7 +220,7 @@ function clampNum(v: number, lo: number, hi: number): number {
 export function resolveCatContour(raw?: Partial<CatSkinConfig> | null): CatContourResolved {
   const fsRaw = (raw?.faceShape || 'round').toLowerCase();
   const faceShape: CatFaceShape =
-    fsRaw === 'square' || fsRaw === 'wide' || fsRaw === 'fox' || fsRaw === 'oval'
+    fsRaw === 'square' || fsRaw === 'wide' || fsRaw === 'fox' || fsRaw === 'oval' || fsRaw === 'yuumi'
       ? fsRaw
       : 'round';
 
@@ -218,13 +231,14 @@ export function resolveCatContour(raw?: Partial<CatSkinConfig> | null): CatConto
     esRaw === 'small' ||
     esRaw === 'wide' ||
     esRaw === 'folded' ||
-    esRaw === 'floppy'
+    esRaw === 'floppy' ||
+    esRaw === 'none'
       ? esRaw
       : 'cat';
 
   const psRaw = (raw?.pupilShape || 'oval').toLowerCase();
   const pupilShape: CatPupilShape =
-    psRaw === 'round' || psRaw === 'slit' || psRaw === 'dot' || psRaw === 'star'
+    psRaw === 'round' || psRaw === 'slit' || psRaw === 'dot'
       ? psRaw
       : 'oval';
 
@@ -236,7 +250,7 @@ export function resolveCatContour(raw?: Partial<CatSkinConfig> | null): CatConto
 
   const msRaw = (raw?.mouthShape || 'w').toLowerCase();
   const mouthShape: CatMouthShape =
-    msRaw === 'smile' || msRaw === 'flat' || msRaw === 'open' || msRaw === 'blep' || msRaw === 'none'
+    msRaw === 'smile' || msRaw === 'flat' || msRaw === 'blep' || msRaw === 'none'
       ? msRaw
       : 'w';
 
@@ -250,18 +264,15 @@ export function resolveCatContour(raw?: Partial<CatSkinConfig> | null): CatConto
     typeof val === 'number' && Number.isFinite(val) ? clampNum(val, lo, hi) : fallback;
 
   const defaultHeadWidth =
-    faceShape === 'square'
-      ? 1.14
-      : faceShape === 'wide'
-        ? 1.12
-        : faceShape === 'fox'
-          ? 0.98
-          : faceShape === 'oval'
-            ? 0.93
-            : 1.0;
+    faceShape === 'yuumi'
+      ? 1.01
+      : faceShape === 'fox'
+        ? 0.98
+        : faceShape === 'oval'
+          ? 0.93
+          : 1.0;
 
-  const defaultJawSquareness =
-    faceShape === 'square' ? 0.88 : faceShape === 'wide' ? 0.36 : 0.0;
+  const defaultJawSquareness = 0.0;
 
   return {
     faceShape,
@@ -308,6 +319,23 @@ export function isLightColor(hex: string): boolean {
   return parseHexLuminance(hex) > 0.48;
 }
 
+export function resolveEyeCatchlightStyle(
+  raw?: Partial<CatSkinConfig> | null,
+  darkBase?: boolean,
+): CatEyeCatchlightStyle {
+  const style = raw?.eyeCatchlightStyle;
+  if (style === 'none' || style === 'single' || style === 'double' || style === 'star') {
+    return style;
+  }
+  if (typeof raw?.pupilShape === 'string' && (raw.pupilShape as string).toLowerCase() === 'star') {
+    return 'star';
+  }
+  if (raw?.eyeCatchlight === false) return 'none';
+  if (raw?.eyeCatchlight === true) return 'double';
+  const isDark = darkBase ?? (raw?.furColor ? !isLightColor(raw.furColor) : false);
+  return isDark ? 'none' : 'double';
+}
+
 export function resolveCustomSkin(raw: CatSkinConfig): ResolvedSkin {
   const fur = raw.furColor || '#f2a452';
   const darkBase = !isLightColor(fur);
@@ -317,34 +345,66 @@ export function resolveCustomSkin(raw: CatSkinConfig): ResolvedSkin {
   const pawColor = raw.pawColor || (pattern === 'tuxedo' ? '#faf9f5' : fur);
   const armColor = raw.armColor || fur;
   const pawIsLight = isLightColor(pawColor);
+  const eyeCatchlightStyle = resolveEyeCatchlightStyle(raw, darkBase);
+  const eyeCatchlight = eyeCatchlightStyle !== 'none';
+  const calicoOrange = raw.maskColor || '#ea9446';
+  const calicoDark = raw.calicoPatchColor || '#3a3533';
+  const rawTail = raw.tailColor?.trim().toLowerCase() || '';
+  const rawTailTip = raw.tailTipColor?.trim().toLowerCase() || '';
+  const tailStripes = raw.tailStripes !== undefined ? Boolean(raw.tailStripes) : pattern === 'tabby';
+  const tailGradient =
+    raw.tailGradient !== undefined
+      ? Boolean(raw.tailGradient)
+      : pattern === 'bicolor' || pattern === 'siamese';
+  const tailCalicoBands =
+    pattern === 'calico' &&
+    !tailStripes &&
+    !tailGradient &&
+    ((!rawTail && !rawTailTip) ||
+      (rawTail === calicoDark.toLowerCase() && (!rawTailTip || rawTailTip === calicoOrange.toLowerCase())) ||
+      (rawTail === '#3c3634' && rawTailTip === '#ea9446'));
+
+  const resolvedStripeColor = raw.stripeColor || (pattern === 'tabby' ? '#9e5318' : null);
+  const resolvedTailColor =
+    raw.tailColor || (pattern === 'calico' ? calicoDark : raw.earOuterColor || raw.maskColor || fur);
+  const resolvedTailTipColor =
+    raw.tailTipColor ||
+    (tailStripes
+      ? resolvedStripeColor || (isLightColor(resolvedTailColor) ? '#8f5220' : '#4a4e5c')
+      : pattern === 'calico'
+        ? calicoDark
+        : raw.earTipColor || resolvedTailColor);
 
   return {
     id: raw.id,
     name: raw.name || raw.id,
     isDarkBase: darkBase,
     furColor: fur,
-    furSecondaryColor: raw.furSecondaryColor || fur,
+    furSecondaryColor: pattern === 'bicolor' ? fur : raw.furSecondaryColor || fur,
     outlineColor,
     legLineColor:
       raw.legLineColor || (darkBase ? 'rgba(214, 218, 224, 0.62)' : 'rgba(82, 72, 64, 0.62)'),
     pattern,
-    maskColor: raw.maskColor || (pattern === 'siamese' ? '#4a382c' : pattern === 'bicolor' ? '#9e8e7f' : null),
-    foreheadBridgeColor: raw.foreheadBridgeColor || null,
-    flankColor: raw.flankColor || null,
+    maskColor: raw.maskColor || (pattern === 'siamese' ? '#4a382c' : pattern === 'bicolor' ? '#9a897d' : null),
+    foreheadBridgeColor: pattern === 'bicolor' ? null : raw.foreheadBridgeColor || null,
+    flankColor: pattern === 'bicolor' ? null : raw.flankColor || null,
     bellyBibColor:
-      raw.bellyBibColor || (pattern === 'tuxedo' ? '#faf9f5' : null),
-    stripeColor:
-      raw.stripeColor || (pattern === 'tabby' ? '#9e5318' : null),
+      pattern === 'bicolor' ? null : raw.bellyBibColor || (pattern === 'tuxedo' ? '#faf9f5' : null),
+    stripeColor: resolvedStripeColor,
     calicoPatchColor:
       raw.calicoPatchColor || (pattern === 'calico' ? '#3a3533' : null),
     earOuterColor: raw.earOuterColor || raw.maskColor || fur,
     earTipColor: raw.earTipColor || null,
     earInnerColor: raw.earInnerColor || (darkBase ? null : '#efc4c8'),
     earTuftColor: raw.earTuftColor || null,
-    tailColor: raw.tailColor || raw.earOuterColor || raw.maskColor || fur,
-    tailTipColor: raw.tailTipColor || raw.earTipColor || raw.tailColor || fur,
+    tailColor: resolvedTailColor,
+    tailTipColor: resolvedTailTipColor,
     tailFluffy: Boolean(raw.tailFluffy),
-    tailStripes: Boolean(raw.tailStripes || pattern === 'tabby'),
+    tailStripes,
+    tailGradient,
+    tailCalicoBands,
+    tailHidden: Boolean(raw.tailHidden),
+    tailStyle: raw.tailStyle === 'plume' ? 'plume' : 'classic',
     eyeColorTop: raw.eyeColorTop || '#5a94d6',
     eyeColorBottom: raw.eyeColorBottom || raw.eyeColorTop || '#a3d2f2',
     rightEyeColorTop: raw.rightEyeColorTop || raw.eyeColorTop || '#5a94d6',
@@ -355,7 +415,9 @@ export function resolveCustomSkin(raw: CatSkinConfig): ResolvedSkin {
       raw.eyeColorTop ||
       '#a3d2f2',
     pupilColor: raw.pupilColor || '#10141e',
-    eyeCatchlight: raw.eyeCatchlight ?? !darkBase,
+    eyeCatchlight,
+    eyeCatchlightStyle,
+    eyeEyeliner: Boolean(raw.eyeEyeliner),
     eyeRimColor: raw.eyeRimColor || (darkBase ? null : 'rgba(42, 46, 58, 0.78)'),
     squintColor: raw.squintColor || (darkBase ? raw.eyeColorTop || '#d4f044' : '#2c2928'),
     squintGlowColor: raw.squintGlowColor || null,
@@ -382,6 +444,31 @@ export function resolveCustomSkin(raw: CatSkinConfig): ResolvedSkin {
   };
 }
 
+export function isNonCatBreedId(id: string | null | undefined): boolean {
+  return id === 'dafeiyu' || id === 'naiwa';
+}
+
+export type PlazaAccessorySlotId = 'headTop' | 'face' | 'neck' | 'headset';
+
+/**
+ * Returns whether a given breed supports wearing a Plaza accessory slot.
+ * - Standard cats support all 4 slots (headTop, face, neck, headset).
+ * - Naiwa ("奶蛙", 3D frog) supports 3D hats/headwear (`headTop`) and glasses (`face`).
+ * - DaFeiYu ("大肥鱼", 2D sprite whale) does not support cat/plaza accessories.
+ */
+export function isPlazaAccessorySlotSupportedForBreed(
+  breedId: string | null | undefined,
+  slot: PlazaAccessorySlotId,
+): boolean {
+  if (breedId === 'dafeiyu') return false;
+  if (breedId === 'naiwa') return slot === 'headTop' || slot === 'face';
+  return true;
+}
+
+export function supportsAnyPlazaAccessories(breedId: string | null | undefined): boolean {
+  return breedId !== 'dafeiyu';
+}
+
 export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
   {
     id: 'black',
@@ -399,7 +486,17 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
     emoji: '🐱',
     builtin: true,
     furColor: '#fbf9f3',
-    eyeColorTop: '#2c5594',
+    faceShape: 'yuumi',
+    headWidth: 1.01,
+    tailFluffy: true,
+    tailGradient: true,
+    tailStyle: 'plume',
+    eyeColorTop: '#244b8f',
+    eyeColorBottom: '#92d6ff',
+    pupilShape: 'round',
+    eyeCatchlight: true,
+    eyeCatchlightStyle: 'single',
+    eyeEyeliner: true,
     accentColor: '#7ac7ff',
     accentSideColor: '#4690d8',
   },
@@ -445,5 +542,15 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
       facingYaw: 0,
       hideCatDecor: true,
     },
+  },
+  {
+    id: 'naiwa',
+    name: '奶蛙',
+    emoji: '',
+    builtin: true,
+    furColor: '#f8df49',
+    eyeColorTop: '#ffffff',
+    accentColor: '#ffe14d',
+    accentSideColor: '#d99f18',
   },
 ];

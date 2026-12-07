@@ -82,7 +82,7 @@
         </div>
       </div>
 
-      <!-- 3-Tab Segmented Bar: Appearance | Interact (Fishing + Future Piano + Input) | System -->
+      <!-- 3-Tab Segmented Bar: Appearance (Unified Wardrobe) | Interact (Fishing, Treats, Future Piano & Input) | System -->
       <div class="menu-tabs menu-tabs-3" role="tablist" aria-label="Settings">
         <button class="menu-tab-btn active" data-tab="appearance" type="button" role="tab" aria-selected="true">
           <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -119,9 +119,9 @@
       </div>
 
       <div class="tab-body" id="menu-tab-body">
-        <!-- Tab 1: Appearance (Purely Visual & Wardrobe) -->
+        <!-- Tab 1 (Default when Idle): Appearance (Built-in 8 + Imported Skins + Native & Plaza Accessories + Display/Size) -->
         <div class="tab-panel" data-tab-panel="appearance">
-          <!-- Card 1: Breeds (Collapsible) -->
+          <!-- Card 1: Built-in Characters & Inline Skin Import (2-click cat switching!) -->
           <section class="menu-card" id="breed-card">
             <div class="card-head breed-card-head">
               <button
@@ -134,7 +134,7 @@
               >
                 <span class="card-title-group">
                   <span class="card-title" data-i18n="menu.section_breed">角色外观</span>
-                  <span class="breed-count-badge" id="breed-count">7</span>
+                  <span class="breed-count-badge" id="breed-count">8</span>
                   <span class="breed-active-preview hidden" id="breed-active-preview"></span>
                   <svg class="breed-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M6 9l6 6 6-6"></path>
@@ -153,10 +153,147 @@
                 <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
               </button>
             </div>
+
+            <!-- Built-in 8 Characters (Black, Ragdoll, Orange, Calico, Tuxedo, Siamese, DaFeiYu, Naiwa) -->
             <div class="breed-chips" id="breed-pills"></div>
+
+            <!-- Locally Imported Skins (hidden completely when user has 0 imported skins) -->
+            <div class="inline-imported-skins-wrap hidden" id="inline-imported-skins-wrap">
+              <div class="inline-sub-head">
+                <button
+                  type="button"
+                  class="inline-sub-collapse-btn"
+                  id="btn-inline-skins-collapse"
+                  aria-expanded="true"
+                  data-i18n-title="menu.section_toggle_title"
+                  title="展开 / 折叠"
+                >
+                  <span class="inline-sub-label" data-i18n="menu.inline_imported_skins">本地导入</span>
+                  <span class="breed-count-badge" id="inline-imported-skins-count">0</span>
+                  <span class="section-summary-pill hidden" id="inline-imported-skins-summary"></span>
+                  <svg class="inline-sub-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M6 9l6 6 6-6"></path>
+                  </svg>
+                </button>
+              </div>
+              <div class="inline-imported-chips" id="inline-imported-skins-list"></div>
+            </div>
           </section>
 
-          <!-- Card 2: Style & Visual Engine (Collapsible, default expanded) -->
+          <!-- Permanent Quick Strip: Skin Plaza Studio & Unified Code Import (always visible even if breed list is collapsed) -->
+          <div class="inline-wardrobe-strip" id="inline-wardrobe-strip">
+            <div class="inline-wardrobe-bar" id="inline-wardrobe-bar">
+              <button
+                type="button"
+                class="inline-studio-link-btn"
+                id="btn-inline-open-plaza"
+                data-i18n="menu.inline_open_studio"
+                title="打开皮肤广场"
+              >皮肤广场 ↗</button>
+              <button
+                class="inline-wardrobe-mini-btn"
+                id="btn-inline-skin-import-toggle"
+                type="button"
+                data-i18n="menu.inline_import_btn"
+                data-i18n-title="menu.inline_import_title"
+                title="导入网页皮肤或饰品码（KC2D- / KC3D-）"
+              >+ 导入</button>
+            </div>
+
+            <!-- Collapsible Inline Skin/Accessory Import Drawer (hidden by default — zero clutter!) -->
+            <div class="inline-import-drawer hidden" id="inline-skin-import-drawer">
+              <div class="inline-import-row">
+                <input
+                  type="text"
+                  id="inline-skin-code-input"
+                  class="nametag-input inline-code-input"
+                  data-i18n-placeholder="menu.inline_import_placeholder"
+                  placeholder="粘贴皮肤码（KC2D-/KC3D-）或饰品码（KCA-）…"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button
+                  type="button"
+                  class="inline-import-submit-btn"
+                  id="btn-inline-skin-import"
+                  data-i18n="menu.inline_import_submit"
+                >导入</button>
+              </div>
+              <div class="wardrobe-status-msg hidden" id="inline-skin-status" role="status"></div>
+            </div>
+          </div>
+
+          <!-- Standalone Card: Imported Plaza Accessories (auto-hidden when 0 items or Naiwa/DaFeiYu) -->
+          <section class="menu-card inline-plaza-acc-section hidden" id="inline-plaza-acc-section">
+            <div class="card-head inline-acc-card-head">
+              <button
+                type="button"
+                class="inline-sub-collapse-btn"
+                id="btn-inline-acc-collapse"
+                aria-expanded="true"
+                data-i18n-title="menu.section_toggle_title"
+                title="展开 / 折叠"
+              >
+                <span class="card-title" data-i18n="menu.inline_plaza_acc">广场饰品</span>
+                <span class="breed-count-badge" id="inline-acc-count">0</span>
+                <span class="section-summary-pill hidden" id="inline-acc-worn-summary"></span>
+                <svg class="inline-sub-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6"></path>
+                </svg>
+              </button>
+              <div class="inline-sub-actions">
+                <button
+                  type="button"
+                  class="inline-wardrobe-mini-btn hidden"
+                  id="btn-inline-acc-clear"
+                  data-i18n="menu.inline_acc_clear"
+                >摘下</button>
+              </div>
+            </div>
+
+            <div class="inline-acc-collapsible-body" id="inline-acc-collapsible-body">
+              <div class="inline-acc-grid hidden" id="inline-acc-list"></div>
+
+              <!-- Collapsible Live Accessory Position / Scale / Recolor Adjuster -->
+              <div class="wardrobe-adjust-dock hidden" id="inline-acc-adjust-dock">
+                <div class="inline-sub-head">
+                  <span class="inline-sub-label">📐 <strong id="m-adj-name">当前饰品</strong></span>
+                  <button type="button" class="inline-wardrobe-mini-btn" id="btn-m-adj-reset-tf">↺ 还原</button>
+                </div>
+                <div class="wardrobe-adj-slots hidden" id="m-adj-slot-pills" role="tablist"></div>
+                <div class="wardrobe-adj-color-row hidden" id="m-adj-color-row">
+                  <label class="wardrobe-color-chip">
+                    <span>主色</span>
+                    <input type="color" id="m-adj-primary-color" value="#2d214a" />
+                  </label>
+                  <label class="wardrobe-color-chip">
+                    <span>点缀</span>
+                    <input type="color" id="m-adj-accent-color" value="#f5c842" />
+                  </label>
+                  <button type="button" class="inline-wardrobe-mini-btn" id="btn-m-adj-reset-color">还原色</button>
+                </div>
+                <div class="wardrobe-adj-sliders">
+                  <label class="wardrobe-adj-slider-row">
+                    <span>水平 X</span>
+                    <input type="range" id="m-adj-x" min="-1" max="1" step="0.02" value="0" />
+                    <code id="m-adj-x-val">0.00</code>
+                  </label>
+                  <label class="wardrobe-adj-slider-row">
+                    <span>垂直 Y</span>
+                    <input type="range" id="m-adj-y" min="-1" max="1" step="0.02" value="0" />
+                    <code id="m-adj-y-val">0.00</code>
+                  </label>
+                  <label class="wardrobe-adj-slider-row">
+                    <span>缩放</span>
+                    <input type="range" id="m-adj-scale" min="0.5" max="1.8" step="0.02" value="1" />
+                    <code id="m-adj-scale-val">100%</code>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Card 2: Gear & Accessories (Native 3-Piece + Crown + Inline Plaza Accessories) -->
           <section class="menu-card collapsible-section" id="style-card" data-collapse-card="style">
             <button
               class="card-head section-collapse-head"
@@ -167,7 +304,7 @@
               title="展开 / 折叠"
             >
               <span class="card-title-group">
-                <span class="card-title" data-i18n="menu.section_style">装扮与画面</span>
+                <span class="card-title" data-i18n="menu.section_gear_acc">装扮与饰品</span>
                 <span class="section-summary-pill hidden" id="style-summary-pill">3D 立体</span>
               </span>
               <span class="card-head-right">
@@ -178,7 +315,115 @@
             </button>
 
             <div class="section-collapse-body">
-              <div class="setting-row" id="render-mode-row">
+              <div class="inline-noncat-note hidden" id="menu-noncat-gear-note" data-i18n="menu.inline_noncat_gear_note">
+                当前角色暂不支持猫咪专属项圈与饰品
+              </div>
+
+              <div class="setting-row" id="collar-row">
+                <span class="setting-label" data-i18n="menu.collar_short">项圈铃铛</span>
+                <div class="collar-swatches" role="radiogroup" aria-label="Collar color">
+                  <button class="collar-swatch swatch-none active" data-collar="none" data-i18n-title="menu.collar_none" title="无" aria-label="None" type="button"></button>
+                  <button class="collar-swatch swatch-red" data-collar="red" data-i18n-title="menu.collar_red" title="红" aria-label="Red" type="button"></button>
+                  <button class="collar-swatch swatch-blue" data-collar="blue" data-i18n-title="menu.collar_blue" title="蓝" aria-label="Blue" type="button"></button>
+                  <button class="collar-swatch swatch-pink" data-collar="pink" data-i18n-title="menu.collar_pink" title="粉" aria-label="Pink" type="button"></button>
+                  <button class="collar-swatch swatch-green" data-collar="green" data-i18n-title="menu.collar_green" title="绿" aria-label="Green" type="button"></button>
+                </div>
+              </div>
+
+              <div class="setting-row" id="nametag-row">
+                <label class="setting-label" for="nametag-enabled" data-i18n="menu.nametag_short">小鱼猫牌</label>
+                <div class="nametag-input-wrap">
+                  <input
+                    id="nametag-input"
+                    class="nametag-input"
+                    type="text"
+                    size="1"
+                    maxlength="8"
+                    autocomplete="off"
+                    spellcheck="false"
+                    data-i18n-placeholder="menu.nametag_placeholder"
+                    placeholder="输入猫咪名字…"
+                    aria-label="Fish name tag"
+                  />
+                  <button
+                    id="nametag-clear-btn"
+                    class="nametag-clear-btn hidden"
+                    type="button"
+                    data-i18n-title="menu.nametag_clear_title"
+                    title="清除猫牌名字"
+                    aria-label="Clear"
+                  >×</button>
+                </div>
+                <span class="nametag-switch">
+                  <input id="nametag-enabled" type="checkbox" role="switch" checked />
+                  <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                </span>
+              </div>
+
+              <div class="setting-row hidden" id="nametag-mat-row">
+                <span class="setting-label" data-i18n="menu.nametag_material_short">鱼牌质感</span>
+                <div class="nametag-mat-swatches" role="radiogroup" aria-label="Fish tag finish">
+                  <button class="tag-mat-swatch mat-silver active" data-tagmat="silver" data-i18n-title="menu.tagmat_silver" title="拉丝钛银" aria-label="Silver" type="button"></button>
+                  <button class="tag-mat-swatch mat-gold" data-tagmat="gold" data-i18n-title="menu.tagmat_gold" title="香槟雾金" aria-label="Gold" type="button"></button>
+                  <button class="tag-mat-swatch mat-rose" data-tagmat="rose" data-i18n-title="menu.tagmat_rose" title="玫瑰金" aria-label="Rose gold" type="button"></button>
+                  <button class="tag-mat-swatch mat-cobalt" data-tagmat="cobalt" data-i18n-title="menu.tagmat_cobalt" title="宝石蓝" aria-label="Cobalt blue" type="button"></button>
+                  <button class="tag-mat-swatch mat-obsidian" data-tagmat="obsidian" data-i18n-title="menu.tagmat_obsidian" title="黑钛" aria-label="Obsidian" type="button"></button>
+                  <button class="tag-mat-swatch mat-cream" data-tagmat="cream" data-i18n-title="menu.tagmat_cream" title="奶油滴胶" aria-label="Cream enamel" type="button"></button>
+                  <button class="tag-mat-swatch mat-crimson" data-tagmat="crimson" data-i18n-title="menu.tagmat_crimson" title="朱砂烤漆" aria-label="Crimson enamel" type="button"></button>
+                </div>
+              </div>
+
+              <div class="setting-row" id="headphone-row">
+                <span class="setting-label" data-i18n="menu.headphone_short">电竞耳机</span>
+                <div class="seg-control seg-3">
+                  <button class="seg-btn active" data-headphonemode="off" data-i18n="menu.headphone_off" type="button">关闭</button>
+                  <button class="seg-btn" data-headphonemode="auto" data-i18n="menu.headphone_auto_short" type="button">自动</button>
+                  <button class="seg-btn" data-headphonemode="on" data-i18n="menu.headphone_on_short" type="button">常戴</button>
+                </div>
+              </div>
+
+              <div class="setting-row hidden" id="crown-row">
+                <span class="setting-label crown-label-wrap">
+                  <span class="crown-emoji" aria-hidden="true">👑</span>
+                  <span id="crown-row-label" data-i18n="menu.crown_label">黄金皇冠</span>
+                </span>
+                <span class="crown-lock-badge hidden" id="crown-lock-badge"></span>
+                <button
+                  class="inline-switch-btn hidden"
+                  data-action="toggle-wear-crown"
+                  id="sw-wear-crown"
+                  type="button"
+                  role="switch"
+                  aria-checked="false"
+                  aria-label="Gold Crown"
+                >
+                  <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                </button>
+              </div>
+
+              <div class="setting-row hidden" id="santa-hat-row">
+                <span class="setting-label crown-label-wrap">
+                  <span class="crown-emoji" id="santa-hat-emoji" aria-hidden="true">🎅</span>
+                  <span id="santa-hat-row-label" data-i18n="menu.santa_hat_label">手织圣诞帽</span>
+                </span>
+                <button
+                  class="inline-switch-btn"
+                  data-action="toggle-wear-santa-hat"
+                  id="sw-wear-santa-hat"
+                  type="button"
+                  role="switch"
+                  aria-checked="false"
+                  aria-label="Knitted Santa Hat"
+                >
+                  <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Card 3: Display Engine, Pet Scale & Opacity -->
+          <section class="menu-card menu-card-sliders" id="sliders-card">
+            <div class="setting-row" id="render-mode-row">
               <span class="setting-label" data-i18n="menu.render_mode_short">渲染模式</span>
               <div class="seg-control seg-2">
                 <button
@@ -199,93 +444,7 @@
                 >2D 经典</button>
               </div>
             </div>
-
-            <div class="setting-row" id="collar-row">
-              <span class="setting-label" data-i18n="menu.collar_short">项圈铃铛</span>
-              <div class="collar-swatches" role="radiogroup" aria-label="Collar color">
-                <button class="collar-swatch swatch-none active" data-collar="none" data-i18n-title="menu.collar_none" title="无" aria-label="None" type="button"></button>
-                <button class="collar-swatch swatch-red" data-collar="red" data-i18n-title="menu.collar_red" title="红" aria-label="Red" type="button"></button>
-                <button class="collar-swatch swatch-blue" data-collar="blue" data-i18n-title="menu.collar_blue" title="蓝" aria-label="Blue" type="button"></button>
-                <button class="collar-swatch swatch-pink" data-collar="pink" data-i18n-title="menu.collar_pink" title="粉" aria-label="Pink" type="button"></button>
-                <button class="collar-swatch swatch-green" data-collar="green" data-i18n-title="menu.collar_green" title="绿" aria-label="Green" type="button"></button>
-              </div>
-            </div>
-
-            <div class="setting-row" id="nametag-row">
-              <label class="setting-label" for="nametag-enabled" data-i18n="menu.nametag_short">小鱼猫牌</label>
-              <div class="nametag-input-wrap">
-                <input
-                  id="nametag-input"
-                  class="nametag-input"
-                  type="text"
-                  size="1"
-                  maxlength="8"
-                  autocomplete="off"
-                  spellcheck="false"
-                  data-i18n-placeholder="menu.nametag_placeholder"
-                  placeholder="输入猫咪名字…"
-                  aria-label="Fish name tag"
-                />
-                <button
-                  id="nametag-clear-btn"
-                  class="nametag-clear-btn hidden"
-                  type="button"
-                  data-i18n-title="menu.nametag_clear_title"
-                  title="清除猫牌名字"
-                  aria-label="Clear"
-                >×</button>
-              </div>
-              <span class="nametag-switch">
-                <input id="nametag-enabled" type="checkbox" role="switch" checked />
-                <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
-              </span>
-            </div>
-
-            <div class="setting-row hidden" id="nametag-mat-row">
-              <span class="setting-label" data-i18n="menu.nametag_material_short">鱼牌质感</span>
-              <div class="nametag-mat-swatches" role="radiogroup" aria-label="Fish tag finish">
-                <button class="tag-mat-swatch mat-silver active" data-tagmat="silver" data-i18n-title="menu.tagmat_silver" title="拉丝钛银" aria-label="Silver" type="button"></button>
-                <button class="tag-mat-swatch mat-gold" data-tagmat="gold" data-i18n-title="menu.tagmat_gold" title="香槟雾金" aria-label="Gold" type="button"></button>
-                <button class="tag-mat-swatch mat-rose" data-tagmat="rose" data-i18n-title="menu.tagmat_rose" title="玫瑰金" aria-label="Rose gold" type="button"></button>
-                <button class="tag-mat-swatch mat-cobalt" data-tagmat="cobalt" data-i18n-title="menu.tagmat_cobalt" title="宝石蓝" aria-label="Cobalt blue" type="button"></button>
-                <button class="tag-mat-swatch mat-obsidian" data-tagmat="obsidian" data-i18n-title="menu.tagmat_obsidian" title="黑钛" aria-label="Obsidian" type="button"></button>
-                <button class="tag-mat-swatch mat-cream" data-tagmat="cream" data-i18n-title="menu.tagmat_cream" title="奶油滴胶" aria-label="Cream enamel" type="button"></button>
-                <button class="tag-mat-swatch mat-crimson" data-tagmat="crimson" data-i18n-title="menu.tagmat_crimson" title="朱砂烤漆" aria-label="Crimson enamel" type="button"></button>
-              </div>
-            </div>
-
-            <div class="setting-row" id="headphone-row">
-              <span class="setting-label" data-i18n="menu.headphone_short">电竞耳机</span>
-              <div class="seg-control seg-3">
-                <button class="seg-btn active" data-headphonemode="off" data-i18n="menu.headphone_off" type="button">关闭</button>
-                <button class="seg-btn" data-headphonemode="auto" data-i18n="menu.headphone_auto_short" type="button">自动</button>
-                <button class="seg-btn" data-headphonemode="on" data-i18n="menu.headphone_on_short" type="button">常戴</button>
-              </div>
-            </div>
-
-            <div class="setting-row hidden" id="crown-row">
-              <span class="setting-label crown-label-wrap">
-                <span class="crown-emoji" aria-hidden="true">👑</span>
-                <span id="crown-row-label" data-i18n="menu.crown_label">黄金皇冠</span>
-              </span>
-              <span class="crown-lock-badge hidden" id="crown-lock-badge"></span>
-              <button
-                class="inline-switch-btn hidden"
-                data-action="toggle-wear-crown"
-                id="sw-wear-crown"
-                type="button"
-                role="switch"
-                aria-checked="false"
-                aria-label="Gold Crown"
-              >
-                <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
-              </button>
-            </div>
-            </div>
-          </section>
-
-          <!-- Card 3: Pet Scale & Opacity -->
-          <section class="menu-card menu-card-sliders" id="sliders-card">
+            <div class="card-divider" id="render-mode-divider"></div>
             <div class="card-head">
               <span class="card-title" data-i18n="menu.scale_label">尺寸缩放</span>
               <button
@@ -341,39 +500,109 @@
           </section>
         </div>
 
-        <!-- Tab 2: Interact (Fishing, Future Piano, Treats, Expressions, Input, Sound & Companion) -->
+        <!-- Tab 2: Interact (2-Col Playable Modes Grid + Fishing/Treat Drawers + Input, Sound & Companion) -->
         <div class="tab-panel hidden" data-tab-panel="interact">
+          <!-- Hero 2-Column Interactive Modes Grid (scales cleanly when Piano lands!) -->
+          <div class="interact-mode-grid" id="interact-mode-grid" role="group" aria-label="Interactive modes">
+            <div class="interact-mode-tile" id="tile-mode-fishing">
+              <button
+                class="interact-tile-main"
+                id="btn-tile-fishing"
+                data-action="toggle-fishing"
+                type="button"
+                aria-pressed="false"
+              >
+                <span class="interact-tile-icon" aria-hidden="true">🎣</span>
+                <span class="interact-tile-text">
+                  <span class="interact-tile-title" id="tile-fishing-title" data-i18n="menu.tile_fishing_title">出海钓鱼</span>
+                  <span class="interact-tile-sub" id="tile-fishing-sub">∞ 不限次数</span>
+                </span>
+              </button>
+              <button
+                class="interact-tile-gear"
+                data-collapse-toggle="fishing"
+                type="button"
+                aria-expanded="false"
+                data-i18n-title="menu.tile_settings_title"
+                title="展开详细设置"
+                aria-label="Fishing options"
+              >
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6"></path>
+                </svg>
+              </button>
+            </div>
+
+            <div class="interact-mode-tile" id="tile-mode-treat">
+              <button
+                class="interact-tile-main"
+                id="btn-tile-treat"
+                data-action="feed-treat"
+                type="button"
+              >
+                <span class="interact-tile-icon" aria-hidden="true">🍖</span>
+                <span class="interact-tile-text">
+                  <span class="interact-tile-title" id="tile-treat-title" data-i18n="menu.tile_treat_title">喂猫条</span>
+                  <span class="interact-tile-sub" id="tile-treat-sub">鲜鸡肉 ×2</span>
+                </span>
+              </button>
+              <button
+                class="interact-tile-gear"
+                data-collapse-toggle="treat"
+                type="button"
+                aria-expanded="false"
+                data-i18n-title="menu.tile_settings_title"
+                title="展开详细设置"
+                aria-label="Treat flavors"
+              >
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+
           <!-- Shown only when dafeiyu is selected -->
           <div class="dafeiyu-fishing-note hidden" id="dafeiyu-fishing-note" data-i18n="menu.dafeiyu_fishing_note">🐳 大肥鱼已支持 2D 钓鱼（猫条仅猫咪可投喂）</div>
 
-          <!-- Card 1: 2D / 3D Fishing Hub -->
-          <section class="menu-card fishing-card" id="fishing-card">
-            <div class="card-head">
-              <span class="card-title fishing-card-title" id="fishing-card-title" data-i18n="menu.section_fishing">🎣 摸鱼钓鱼</span>
-              <span class="fishing-casts-badge" id="fishing-casts-badge">剩余 5 次</span>
+          <!-- Card 1: 2D / 3D Fishing Hub Details (Collapsible, default collapsed) -->
+          <section class="menu-card fishing-card collapsible-section is-collapsed" id="fishing-card" data-collapse-card="fishing">
+            <button
+              class="card-head section-collapse-head"
+              data-collapse-toggle="fishing"
+              type="button"
+              aria-expanded="false"
+              data-i18n-title="menu.section_toggle_title"
+              title="展开 / 折叠"
+            >
+              <span class="card-title-group">
+                <span class="card-title fishing-card-title" id="fishing-card-title" data-i18n="menu.section_fishing_settings">🎣 钓鱼设置</span>
+                <span class="fishing-casts-badge" id="fishing-casts-badge">∞ 不限次数</span>
+              </span>
+              <span class="card-head-right">
+                <svg class="section-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6"></path>
+                </svg>
+              </span>
+            </button>
+
+            <div class="section-collapse-body">
+            <div class="setting-row fishing-setting-row">
+              <span class="setting-label" id="fish-rule-label" data-i18n="menu.fishing_rule_mode">钓鱼模式</span>
+              <div class="seg-control seg-2 seg-fishing">
+                <button class="seg-btn active" data-fishrule="casual" id="btn-fishrule-casual" data-i18n="menu.fishing_rule_casual" type="button">☕ 休闲</button>
+                <button class="seg-btn" data-fishrule="focus" id="btn-fishrule-focus" data-i18n="menu.fishing_rule_focus" type="button">⌨️ 防摸鱼</button>
+              </div>
             </div>
 
-            <div class="setting-row fishing-setting-row">
-              <span class="setting-label" id="fish-typing-toggle-label">⌨️ 500按键=1次钓鱼</span>
-              <button
-                type="button"
-                class="inline-switch-btn"
-                id="sw-fishing-typing"
-                role="switch"
-                aria-checked="false"
-                data-action="toggle-fishing-typing"
-                aria-label="500 Keys = 1 Cast"
-              >
-                <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
-              </button>
-            </div>
+            <div class="fishing-mode-hint hidden" id="fishing-mode-hint" data-i18n="menu.fishing_rule_casual_hint">不限次数</div>
 
             <div class="fishing-progress-box hidden" id="fishing-progress-box">
               <div class="fishing-progress-track" aria-hidden="true">
                 <div class="fishing-progress-fill" id="menu-typing-fill" style="width: 0%"></div>
               </div>
               <div class="fishing-progress-caption">
-                <span id="menu-typing-text">按键进度 0 / 500 次</span>
+                <span id="menu-typing-text">键鼠进度 0 / 500 次</span>
                 <span class="fishing-privacy-note" id="menu-typing-privacy" data-i18n="menu.fishing_typing_privacy">输密码不计数</span>
               </div>
             </div>
@@ -411,16 +640,31 @@
               <span class="fishing-dex-pill" id="dex-pill-lobster">🦞 龙虾 ×0</span>
               <span class="fishing-dex-pill dex-crown hidden" id="dex-pill-crown">👑 已获得</span>
             </div>
+            </div>
           </section>
 
-          <!-- Card 2: 3-Flavor Auto-Crafted Cat Treat Feed -->
-          <section class="menu-card treat-card" id="treat-card">
-            <div class="card-head">
+          <!-- Card 2: 3-Flavor Auto-Crafted Cat Treat Feed (Collapsible, default collapsed) -->
+          <section class="menu-card treat-card collapsible-section is-collapsed" id="treat-card" data-collapse-card="treat">
+            <button
+              class="card-head section-collapse-head"
+              data-collapse-toggle="treat"
+              type="button"
+              aria-expanded="false"
+              data-i18n-title="menu.section_toggle_title"
+              title="展开 / 折叠"
+            >
               <span class="card-title-group">
-                <span class="card-title" id="treat-card-title" data-i18n="menu.section_treat_feed">🍖 投喂猫条</span>
+                <span class="card-title" id="treat-card-title" data-i18n="menu.section_treat_flavors">🍖 猫条口味</span>
+                <span class="section-summary-pill" id="treat-summary-pill">鲜鸡肉 ×2</span>
               </span>
-              <span class="treat-fed-badge hidden" id="treat-fed-badge"></span>
-            </div>
+              <span class="card-head-right">
+                <span class="treat-fed-badge hidden" id="treat-fed-badge"></span>
+                <svg class="section-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6"></path>
+                </svg>
+              </span>
+            </button>
+            <div class="section-collapse-body">
             <div class="treat-flavor-grid" role="radiogroup" aria-label="Treat flavor">
               <button
                 class="treat-flavor-card active"
@@ -498,6 +742,7 @@
               <button class="treat-feed-btn" data-action="feed-treat" id="btn-feed-treat" type="button">
                 <span id="btn-feed-treat-label" data-i18n="menu.treat_feed_action">🍖 喂一根猫条</span>
               </button>
+            </div>
             </div>
           </section>
 
@@ -1165,7 +1410,7 @@
                   </svg>
                 </div>
               </div>
-              <div class="live-guide-hint" data-i18n="menu.live_guide_hint">窗口捕获选 KuroCat Live → 开绿幕抠图</div>
+              <div class="live-guide-hint" data-i18n="menu.live_guide_hint">窗口捕获选 KuroCat Live（黑屏切 Win10 模式）→ 开色度键；抖音直播伴侣请用 OBS 虚拟摄像机中转</div>
             </div>
           </section>
         </div>
@@ -1191,7 +1436,7 @@
           <span id="footer-admin-label" data-i18n="menu.admin_pill">捕获游戏</span>
         </button>
         <button class="footer-btn footer-update-btn" data-action="check-update" id="btn-check-update" type="button">
-          <span id="update-hint">检查更新 v5.1.9</span>
+          <span id="update-hint">检查更新 v5.2.0</span>
         </button>
         <button class="footer-btn danger" data-action="quit" data-i18n="menu.quit" type="button">退出</button>
       </div>

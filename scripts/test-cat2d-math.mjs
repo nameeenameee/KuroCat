@@ -192,7 +192,7 @@ test('#144: upper-chest, off-center, and lower-hip spots track spinePoint withou
   });
   assert.ok(hipSpot.cx <= 210, `lower-hip spot must not swing opposite lean: cx=${hipSpot.cx}`);
 
-  // Out-of-range spotY remains finite and smooth via overflowY
+  // Out-of-range spotY remains finite and follows the local spine tangent via overflowY * shearX
   const extremeSpot = computeBodySpotTransform({
     spotX: 0.2,
     spotY: -1.4,
@@ -202,6 +202,19 @@ test('#144: upper-chest, off-center, and lower-hip spots track spinePoint withou
     bellySwell: 1.0,
     sampleSpine,
   });
+  const spClamp = sampleSpine(0.38);
+  const extremeRawT = 0.7 + (-1.4 * 65) / catHeight;
+  const extremeOverflowY = (extremeRawT - 0.38) * catHeight;
+  const expectedExtremeCx =
+    spClamp.x + 0.2 * 65 * extremeSpot.scaleX + extremeOverflowY * extremeSpot.shearX;
   assert.ok(Number.isFinite(extremeSpot.cx) && Number.isFinite(extremeSpot.cy));
-  assert.ok(extremeSpot.cy < sampleSpine(0.38).y);
+  assert.ok(extremeSpot.cy < spClamp.y);
+  assert.ok(
+    Math.abs(extremeSpot.cx - expectedExtremeCx) < 1e-6,
+    `extremeSpot.cx=${extremeSpot.cx} expected=${expectedExtremeCx}`,
+  );
+  assert.ok(
+    extremeSpot.cx < spClamp.x + 0.2 * 65 * extremeSpot.scaleX,
+    `out-of-range spot should follow leftward spine tangent: cx=${extremeSpot.cx}`,
+  );
 });

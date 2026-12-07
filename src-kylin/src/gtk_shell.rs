@@ -13,6 +13,7 @@ pub const WIN_EVENT_FOCUS_OUT: i32 = 1;
 pub const WIN_EVENT_CLOSE_REQUESTED: i32 = 2;
 pub const WIN_EVENT_DISPLAY_SLEEP: i32 = 3;
 pub const WIN_EVENT_DISPLAY_WAKE: i32 = 4;
+pub const WIN_EVENT_FOCUS_IN: i32 = 5;
 
 pub const TRAY_ITEM_NORMAL: i32 = 0;
 pub const TRAY_ITEM_CHECK: i32 = 1;

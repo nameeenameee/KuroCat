@@ -16,6 +16,43 @@ export interface HandoverStageHost {
 
 let lastStageId = 0;
 
+/**
+ * Aligns host-reported logical stage bounds with the webview's actual CSS viewport dimensions
+ * when DPI/WebView zoom differs or the OS clamped the live window narrower than canonical (#224),
+ * without letting a stuck-wide DOM window from a delayed Wayland shrink (#210) inflate baseWidth.
+ */
+export function normalizeStageGeometryToDom(
+  raw: HandoverStageGeometry,
+  domW: number,
+  domH: number,
+): HandoverStageGeometry {
+  if (
+    !Number.isFinite(raw.baseWidth) ||
+    !Number.isFinite(raw.baseHeight) ||
+    !Number.isFinite(domW) ||
+    !Number.isFinite(domH) ||
+    raw.baseWidth <= 0 ||
+    raw.baseHeight <= 0 ||
+    domW <= 0 ||
+    domH <= 0
+  ) {
+    return raw;
+  }
+  const hScale = Math.abs(domH - raw.baseHeight) > 2 ? domH / raw.baseHeight : 1;
+  const scaledBaseW = raw.baseWidth * hScale;
+  const wScale = domW + 2 < scaledBaseW ? domW / raw.baseWidth : hScale;
+  const baseWidth = raw.baseWidth * wScale;
+  const baseHeight = raw.baseHeight * hScale;
+  return {
+    baseWidth,
+    baseHeight,
+    width: Math.max(baseWidth, raw.width * wScale),
+    height: Math.max(baseHeight, raw.height * hScale),
+    offsetX: raw.offsetX * wScale,
+    offsetY: raw.offsetY * hScale,
+  };
+}
+
 /** Keeps a pet's normal client coordinates valid through asynchronous native resizes. */
 export class HandoverStage {
   private active: {
@@ -48,9 +85,9 @@ export class HandoverStage {
       if (this.active.beginPromise) return this.active.beginPromise;
     }
     const previous = this.geometry;
-    const rect = this.canvas.getBoundingClientRect();
-    const width = previous?.baseWidth ?? rect.width;
-    const height = previous?.baseHeight ?? rect.height;
+    const preRect = this.canvas.getBoundingClientRect();
+    const width = previous?.baseWidth ?? preRect.width;
+    const height = previous?.baseHeight ?? preRect.height;
     const id = lastStageId = Math.max(Date.now() * 1000, lastStageId + 1);
     const stage: NonNullable<HandoverStage['active']> = this.active = {
       id, closing: false, ready: false,
@@ -59,10 +96,21 @@ export class HandoverStage {
     this.onGeometry(stage.geometry);
     const task = (async () => {
       try {
-        const geometry = await this.host.begin(id);
+        const raw = await this.host.begin(id);
         if (!this.owns(id)) return false;
-        if (!geometry || ![geometry.baseWidth, geometry.baseHeight, geometry.width, geometry.height].every(n => Number.isFinite(n) && n > 0) ||
-            !Number.isFinite(geometry.offsetX) || !Number.isFinite(geometry.offsetY)) throw new Error('Invalid stage geometry');
+        if (!raw || ![raw.baseWidth, raw.baseHeight, raw.width, raw.height].every(n => Number.isFinite(n) && n > 0) ||
+            !Number.isFinite(raw.offsetX) || !Number.isFinite(raw.offsetY)) throw new Error('Invalid stage geometry');
+        if (raw.width <= raw.baseWidth + 2) {
+          stage.geometry = normalizeStageGeometryToDom(raw, preRect.width, preRect.height);
+          await this.end();
+          return false;
+        }
+        const geometry = normalizeStageGeometryToDom(raw, preRect.width, preRect.height);
+        if (geometry.width <= geometry.baseWidth + 2) {
+          stage.geometry = geometry;
+          await this.end();
+          return false;
+        }
         stage.geometry = geometry;
         this.onGeometry(geometry);
         // Native IPC can resolve before the webview has applied its new client area.
@@ -125,7 +173,7 @@ export class HandoverStage {
       for (let i = 0; i < 40 && this.active === stage; i++) {
         const rect = this.canvas.getBoundingClientRect();
         const g = stage.geometry;
-        if (Math.abs(rect.width - g.baseWidth) <= 2) break;
+        if (rect.width <= g.baseWidth + 2) break;
         await new Promise<void>(resolve => window.setTimeout(resolve, 16));
       }
     } catch {

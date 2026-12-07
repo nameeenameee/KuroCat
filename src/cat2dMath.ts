@@ -88,7 +88,7 @@ export function computeBodySpotTransform(params: BodySpotTransformParams): BodyS
   const scaleY = Math.max(0.55, Math.min(1.35, liveSpanY / restSpanY));
 
   return {
-    cx: sp.x + purrShift + spotX * 65 * scaleX,
+    cx: sp.x + purrShift + spotX * 65 * scaleX + overflowY * shearX,
     cy: sp.y + overflowY * scaleY,
     scaleX,
     shearX,

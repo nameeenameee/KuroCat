@@ -12,7 +12,7 @@ import {
   type AgentCompanionEvent,
 } from './agentCompanion';
 import { applyPetInteraction, type PetInteractionEvent } from './petInteraction';
-import { DEFAULT_BUILTIN_CATS, type CatSkinConfig } from './catSkins';
+import { DEFAULT_BUILTIN_CATS, isNonCatBreedId, type CatSkinConfig } from './catSkins';
 import {
   buildNameTagConfigForCat,
   isNameTagMaterial,
@@ -25,6 +25,13 @@ import { isKeyboardLayoutId, normalizeKeyboardLayout, type KeyboardLayoutId } fr
 import { onLocaleLoaded, setActiveLocale } from './i18n';
 import type { CollarColorId, KuroCatEngine3D } from './catEngine3d';
 import type { GamepadInputState } from './keyboard3d';
+import {
+  KNITTING_STORAGE_KEY,
+  KNITTING_TARGET_SECONDS,
+  loadKnittingPersisted,
+  mergeKnittingPersisted,
+  type KnittingPersistedState,
+} from './knittingState';
 import {
   DEFAULT_OBS_EYE_ANCHOR,
   mapScreenCursorToAnchoredRel,
@@ -116,6 +123,9 @@ let tabletActive = false;
 let gamepadActive = false;
 let appliedObsCatId: string | null = null;
 let appliedObsCatSkin: CatSkinConfig | null = null;
+let obsKnittingState: KnittingPersistedState = loadKnittingPersisted();
+const obsKnittingChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('kurocat-knitting-v1') : null;
 
 function syncObsAgentBubbleLayout(): void {
   if (!agentBubbleEl) return;
@@ -134,6 +144,7 @@ function syncObsAgentBubbleLayout(): void {
     keyboardLayout: overrideLayout || normalizeKeyboardLayout(currentSettings.keyboardLayout),
     headphonesOn: computeObsHeadphonesOn(activeCat),
     catBreed: breedId,
+    headwear: isObsSantaHatActive() ? 'hat' : 'none',
   });
   const visible =
     !agentBubbleEl.classList.contains('hidden') && obsAgentCompanion.getActiveSessionCount() > 0;
@@ -213,6 +224,7 @@ const overrideLayout: KeyboardLayoutId | null = isKeyboardLayoutId(overrideLayou
   : null;
 const overrideOrient = params.get('orient') === 'viewer' ? 'viewer' : params.get('orient') === 'cat' ? 'cat' : null;
 const overrideBubbles = params.has('bubbles') ? params.get('bubbles') !== '0' && params.get('bubbles') !== 'false' : null;
+const overrideHat = params.get('hat')?.trim().toLowerCase() === 'santa' ? 'santa' : null;
 const rawScaleParam = params.get('scale');
 const overrideScale =
   rawScaleParam !== null && Number.isFinite(Number(rawScaleParam))
@@ -253,6 +265,48 @@ let currentSettings: ObsAppSettings = {
 
 let lastObsMouseNX: number | null = null;
 let lastObsMouseNY: number | null = null;
+
+function isObsSantaHatActive(): boolean {
+  if (overrideHat === 'santa') return true;
+  return Boolean(obsKnittingState.santaHatUnlocked && obsKnittingState.wearSantaHat);
+}
+
+function getEffectiveObsKnittingState(): KnittingPersistedState {
+  if (overrideHat === 'santa') {
+    return {
+      ...obsKnittingState,
+      totalSeconds: KNITTING_TARGET_SECONDS,
+      santaHatUnlocked: true,
+      wearSantaHat: true,
+    };
+  }
+  return obsKnittingState;
+}
+
+function applyObsKnittingState(raw: unknown): void {
+  obsKnittingState = mergeKnittingPersisted(obsKnittingState, raw);
+  engine3d?.setKnittingState(getEffectiveObsKnittingState());
+  engine.setSantaHatVisible(isObsSantaHatActive());
+  requestAnimationFrame(syncObsAgentBubbleLayout);
+}
+
+if (obsKnittingChannel) {
+  obsKnittingChannel.onmessage = (ev) => {
+    const msg = ev.data as { type?: string; state?: unknown } | null;
+    if (msg?.type === 'set-state' && msg.state) {
+      applyObsKnittingState(msg.state);
+    }
+  };
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === KNITTING_STORAGE_KEY && ev.newValue) {
+      try {
+        applyObsKnittingState(JSON.parse(ev.newValue));
+      } catch {}
+    }
+  });
+}
 
 function resolveActiveObsEyeAnchor(): ObsEyeAnchor {
   return overrideEyeAnchor ?? normalizeObsEyeAnchor(currentSettings.obsEyeAnchor);
@@ -367,7 +421,7 @@ function setupLiveModeUI(): void {
 }
 
 function computeObsHeadphonesOn(activeCat: CatSkinConfig | undefined): boolean {
-  if (activeCat?.id === 'dafeiyu') return false;
+  if (isNonCatBreedId(activeCat?.id)) return false;
   const hm: ObsHeadphoneMode =
     overrideHeadphones ||
     (currentSettings.headphoneMode === 'auto' || currentSettings.headphoneMode === 'on'
@@ -379,7 +433,7 @@ function computeObsHeadphonesOn(activeCat: CatSkinConfig | undefined): boolean {
 }
 
 function computeObsTabletOn(activeCat: CatSkinConfig | undefined): boolean {
-  if (activeCat?.id === 'dafeiyu') return false;
+  if (isNonCatBreedId(activeCat?.id)) return false;
   const tm =
     overrideTablet ||
     (currentSettings.tabletMode === 'mouse' || currentSettings.tabletMode === 'tablet'
@@ -391,7 +445,7 @@ function computeObsTabletOn(activeCat: CatSkinConfig | undefined): boolean {
 }
 
 function computeObsGamepadOn(activeCat: CatSkinConfig | undefined): boolean {
-  if (activeCat?.id === 'dafeiyu') return false;
+  if (isNonCatBreedId(activeCat?.id)) return false;
   const gm =
     overrideGamepad ||
     (currentSettings.gamepadMode === 'off' || currentSettings.gamepadMode === 'on'
@@ -403,10 +457,9 @@ function computeObsGamepadOn(activeCat: CatSkinConfig | undefined): boolean {
 }
 
 function wantsObs3D(activeCat: CatSkinConfig | undefined, mode: ObsRenderMode): boolean {
-  if (webglBlocked) return false;
-  if (activeCat?.model3d?.modelFile) return true;
-  return mode === '3d' &&
-    activeCat?.id !== 'dafeiyu';
+  if (webglBlocked || activeCat?.id === 'dafeiyu') return false;
+  if (activeCat?.model3d?.modelFile || activeCat?.id === 'naiwa') return true;
+  return mode === '3d';
 }
 
 function syncObs3D(
@@ -437,7 +490,7 @@ function syncObs3D(
     engine3d.showKeyBubbles = showBubbles;
     engine3d.setRenderStyle('3d');
     if (activeCat && !engine3d.isHandoverActive()) engine3d.setCatSkin(activeCat);
-    engine3d.setCollar(activeCat?.id === 'dafeiyu' ? 'none' : collar);
+    engine3d.setCollar(isNonCatBreedId(activeCat?.id) ? 'none' : collar);
     engine3d.setNameTag(nameTagCfg);
     engine3d.setHeadphones(computeObsHeadphonesOn(activeCat));
     engine3d.setTabletActive(computeObsTabletOn(activeCat));
@@ -453,6 +506,7 @@ function syncObs3D(
     engine3d.setEyeGazeMode('screen');
     engine3d.setScreenGazeAnchor(obsEyeAnchorCoords(resolveActiveObsEyeAnchor()));
     engine3d.setChromaKeyBg(getActiveChromaHex());
+    engine3d.setKnittingState(getEffectiveObsKnittingState());
     if (!active3d) {
       engine.stop();
       canvas.classList.add('hidden');
@@ -469,6 +523,7 @@ function syncObs3D(
       .then(({ KuroCatEngine3D }) => {
         engine3d = new KuroCatEngine3D(canvas3d, { embedded: false });
         engine3d.setChromaKeyBg(getActiveChromaHex());
+        engine3d.setKnittingState(getEffectiveObsKnittingState());
         window.addEventListener('resize', () => engine3d?.resize());
         applyState();
       })
@@ -539,14 +594,14 @@ function applyState(): void {
   const allowObsHandover = currentSettings.laoWuHandover !== false && !privacyActive;
 
   engine.setCatAppearance(nextObsId, activeCat);
-  if (!allowObsHandover || mode !== '3d' || nextObsId === 'dafeiyu' || webglBlocked) {
+  if (!allowObsHandover || mode !== '3d' || isNonCatBreedId(nextObsId) || webglBlocked) {
     engine3d?.cancelHandover();
   } else if (
     obsBreedChanged &&
     active3d &&
     engine3d &&
     !engine3d.isContextLost() &&
-    prevObsId !== 'dafeiyu' &&
+    !isNonCatBreedId(prevObsId) &&
     activeCat
   ) {
     engine3d.transitionToSkin(activeCat, prevObsSkin ?? undefined);
@@ -555,6 +610,7 @@ function applyState(): void {
   appliedObsCatSkin = activeCat ? { ...activeCat } : null;
 
   engine.setHeadphones(computeObsHeadphonesOn(activeCat));
+  engine.setSantaHatVisible(isObsSantaHatActive());
   engine.setNameTag(nameTagCfg);
   engine.setTabletActive(computeObsTabletOn(activeCat));
   engine.setGamepadActive(computeObsGamepadOn(activeCat));

@@ -134,6 +134,11 @@ class CatAudio {
     return this.outputGain;
   }
 
+  public getExternalSfxVolume(): number {
+    if (!this.enabled || this.isEffectivelyMuted()) return 0;
+    return this.masterVolume;
+  }
+
   public setMasterVolume(volume: number): void {
     const normalized =
       typeof volume === 'number' && Number.isFinite(volume)

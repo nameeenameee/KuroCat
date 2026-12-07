@@ -3,7 +3,15 @@ import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
-import { DEFAULT_BUILTIN_CATS, shouldHideCatDecor, type CatSkinConfig } from './catSkins';
+import { DEFAULT_BUILTIN_CATS, isNonCatBreedId, shouldHideCatDecor, type CatSkinConfig } from './catSkins';
+import {
+  getImportedSkinIds,
+  initInlineWardrobe,
+  isInlineTextInputFocused,
+  setInlineWardrobeState,
+  syncInlineWardrobe,
+} from './menuInlineWardrobe';
+import type { WardrobeState } from './wardrobeTypes';
 import {
   isNameTagMaterial,
   resolveCatNameTagEntry,
@@ -16,12 +24,23 @@ import {
   DEFAULT_FISHING_SNAPSHOT,
   FISHING_UNLIMITED_CASTS_TEST,
   KEYS_PER_FISHING_CAST,
+  isFishingUnlimitedCasts,
+  normalizeFishingRuleMode,
   normalizeFishingSceneId,
   normalizeFishingTreatFlavor,
   type FishingMenuCommand,
+  type FishingRuleMode,
   type FishingSnapshot,
   type FishingTreatFlavor,
 } from './fishingTypes';
+import {
+  KNITTING_STORAGE_KEY,
+  KNITTING_TARGET_SECONDS,
+  loadKnittingPersisted,
+  mergeKnittingPersisted,
+  saveKnittingPersisted,
+  type KnittingPersistedState,
+} from './knittingState';
 import { isKeyboardLayoutId, normalizeKeyboardLayout, type KeyboardLayoutId } from './keyboardLayout';
 import { normalizeObsEyeAnchor, type ObsEyeAnchor } from './obsEyeAnchor';
 import {
@@ -133,13 +152,24 @@ interface DisplaySelectorState {
 }
 
 type MenuTabId = 'appearance' | 'interact' | 'system';
-type InteractSectionId = 'style' | 'keyboard' | 'peripherals' | 'emotions' | 'audio' | 'companion' | 'startup';
+type InteractSectionId =
+  | 'style'
+  | 'fishing'
+  | 'treat'
+  | 'keyboard'
+  | 'peripherals'
+  | 'emotions'
+  | 'audio'
+  | 'companion'
+  | 'startup';
 
 const BREED_COLLAPSED_STORAGE_KEY = 'kurocat_breed_collapsed';
-const INTERACT_COLLAPSED_STORAGE_KEY = 'kurocat_interact_collapsed_v3';
+const INTERACT_COLLAPSED_STORAGE_KEY = 'kurocat_interact_collapsed_v4';
 
 const DEFAULT_INTERACT_COLLAPSED: Record<InteractSectionId, boolean> = {
   style: false,
+  fishing: true,
+  treat: true,
   keyboard: true,
   peripherals: true,
   emotions: true,
@@ -256,7 +286,7 @@ let resolvedBackendLocale: string | null = null;
 let sliderDragging = false;
 let opacitySliderDragging = false;
 let volumeSliderDragging = false;
-let currentAppVersion = '5.1.7';
+let currentAppVersion = '5.2.0';
 let cachedUpdateInfo: UpdateInfo | null = null;
 let updateBusy = false;
 let activeTab: MenuTabId = 'appearance';
@@ -273,6 +303,7 @@ let displaySelectorState: DisplaySelectorState = {
   displays: [],
 };
 let pauseHotkeyStatus: 'active' | 'conflict' | 'disabled' = 'active';
+let isWin7UlwMode = false;
 let recordingPauseHotkey = false;
 let nameTagComposing = false;
 let nameTagDebounceTimer: number | null = null;
@@ -339,6 +370,76 @@ const crownRowLabelEl = document.getElementById('crown-row-label') as HTMLSpanEl
 const crownRowEl = document.getElementById('crown-row') as HTMLDivElement | null;
 const crownLockBadgeEl = document.getElementById('crown-lock-badge') as HTMLSpanElement | null;
 const swWearCrownEl = document.getElementById('sw-wear-crown') as HTMLButtonElement | null;
+const santaHatRowEl = document.getElementById('santa-hat-row') as HTMLDivElement | null;
+const santaHatRowLabelEl = document.getElementById('santa-hat-row-label') as HTMLSpanElement | null;
+const swWearSantaHatEl = document.getElementById('sw-wear-santa-hat') as HTMLButtonElement | null;
+
+let knittingState: KnittingPersistedState = loadKnittingPersisted();
+const knittingChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('kurocat-knitting-v1') : null;
+
+function refreshKnittingStateFromStorage(): void {
+  knittingState = mergeKnittingPersisted(knittingState, loadKnittingPersisted());
+  syncSantaHatUI();
+  syncInteractCollapseUI();
+}
+
+if (knittingChannel) {
+  knittingChannel.onmessage = (ev) => {
+    const msg = ev.data as { type?: string; state?: unknown } | null;
+    if (msg?.type === 'set-state' && msg.state) {
+      knittingState = mergeKnittingPersisted(knittingState, msg.state);
+      syncSantaHatUI();
+      syncInteractCollapseUI();
+    }
+  };
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === KNITTING_STORAGE_KEY) {
+      refreshKnittingStateFromStorage();
+    }
+  });
+  window.addEventListener('focus', () => {
+    refreshKnittingStateFromStorage();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      refreshKnittingStateFromStorage();
+    }
+  });
+}
+
+function broadcastKnittingState(state: KnittingPersistedState): void {
+  const merged = mergeKnittingPersisted(loadKnittingPersisted(), state);
+  knittingState = merged;
+  saveKnittingPersisted(merged);
+  try {
+    knittingChannel?.postMessage({ type: 'set-state', state: merged });
+  } catch {
+    // ignore closed channel
+  }
+}
+
+function syncSantaHatUI(): void {
+  const unlocked = Boolean(knittingState.santaHatUnlocked);
+  const isNaiwa = settings.catBreed === 'naiwa';
+  // Keep the handmade Santa Hat completely hidden (surprise!) until the cat finishes knitting it.
+  const label = t('menu.santa_hat_label');
+  if (santaHatRowLabelEl) santaHatRowLabelEl.textContent = label;
+  if (swWearSantaHatEl) swWearSantaHatEl.setAttribute('aria-label', label);
+
+  if (santaHatRowEl) {
+    santaHatRowEl.classList.toggle('hidden', !unlocked);
+    santaHatRowEl.title = unlocked ? t('knitting.unlock_bubble') : '';
+  }
+  if (swWearSantaHatEl) {
+    setToggleSwitch('sw-wear-santa-hat', Boolean(unlocked && knittingState.wearSantaHat));
+  }
+  if (isNaiwa) {
+    document.getElementById('style-card')?.classList.toggle('hidden', !fishingState.crownUnlocked && !unlocked);
+  }
+}
 const goldRodFishingRowEl = document.getElementById('gold-rod-fishing-row') as HTMLDivElement | null;
 const goldRodFishingLabelEl = document.getElementById('gold-rod-fishing-label') as HTMLSpanElement | null;
 const swUseGoldRodFishingEl = document.getElementById('sw-use-gold-rod-fishing') as HTMLButtonElement | null;
@@ -346,8 +447,10 @@ const dafeiyuFishingNoteEl = document.getElementById('dafeiyu-fishing-note') as 
 const fishingCardEl = document.getElementById('fishing-card') as HTMLElement | null;
 const fishingCardTitleEl = document.getElementById('fishing-card-title') as HTMLSpanElement | null;
 const fishingCastsBadgeEl = document.getElementById('fishing-casts-badge') as HTMLSpanElement | null;
-const fishTypingToggleLabelEl = document.getElementById('fish-typing-toggle-label') as HTMLSpanElement | null;
-const swFishingTypingEl = document.getElementById('sw-fishing-typing') as HTMLButtonElement | null;
+const fishRuleLabelEl = document.getElementById('fish-rule-label') as HTMLSpanElement | null;
+const btnFishRuleCasualEl = document.getElementById('btn-fishrule-casual') as HTMLButtonElement | null;
+const btnFishRuleFocusEl = document.getElementById('btn-fishrule-focus') as HTMLButtonElement | null;
+const fishingModeHintEl = document.getElementById('fishing-mode-hint') as HTMLDivElement | null;
 const fishingProgressBoxEl = document.getElementById('fishing-progress-box') as HTMLDivElement | null;
 const menuTypingFillEl = document.getElementById('menu-typing-fill') as HTMLDivElement | null;
 const menuTypingTextEl = document.getElementById('menu-typing-text') as HTMLSpanElement | null;
@@ -372,6 +475,15 @@ const treatMetaSalmonEl = document.getElementById('treat-meta-salmon') as HTMLSp
 const treatMetaLobsterEl = document.getElementById('treat-meta-lobster') as HTMLSpanElement | null;
 const btnFeedTreatEl = document.getElementById('btn-feed-treat') as HTMLButtonElement | null;
 const btnFeedTreatLabelEl = document.getElementById('btn-feed-treat-label') as HTMLSpanElement | null;
+const wardrobeCurrentCharEl = document.getElementById('wardrobe-current-char') as HTMLDivElement | null;
+const tileModeFishingEl = document.getElementById('tile-mode-fishing') as HTMLDivElement | null;
+const btnTileFishingEl = document.getElementById('btn-tile-fishing') as HTMLButtonElement | null;
+const tileFishingTitleEl = document.getElementById('tile-fishing-title') as HTMLSpanElement | null;
+const tileFishingSubEl = document.getElementById('tile-fishing-sub') as HTMLSpanElement | null;
+const tileModeTreatEl = document.getElementById('tile-mode-treat') as HTMLDivElement | null;
+const btnTileTreatEl = document.getElementById('btn-tile-treat') as HTMLButtonElement | null;
+const tileTreatSubEl = document.getElementById('tile-treat-sub') as HTMLSpanElement | null;
+const treatSummaryPillEl = document.getElementById('treat-summary-pill') as HTMLSpanElement | null;
 const styleSummaryPillEl = document.getElementById('style-summary-pill') as HTMLSpanElement | null;
 const audioCardTitleEl = document.getElementById('audio-card-title') as HTMLSpanElement | null;
 const audioSummaryPillEl = document.getElementById('audio-summary-pill') as HTMLSpanElement | null;
@@ -479,14 +591,13 @@ function renderPauseHotkeyUI(): void {
 
 function formatBreedPillLabel(cat: CatSkinConfig): string {
   const displayName = localizeBreedName(cat.id, cat.name, cat.builtin);
-  if (cat.emoji) {
-    return displayName.startsWith(cat.emoji) ? displayName : `${cat.emoji} ${displayName}`;
-  }
-  return `🐱 ${displayName}`;
+  const fallbackEmoji = cat.id === 'naiwa' ? '🐸' : cat.id === 'dafeiyu' ? '🐳' : '🐱';
+  const emoji = cat.emoji || fallbackEmoji;
+  return displayName.startsWith(emoji) ? displayName : `${emoji} ${displayName}`;
 }
 
 function formatHeaderCatName(cat: CatSkinConfig): string {
-  const emoji = cat.emoji || '🐱';
+  const emoji = cat.emoji || (cat.id === 'naiwa' ? '🐸' : cat.id === 'dafeiyu' ? '🐳' : '🐱');
   const displayName = localizeBreedName(cat.id, cat.name, cat.builtin);
   const bareName =
     cat.emoji && displayName.startsWith(cat.emoji)
@@ -592,8 +703,12 @@ function updateVolumeSliderVisual(volumeVal: number | undefined, mutedFlag: bool
 function renderBreedPills(): void {
   if (!breedPillsEl) return;
 
+  const importedIds = getImportedSkinIds();
+  const hideNaiwa = isWin7UlwMode || settings.renderMode === '2d';
+  const visibleAll = hideNaiwa ? catList.filter((c) => c.id !== 'naiwa') : catList;
+  const visibleCats = visibleAll.filter((c) => !importedIds.has(c.id));
   if (breedCountEl) {
-    breedCountEl.textContent = String(catList.length);
+    breedCountEl.textContent = String(visibleAll.length);
   }
   if (breedCardEl) {
     breedCardEl.classList.toggle('is-collapsed', breedCollapsed);
@@ -602,7 +717,7 @@ function renderBreedPills(): void {
     btnBreedCollapseEl.setAttribute('aria-expanded', breedCollapsed ? 'false' : 'true');
   }
 
-  const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+  const activeCat = visibleAll.find((c) => c.id === settings.catBreed) ?? visibleAll[0];
   if (breedActivePreviewEl) {
     breedActivePreviewEl.textContent = activeCat ? formatBreedPillLabel(activeCat) : '';
     breedActivePreviewEl.classList.toggle('hidden', !breedCollapsed || !activeCat);
@@ -611,7 +726,7 @@ function renderBreedPills(): void {
   breedPillsEl.innerHTML = '';
 
   let activeBtn: HTMLButtonElement | null = null;
-  for (const cat of catList) {
+  for (const cat of visibleCats) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'breed-pill';
@@ -659,14 +774,16 @@ function applyFishingSnapshot(raw: Partial<FishingSnapshot> | null | undefined):
   const legacyIngChicken = Math.max(0, Math.floor(Number(raw.ingredients?.chicken ?? 0) || 0));
   const legacyIngSalmon = Math.max(0, Math.floor(Number(raw.ingredients?.salmon ?? 0) || 0));
   const legacyIngLobster = Math.max(0, Math.floor(Number(raw.ingredients?.lobster ?? 0) || 0));
+  const ruleMode: FishingRuleMode = normalizeFishingRuleMode(raw.ruleMode, raw.typingCountEnabled);
   fishingState = {
     ...base,
     ...raw,
     active: Boolean(raw.active),
+    ruleMode,
     playMode: raw.playMode === 'manual' ? 'manual' : 'companion',
     reelMode: raw.reelMode === 'wheel' ? 'wheel' : 'bar',
     sceneId: normalizeFishingSceneId(raw.sceneId),
-    typingCountEnabled: Boolean(raw.typingCountEnabled),
+    typingCountEnabled: ruleMode === 'focus',
     keysPerCast: KEYS_PER_FISHING_CAST,
     typingProgress:
       typeof raw.typingProgress === 'number' && Number.isFinite(raw.typingProgress)
@@ -733,6 +850,12 @@ function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
     case 'stop':
       fishingState.active = false;
       break;
+    case 'set-rule-mode': {
+      const next = normalizeFishingRuleMode(cmd.mode);
+      fishingState.ruleMode = next;
+      fishingState.typingCountEnabled = next === 'focus';
+      break;
+    }
     case 'set-reel-mode':
       fishingState.reelMode = cmd.mode;
       break;
@@ -742,9 +865,12 @@ function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
     case 'set-scene':
       fishingState.sceneId = normalizeFishingSceneId(cmd.sceneId);
       break;
-    case 'set-typing-count':
-      fishingState.typingCountEnabled = Boolean(cmd.enabled);
+    case 'set-typing-count': {
+      const next: FishingRuleMode = cmd.enabled ? 'focus' : 'casual';
+      fishingState.ruleMode = next;
+      fishingState.typingCountEnabled = next === 'focus';
       break;
+    }
     case 'exchange-treat':
       if (fishingState.ingredients[cmd.flavor] >= 1) {
         fishingState.ingredients[cmd.flavor] -= 1;
@@ -752,6 +878,7 @@ function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
       }
       break;
     case 'feed-treat':
+      if (isNonCatBreedId(settings.catBreed)) break;
       if (fishingState.treatBag[cmd.flavor] >= 1) {
         fishingState.treatBag[cmd.flavor] -= 1;
         settings.treatFedCount = (settings.treatFedCount ?? 0) + 1;
@@ -802,14 +929,10 @@ function syncCustomBilingualLabels(): void {
       ? t('menu.dafeiyu_fishing_note_crown')
       : t('menu.dafeiyu_fishing_note');
   }
-  if (fishingCardTitleEl) fishingCardTitleEl.textContent = t('menu.section_fishing');
-  const typingToggleLabel = t('menu.fishing_typing_toggle', { keys: KEYS_PER_FISHING_CAST });
-  if (fishTypingToggleLabelEl) {
-    fishTypingToggleLabelEl.textContent = typingToggleLabel;
-  }
-  if (swFishingTypingEl) {
-    swFishingTypingEl.setAttribute('aria-label', typingToggleLabel);
-  }
+  if (fishingCardTitleEl) fishingCardTitleEl.textContent = t('menu.section_fishing_settings');
+  if (fishRuleLabelEl) fishRuleLabelEl.textContent = t('menu.fishing_rule_mode');
+  if (btnFishRuleCasualEl) btnFishRuleCasualEl.textContent = t('menu.fishing_rule_casual');
+  if (btnFishRuleFocusEl) btnFishRuleFocusEl.textContent = t('menu.fishing_rule_focus');
   if (menuTypingPrivacyEl) menuTypingPrivacyEl.textContent = t('menu.fishing_typing_privacy');
   if (fishReelLabelEl) fishReelLabelEl.textContent = t('menu.fishing_reel_mode');
   if (btnFishReelBarEl) btnFishReelBarEl.textContent = t('menu.fishing_reel_bar');
@@ -817,7 +940,7 @@ function syncCustomBilingualLabels(): void {
   if (fishPlayLabelEl) fishPlayLabelEl.textContent = t('menu.fishing_play_mode');
   if (btnFishPlayCompanionEl) btnFishPlayCompanionEl.textContent = t('menu.fishing_play_companion');
   if (btnFishPlayManualEl) btnFishPlayManualEl.textContent = t('menu.fishing_play_manual');
-  if (treatCardTitleEl) treatCardTitleEl.textContent = t('menu.section_treat_feed');
+  if (treatCardTitleEl) treatCardTitleEl.textContent = t('menu.section_treat_flavors');
   if (treatLabelLobsterEl) {
     const lobsterLabel = t('menu.treat_flavor_lobster');
     treatLabelLobsterEl.textContent = lobsterLabel;
@@ -848,15 +971,22 @@ function syncFishingUI(): void {
     dafeiyuFishingNoteEl.classList.toggle('hidden', !isDafeiyu);
   }
 
-  // Secret Easter-egg Golden Crown: completely hidden until actually caught & unlocked!
+  // Secret Easter-egg Golden Crown: completely hidden until actually caught & unlocked (supported on Cats, DaFeiYu & Naiwa!)
+  const showCrownRow = Boolean(fishingState.crownUnlocked);
   if (crownRowEl) {
-    crownRowEl.classList.toggle('hidden', !fishingState.crownUnlocked);
+    crownRowEl.classList.toggle('hidden', !showCrownRow);
   }
+  if (settings.catBreed === 'naiwa') {
+    document
+      .getElementById('style-card')
+      ?.classList.toggle('hidden', !showCrownRow && !knittingState.santaHatUnlocked);
+  }
+  syncSantaHatUI();
   if (crownLockBadgeEl) {
     crownLockBadgeEl.classList.add('hidden');
   }
   if (swWearCrownEl) {
-    swWearCrownEl.classList.toggle('hidden', !fishingState.crownUnlocked);
+    swWearCrownEl.classList.toggle('hidden', !showCrownRow);
     setToggleSwitch('sw-wear-crown', Boolean(fishingState.crownUnlocked && fishingState.wearCrown));
   }
   const hasGoldRod = Boolean(fishingState.goldRodUnlocked || fishingState.crownUnlocked);
@@ -868,25 +998,60 @@ function syncFishingUI(): void {
     setToggleSwitch('sw-use-gold-rod-fishing', usingGoldRod);
   }
 
-  // Casts badge & typing progress
+  // Fishing rule mode ('casual' unlimited + 10-15s bite vs 'focus' anti-slack 500 inputs = 1 cast)
+  const ruleMode: FishingRuleMode = normalizeFishingRuleMode(
+    fishingState.ruleMode,
+    fishingState.typingCountEnabled,
+  );
+  const isFocusMode = ruleMode === 'focus';
+  const isUnlimited = isFishingUnlimitedCasts({ ruleMode });
+  const keysPerCast = Math.max(1, Math.floor(fishingState.keysPerCast || KEYS_PER_FISHING_CAST));
+
+  // Casts badge & mode hint
   const casts = Math.max(0, Math.floor(fishingState.fishingCasts));
+  let castsSummaryText = '';
+  if (FISHING_UNLIMITED_CASTS_TEST) {
+    castsSummaryText = t('menu.fishing_casts_unlimited');
+  } else if (isUnlimited) {
+    castsSummaryText = t('menu.fishing_casts_casual');
+  } else {
+    castsSummaryText = t('menu.fishing_casts_left', { count: casts });
+  }
   if (fishingCastsBadgeEl) {
-    if (FISHING_UNLIMITED_CASTS_TEST) {
-      fishingCastsBadgeEl.textContent = t('menu.fishing_casts_unlimited');
-      fishingCastsBadgeEl.classList.remove('is-empty');
-    } else {
-      fishingCastsBadgeEl.textContent = t('menu.fishing_casts_left', { count: casts });
-      fishingCastsBadgeEl.classList.toggle('is-empty', casts <= 0);
-    }
+    fishingCastsBadgeEl.textContent = castsSummaryText;
+    fishingCastsBadgeEl.classList.toggle('is-empty', !FISHING_UNLIMITED_CASTS_TEST && !isUnlimited && casts <= 0);
   }
 
-  // Typing-to-cast opt-in switch & progress bar (strictly off by default)
-  const typingEnabled = Boolean(fishingState.typingCountEnabled);
-  setToggleSwitch('sw-fishing-typing', typingEnabled);
-  if (fishingProgressBoxEl) {
-    fishingProgressBoxEl.classList.toggle('hidden', !typingEnabled);
+  // Scheme D Hero Tile 1: Fishing
+  if (tileModeFishingEl) {
+    tileModeFishingEl.classList.toggle('is-active', fishingState.active);
   }
-  const keysPerCast = Math.max(1, Math.floor(fishingState.keysPerCast || KEYS_PER_FISHING_CAST));
+  if (btnTileFishingEl) {
+    btnTileFishingEl.setAttribute('aria-pressed', fishingState.active ? 'true' : 'false');
+  }
+  if (tileFishingTitleEl) {
+    tileFishingTitleEl.textContent = fishingState.active
+      ? t('menu.tile_fishing_active')
+      : t('menu.tile_fishing_title');
+  }
+  if (tileFishingSubEl) {
+    tileFishingSubEl.textContent = castsSummaryText;
+  }
+
+  document.querySelectorAll<HTMLButtonElement>('[data-fishrule]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.fishrule === ruleMode);
+  });
+  if (fishingModeHintEl) {
+    fishingModeHintEl.textContent = isFocusMode
+      ? t('menu.fishing_rule_focus_hint', { keys: keysPerCast })
+      : t('menu.fishing_rule_casual_hint');
+    fishingModeHintEl.classList.toggle('hidden', !isFocusMode);
+  }
+
+  // Input progress bar is automatically enabled & visible in Focus (anti-slack) mode
+  if (fishingProgressBoxEl) {
+    fishingProgressBoxEl.classList.toggle('hidden', !isFocusMode);
+  }
   const prog = Math.max(0, Math.min(keysPerCast, Math.floor(fishingState.typingProgress)));
   const pct = Math.min(100, Math.max(0, (prog / keysPerCast) * 100));
   if (menuTypingFillEl) {
@@ -961,17 +1126,40 @@ function syncFishingUI(): void {
     treatMetaLobsterEl.textContent = `×${lobsterStock}`;
   }
 
-  // Feed action button
+  // Feed action button (strictly disabled for non-cat characters such as Naiwa & DaFeiYu!)
+  const isNonCat = isNonCatBreedId(settings.catBreed);
   const selectedStock = fishingState.treatBag[activeFlavor] + fishingState.ingredients[activeFlavor];
-  const canFeed = selectedStock >= 1;
+  const canFeed = !isNonCat && selectedStock >= 1;
   if (btnFeedTreatEl) {
     btnFeedTreatEl.disabled = !canFeed;
     btnFeedTreatEl.classList.toggle('is-empty', !canFeed);
   }
   if (btnFeedTreatLabelEl) {
-    btnFeedTreatLabelEl.textContent = canFeed
-      ? t('menu.treat_feed_action')
-      : t('menu.treat_feed_empty');
+    btnFeedTreatLabelEl.textContent = isNonCat
+      ? t('menu.treat_feed_cats_only')
+      : canFeed
+        ? t('menu.treat_feed_action')
+        : t('menu.treat_feed_empty');
+  }
+
+  // Scheme D Hero Tile 2: Feed Treat + Collapsible Flavor Summary Pill
+  const activeFlavorName = t(`menu.treat_flavor_${activeFlavor}`);
+  const treatSubText = isNonCat
+    ? t('menu.treat_feed_cats_only')
+    : `${activeFlavorName} ×${selectedStock}`;
+  if (tileModeTreatEl) {
+    tileModeTreatEl.classList.toggle('is-disabled', isNonCat);
+    tileModeTreatEl.classList.toggle('is-empty', !isNonCat && selectedStock <= 0);
+  }
+  if (btnTileTreatEl) {
+    btnTileTreatEl.disabled = isNonCat;
+  }
+  if (tileTreatSubEl) {
+    tileTreatSubEl.textContent = treatSubText;
+  }
+  if (treatSummaryPillEl) {
+    treatSummaryPillEl.textContent = treatSubText;
+    treatSummaryPillEl.classList.toggle('hidden', !interactCollapsed.treat);
   }
 }
 
@@ -987,14 +1175,15 @@ function syncInteractCollapseUI(): void {
           : 'menu.kb_65_short';
   if (styleSummaryPillEl) {
     const modeLabel =
-      settings.catBreed === 'dafeiyu' || settings.renderMode === '2d'
+      settings.renderMode === '2d' || settings.catBreed === 'dafeiyu'
         ? t('menu.render_2d_short')
         : t('menu.render_3d_short');
     const extras: string[] = [];
-    if (settings.catBreed !== 'dafeiyu') {
+    if (!isNonCatBreedId(settings.catBreed)) {
       if (settings.headphoneMode === 'on') extras.push('🎧');
-      if (fishingState.crownUnlocked && fishingState.wearCrown) extras.push('👑');
     }
+    if (fishingState.crownUnlocked && fishingState.wearCrown) extras.push('👑');
+    if (knittingState.santaHatUnlocked && knittingState.wearSantaHat) extras.push('🎅');
     styleSummaryPillEl.textContent = extras.length > 0 ? `${modeLabel} · ${extras.join('')}` : modeLabel;
     styleSummaryPillEl.classList.toggle('hidden', !interactCollapsed.style);
   }
@@ -1058,10 +1247,17 @@ function syncInteractCollapseUI(): void {
   (Object.keys(interactCollapsed) as InteractSectionId[]).forEach((sectionId) => {
     const collapsed = interactCollapsed[sectionId];
     const card = document.querySelector<HTMLElement>(`[data-collapse-card="${sectionId}"]`);
-    const btn = document.querySelector<HTMLButtonElement>(`[data-collapse-toggle="${sectionId}"]`);
     if (card) card.classList.toggle('is-collapsed', collapsed);
-    if (btn) btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    document
+      .querySelectorAll<HTMLButtonElement>(`[data-collapse-toggle="${sectionId}"]`)
+      .forEach((btn) => {
+        btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+        btn.classList.toggle('is-open', !collapsed);
+      });
   });
+  if (treatSummaryPillEl) {
+    treatSummaryPillEl.classList.toggle('hidden', !interactCollapsed.treat);
+  }
 }
 
 function normalizeTreatFlavor(raw: string | undefined): FishingTreatFlavor {
@@ -1367,9 +1563,8 @@ function syncUI(): void {
     btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
   });
 
-  const isDafeiyu = settings.catBreed === 'dafeiyu';
-  const activeCatForDecor = catList.find((c) => c.id === settings.catBreed);
-  const hideCatDecor = shouldHideCatDecor(activeCatForDecor);
+  const isNonCat = isNonCatBreedId(settings.catBreed);
+  const hideCatDecor = shouldHideCatDecor(activeCat) || isNonCat;
   const curBreedId = (settings.catBreed || 'black').trim();
   const activeTagEntry: CatNameTagEntry = resolveCatNameTagEntry(
     curBreedId,
@@ -1380,8 +1575,16 @@ function syncUI(): void {
   const breedSwitched = lastSyncedTagBreed !== curBreedId;
   lastSyncedTagBreed = curBreedId;
 
-  document.getElementById('render-mode-row')?.classList.toggle('hidden', hideCatDecor);
+  const isDafeiyu = settings.catBreed === 'dafeiyu';
+  const isNaiwa = settings.catBreed === 'naiwa';
+  // DaFeiYu is 2D-only and Naiwa / custom 3D models are 3D-only — hide render mode switcher (and its divider)!
+  document.getElementById('render-mode-row')?.classList.toggle('hidden', hideCatDecor || isWin7UlwMode);
+  document.getElementById('render-mode-divider')?.classList.toggle('hidden', hideCatDecor || isWin7UlwMode);
   document.getElementById('treat-card')?.classList.toggle('hidden', hideCatDecor);
+  // Naiwa wears 3D hats/glasses in Plaza Accessories + unlocked Golden Crown / Knitted Santa Hat in style-card
+  document
+    .getElementById('style-card')
+    ?.classList.toggle('hidden', isNaiwa && !fishingState.crownUnlocked && !knittingState.santaHatUnlocked);
   const collarRowEl = document.getElementById('collar-row');
   if (collarRowEl) {
     collarRowEl.classList.toggle('hidden', hideCatDecor);
@@ -1422,7 +1625,7 @@ function syncUI(): void {
   });
   const headphoneRowEl = document.getElementById('headphone-row');
   if (headphoneRowEl) {
-    headphoneRowEl.classList.toggle('hidden', isDafeiyu);
+    headphoneRowEl.classList.toggle('hidden', isNonCat);
   }
 
   const tabletMode =
@@ -1434,7 +1637,7 @@ function syncUI(): void {
   });
   const tabletRowEl = document.getElementById('tablet-row');
   if (tabletRowEl) {
-    tabletRowEl.classList.toggle('hidden', isDafeiyu);
+    tabletRowEl.classList.toggle('hidden', isNonCat);
   }
 
   const gamepadMode =
@@ -1460,15 +1663,19 @@ function syncUI(): void {
   document.getElementById('eye-gaze-divider')?.classList.toggle('hidden', isDafeiyu);
   const gamepadRowEl = document.getElementById('gamepad-row');
   if (gamepadRowEl) {
-    gamepadRowEl.classList.toggle('hidden', isDafeiyu);
+    gamepadRowEl.classList.toggle('hidden', isNonCat);
   }
 
   syncFishingUI();
+  syncInlineWardrobe();
 
   const headerEl = document.getElementById('menu-header');
   if (headerEl && activeCat) {
     headerEl.textContent = formatHeaderCatName(activeCat);
     headerEl.style.color = activeCat.accentColor || '#c8f538';
+  }
+  if (wardrobeCurrentCharEl && activeCat) {
+    wardrobeCurrentCharEl.textContent = formatBreedPillLabel(activeCat);
   }
 
   if (!updateBusy) {
@@ -1694,11 +1901,20 @@ async function bootstrap(): Promise<void> {
     }
 
     const target = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-action], [data-emotion], [data-treatflavor], [data-fishreel], [data-fishplay], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-hoverfade], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-livechroma]',
+      '[data-action], [data-emotion], [data-treatflavor], [data-fishrule], [data-fishreel], [data-fishplay], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-hoverfade], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-livechroma]',
     );
     if (!target) return;
 
     void initReadyPromise.then(() => {
+      const fishRuleAttr = target.dataset.fishrule;
+      if (fishRuleAttr === 'casual' || fishRuleAttr === 'focus') {
+        fishingState.ruleMode = fishRuleAttr;
+        fishingState.typingCountEnabled = fishRuleAttr === 'focus';
+        syncFishingUI();
+        void sendFishingCommand({ action: 'set-rule-mode', mode: fishRuleAttr });
+        return;
+      }
+
       const fishReelAttr = target.dataset.fishreel;
       if (fishReelAttr === 'bar' || fishReelAttr === 'wheel') {
         fishingState.reelMode = fishReelAttr;
@@ -1777,7 +1993,11 @@ async function bootstrap(): Promise<void> {
 
       const renderModeAttr = target.dataset.rendermode;
       if (renderModeAttr === '2d' || renderModeAttr === '3d') {
-        void applySettingsPatch({ renderMode: renderModeAttr });
+        const patch: Partial<AppSettings> = { renderMode: renderModeAttr };
+        if (renderModeAttr === '2d' && settings.catBreed === 'naiwa') {
+          patch.catBreed = 'black';
+        }
+        void applySettingsPatch(patch);
         return;
       }
 
@@ -1796,7 +2016,7 @@ async function bootstrap(): Promise<void> {
       const tagMatAttr = target.dataset.tagmat;
       if (isNameTagMaterial(tagMatAttr)) {
         const curId = (settings.catBreed || 'black').trim();
-        if (curId !== 'dafeiyu') {
+        if (!isNonCatBreedId(curId)) {
           const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
           const curEntry = resolveCatNameTagEntry(
             curId,
@@ -1856,7 +2076,9 @@ async function bootstrap(): Promise<void> {
           nameTagDebounceTimer = null;
         }
         nameTagComposing = false;
-        void applySettingsPatch({ catBreed: breedAttr });
+        const patch: Partial<AppSettings> = { catBreed: breedAttr };
+        if (breedAttr === 'naiwa') patch.renderMode = '3d';
+        void applySettingsPatch(patch);
         return;
       }
 
@@ -1985,6 +2207,9 @@ async function bootstrap(): Promise<void> {
         case 'copy-hooks':
           void copyAgentHooksConfig();
           break;
+        case 'open-wardrobe':
+          void invoke('open_wardrobe_window').catch(() => {});
+          break;
         case 'open-tail-picker':
           void invoke('open_tail_picker_from_menu');
           break;
@@ -1992,16 +2217,23 @@ async function bootstrap(): Promise<void> {
           void sendFishingCommand({ action: fishingState.active ? 'stop' : 'start' });
           break;
         case 'toggle-fishing-typing': {
-          const nextEnabled = !fishingState.typingCountEnabled;
-          fishingState.typingCountEnabled = nextEnabled;
+          const nextMode: FishingRuleMode = fishingState.ruleMode === 'focus' ? 'casual' : 'focus';
+          fishingState.ruleMode = nextMode;
+          fishingState.typingCountEnabled = nextMode === 'focus';
           syncFishingUI();
-          void sendFishingCommand({ action: 'set-typing-count', enabled: nextEnabled });
+          void sendFishingCommand({ action: 'set-rule-mode', mode: nextMode });
           break;
         }
         case 'feed-treat': {
+          if (isNonCatBreedId(settings.catBreed)) break;
           const flavor = normalizeTreatFlavor(settings.treatFlavor);
           if (fishingState.treatBag[flavor] >= 1 || fishingState.ingredients[flavor] >= 1) {
             void sendFishingCommand({ action: 'feed-treat', flavor });
+          } else {
+            // If current flavor is empty, auto-expand the flavor drawer so user can switch or see stock
+            interactCollapsed.treat = false;
+            saveInteractCollapsed(interactCollapsed);
+            syncInteractCollapseUI();
           }
           break;
         }
@@ -2009,8 +2241,26 @@ async function bootstrap(): Promise<void> {
           if (fishingState.crownUnlocked) {
             const nextWear = !fishingState.wearCrown;
             fishingState.wearCrown = nextWear;
+            if (nextWear && knittingState.wearSantaHat) {
+              knittingState = { ...knittingState, wearSantaHat: false };
+              broadcastKnittingState(knittingState);
+            }
             syncFishingUI();
+            syncInteractCollapseUI();
             void sendFishingCommand({ action: 'toggle-crown', wear: nextWear });
+          }
+          break;
+        case 'toggle-wear-santa-hat':
+          if (knittingState.santaHatUnlocked) {
+            const nextWear = !knittingState.wearSantaHat;
+            knittingState = { ...knittingState, wearSantaHat: nextWear };
+            if (nextWear && fishingState.wearCrown) {
+              fishingState.wearCrown = false;
+              void sendFishingCommand({ action: 'toggle-crown', wear: false });
+            }
+            broadcastKnittingState(knittingState);
+            syncFishingUI();
+            syncInteractCollapseUI();
           }
           break;
         case 'toggle-gold-rod':
@@ -2121,7 +2371,7 @@ async function bootstrap(): Promise<void> {
     const flush = () => {
       nameTagDebounceTimer = null;
       const curId = (settings.catBreed || 'black').trim();
-      if (curId === 'dafeiyu') return;
+      if (isNonCatBreedId(curId)) return;
       const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
       const curEntry = resolveCatNameTagEntry(
         curId,
@@ -2220,7 +2470,7 @@ async function bootstrap(): Promise<void> {
         nameTagInputEl.value = '';
       }
       const curId = (settings.catBreed || 'black').trim();
-      if (curId === 'dafeiyu') return;
+      if (isNonCatBreedId(curId)) return;
       const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
       const curEntry = resolveCatNameTagEntry(
         curId,
@@ -2240,10 +2490,12 @@ async function bootstrap(): Promise<void> {
   }
 
   let inTauri = true;
+  let loadedWardrobeState: WardrobeState | null = null;
   try {
     const [
       loadedSettings,
       loadedCats,
+      loadedWardrobe,
       ver,
       cachedUpd,
       resolvedLoc,
@@ -2254,6 +2506,7 @@ async function bootstrap(): Promise<void> {
     ] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
+      invoke<WardrobeState | null>('get_wardrobe_state').catch(() => null),
       invoke<string>('get_app_version'),
       invoke<UpdateInfo | null>('get_cached_update_info').catch(() => null),
       invoke<string>('get_resolved_locale').catch(() => ''),
@@ -2270,14 +2523,23 @@ async function bootstrap(): Promise<void> {
       invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
     ]);
     settings = loadedSettings;
+    loadedWardrobeState = loadedWardrobe;
     adminStatus = loadedAdmin;
     petRuntimeStatus = loadedRuntime;
     displaySelectorState = loadedDisplays;
     if (loadedFishing) {
       applyFishingSnapshot(loadedFishing);
     }
+    // Smart default tab: idle -> Appearance (2-click cat switch); active fishing -> Interact (2-click stop/adjust)
+    activeTab = fishingState.active ? 'interact' : 'appearance';
+    const filterRemovedBuiltins = (list: CatSkinConfig[]) =>
+      list.filter(
+        (c) =>
+          c.builtin === false ||
+          (c.id !== 'silver-shaded' && c.id !== 'maodie' && c.id !== 'banana-cat' && c.id !== 'doge'),
+      );
     if (Array.isArray(loadedCats) && loadedCats.length > 0) {
-      catList = loadedCats;
+      catList = filterRemovedBuiltins(loadedCats);
     }
     if (ver) {
       currentAppVersion = ver;
@@ -2365,9 +2627,14 @@ async function bootstrap(): Promise<void> {
     if (qTyping !== null && Number.isFinite(Number(qTyping))) {
       fishingState.typingProgress = Math.max(0, Math.floor(Number(qTyping)));
     }
+    const qRule = params.get('rule');
     const qTypingOn = params.get('typingOn');
-    if (qTypingOn === '1' || qTypingOn === 'true') {
+    if (qRule === 'focus' || qTypingOn === '1' || qTypingOn === 'true') {
+      fishingState.ruleMode = 'focus';
       fishingState.typingCountEnabled = true;
+    } else if (qRule === 'casual') {
+      fishingState.ruleMode = 'casual';
+      fishingState.typingCountEnabled = false;
     }
     const qCrown = params.get('crown');
     if (qCrown === '1') {
@@ -2383,6 +2650,14 @@ async function bootstrap(): Promise<void> {
       fishingState.useGoldRod = true;
       fishingState.dexCounts.crown = 1;
     }
+    const qSanta = params.get('santa');
+    if (qSanta === '1') {
+      knittingState = { ...knittingState, totalSeconds: KNITTING_TARGET_SECONDS, santaHatUnlocked: true, wearSantaHat: true, santaHatBubbleDismissed: true };
+    } else if (qSanta === 'unlocked') {
+      knittingState = { ...knittingState, totalSeconds: KNITTING_TARGET_SECONDS, santaHatUnlocked: true, wearSantaHat: false, santaHatBubbleDismissed: true };
+    } else if (qSanta === 'knitting') {
+      knittingState = { ...knittingState, totalSeconds: Math.round(KNITTING_TARGET_SECONDS * 0.48), santaHatUnlocked: false, wearSantaHat: false, santaHatBubbleDismissed: false };
+    }
     const qIng = params.get('ing');
     if (qIng) {
       const [c, s, l] = qIng.split(',').map((v) => Math.max(0, Math.floor(Number(v) || 0)));
@@ -2396,16 +2671,14 @@ async function bootstrap(): Promise<void> {
       const [c, s, l] = qBag.split(',').map((v) => Math.max(0, Math.floor(Number(v) || 0)));
       fishingState.treatBag = { chicken: c ?? 0, salmon: s ?? 0, lobster: l ?? 0 };
     }
-    // Populate all 7 built-in characters (+ optional ?custom=N for multi-skin layout verification outside Tauri)
+    // Populate built-in characters (+ optional ?custom=N for multi-skin layout verification outside Tauri)
     catList = [
       ...DEFAULT_BUILTIN_CATS.slice(0, 2),
       { ...DEFAULT_BUILTIN_CATS[0], id: 'orange-tabby', name: '大橘猫', emoji: '🍊', furColor: '#e89844', accentColor: '#ff9f43', builtin: true },
       { ...DEFAULT_BUILTIN_CATS[0], id: 'calico', name: '三花猫', emoji: '🌸', furColor: '#fbf7f0', accentColor: '#ff7eb3', builtin: true },
       { ...DEFAULT_BUILTIN_CATS[0], id: 'tuxedo', name: '奶牛猫', emoji: '🐄', furColor: '#1a1b1f', accentColor: '#d0d7de', builtin: true },
       { ...DEFAULT_BUILTIN_CATS[0], id: 'siamese', name: '暹罗猫', emoji: '☕', furColor: '#eee5d8', accentColor: '#c9a679', builtin: true },
-      DEFAULT_BUILTIN_CATS[2],
-      DEFAULT_BUILTIN_CATS[3],
-      DEFAULT_BUILTIN_CATS[4],
+      ...DEFAULT_BUILTIN_CATS.slice(2),
     ];
     const customN = Math.max(0, Math.min(24, Number(params.get('custom') || '0') || 0));
     for (let i = 1; i <= customN; i++) {
@@ -2421,6 +2694,41 @@ async function bootstrap(): Promise<void> {
     }
   }
   inTauriMode = inTauri;
+  initInlineWardrobe({
+    isTauri: () => inTauriMode,
+    getCatBreed: () => settings.catBreed || 'black',
+    getRenderMode: () => (settings.renderMode === '2d' ? '2d' : '3d'),
+    onAppliedSkin: (nextSettings, nextWardrobe) => {
+      if (nextSettings && typeof nextSettings === 'object') {
+        settings = nextSettings as AppSettings;
+      }
+      setInlineWardrobeState(nextWardrobe);
+      syncUI();
+    },
+    onRefreshRequested: async () => {
+      if (!inTauriMode) return;
+      try {
+        const [latestSettings, latestCats, latestWardrobe] = await Promise.all([
+          invoke<AppSettings>('get_settings'),
+          invoke<CatSkinConfig[]>('get_cats'),
+          invoke<WardrobeState | null>('get_wardrobe_state').catch(() => null),
+        ]);
+        settings = latestSettings;
+        if (Array.isArray(latestCats) && latestCats.length > 0) {
+          catList = latestCats.filter(
+            (c) =>
+              c.builtin === false ||
+              (c.id !== 'silver-shaded' && c.id !== 'maodie' && c.id !== 'banana-cat' && c.id !== 'doge'),
+          );
+        }
+        if (latestWardrobe) setInlineWardrobeState(latestWardrobe);
+        syncUI();
+      } catch {}
+    },
+  });
+  if (loadedWardrobeState) {
+    setInlineWardrobeState(loadedWardrobeState);
+  }
   await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
   onLocaleLoaded(() => {
     syncUI();
@@ -2452,6 +2760,7 @@ async function bootstrap(): Promise<void> {
       pauseHotkeyStatus = hkStatus;
     }
     if (isWin7) {
+      isWin7UlwMode = true;
       document.documentElement.classList.add('win7-ulw-mode');
     }
     syncUI();
@@ -2490,6 +2799,20 @@ async function bootstrap(): Promise<void> {
       recordingPauseHotkey = false;
       renderPauseHotkeyUI();
     }
+  });
+
+  // Disable the browser's default right-click menu on the menu page (#237),
+  // while keeping native copy/paste context menus inside text inputs.
+  window.addEventListener('contextmenu', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        'input[type="text"], input[type="search"], input[type="url"], input:not([type]), textarea, [contenteditable="true"]',
+      )
+    ) {
+      return;
+    }
+    e.preventDefault();
   });
 
   window.addEventListener('click', (e) => {
@@ -2549,7 +2872,8 @@ async function bootstrap(): Promise<void> {
       e.key === 'Escape' &&
       !e.isComposing &&
       !nameTagComposing &&
-      document.activeElement !== nameTagInputEl
+      document.activeElement !== nameTagInputEl &&
+      !isInlineTextInputFocused()
     ) {
       closeMenu();
     }
@@ -2697,6 +3021,13 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  await listen<WardrobeState>('kuro-wardrobe', (ev) => {
+    if (ev.payload) {
+      setInlineWardrobeState(ev.payload);
+      renderBreedPills();
+    }
+  });
+
   await listen<FishingSnapshot>('kuro-fishing-state', (ev) => {
     applyFishingSnapshot(ev.payload);
     syncFishingUI();
@@ -2704,7 +3035,11 @@ async function bootstrap(): Promise<void> {
 
   await listen<CatSkinConfig[]>('kuro-cats', (ev) => {
     if (Array.isArray(ev.payload) && ev.payload.length > 0) {
-      catList = ev.payload;
+      catList = ev.payload.filter(
+        (c) =>
+          c.builtin === false ||
+          (c.id !== 'silver-shaded' && c.id !== 'maodie' && c.id !== 'banana-cat' && c.id !== 'doge'),
+      );
       syncUI();
     }
   });
@@ -2734,6 +3069,7 @@ async function bootstrap(): Promise<void> {
       const [
         latestSettings,
         latestCats,
+        latestWardrobe,
         cachedUpd,
         resolvedLoc,
         hkStatus,
@@ -2743,6 +3079,7 @@ async function bootstrap(): Promise<void> {
       ] = await Promise.all([
         invoke<AppSettings>('get_settings'),
         invoke<CatSkinConfig[]>('get_cats'),
+        invoke<WardrobeState | null>('get_wardrobe_state').catch(() => null),
         invoke<UpdateInfo | null>('get_cached_update_info').catch(() => null),
         invoke<string>('get_resolved_locale').catch(() => ''),
         invoke<string>('get_pause_hotkey_status').catch(() => 'active'),
@@ -2753,11 +3090,17 @@ async function bootstrap(): Promise<void> {
         invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
       ]);
       settings = latestSettings;
+      knittingState = loadKnittingPersisted();
+      if (latestWardrobe) {
+        setInlineWardrobeState(latestWardrobe);
+      }
       petRuntimeStatus = latestRuntime;
       displaySelectorState = latestDisplays;
       if (latestFishing) {
         applyFishingSnapshot(latestFishing);
       }
+      // Smart default tab each time menu opens: idle -> Appearance (2-click cat switch); active fishing -> Interact
+      switchTab(fishingState.active ? 'interact' : 'appearance');
       recordingPauseHotkey = false;
       nameTagComposing = false;
       if (nameTagDebounceTimer !== null) {
@@ -2768,7 +3111,11 @@ async function bootstrap(): Promise<void> {
         pauseHotkeyStatus = hkStatus;
       }
       if (Array.isArray(latestCats) && latestCats.length > 0) {
-        catList = latestCats;
+        catList = latestCats.filter(
+          (c) =>
+            c.builtin === false ||
+            (c.id !== 'silver-shaded' && c.id !== 'maodie' && c.id !== 'banana-cat' && c.id !== 'doge'),
+        );
       }
       if (cachedUpd) {
         cachedUpdateInfo = cachedUpd;

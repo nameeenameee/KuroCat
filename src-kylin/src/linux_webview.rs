@@ -10,6 +10,7 @@ pub(crate) struct LinuxInputRegionSpec {
     pub scale_millis: u16,
     pub peek_edge: &'static str,
     pub banner_open: bool,
+    pub headroom_banner_open: bool,
     pub top_offset_log: i32,
     pub left_offset_log: i32,
     pub right_offset_log: i32,
@@ -101,6 +102,18 @@ pub(crate) fn build_linux_input_region_shape(
         return LinuxInputRegionShape::FullWindow;
     }
     if spec.locked {
+        if spec.headroom_banner_open {
+            let top_off = spec.top_offset_log.clamp(0, (spec.win_log_h - 1).max(0));
+            let stage_h = (spec.win_log_h - top_off).max(1);
+            let top_h = (crate::headroom_banner_hit_height_log(
+                f64::from(top_off),
+                f64::from(stage_h),
+                spec.peek_edge,
+            )
+            .ceil() as i32)
+                .clamp(1, spec.win_log_h);
+            return LinuxInputRegionShape::Rects(vec![(0, 0, spec.win_log_w, top_h)]);
+        }
         return LinuxInputRegionShape::Empty;
     }
 
@@ -208,6 +221,17 @@ pub(crate) fn build_linux_input_region_shape(
             win_w,
             win_h,
         );
+    }
+
+    if spec.headroom_banner_open {
+        let top_h = (crate::headroom_banner_hit_height_log(
+            f64::from(top_off),
+            f64::from(stage_h),
+            spec.peek_edge,
+        )
+        .ceil() as i32)
+            .clamp(1, win_h);
+        rects.push((0, 0, win_w, top_h));
     }
 
     if let Some(picker_rects) = spec.picker_rects {

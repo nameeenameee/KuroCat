@@ -346,6 +346,7 @@ pub(crate) struct LinuxInputRegionSpec {
     pub scale_millis: u16,
     pub peek_edge: &'static str,
     pub banner_open: bool,
+    pub headroom_banner_open: bool,
     pub top_offset_log: i32,
     pub left_offset_log: i32,
     pub right_offset_log: i32,
@@ -445,6 +446,18 @@ pub(crate) fn build_linux_input_region_shape(
         return LinuxInputRegionShape::FullWindow;
     }
     if spec.locked {
+        if spec.headroom_banner_open {
+            let top_off = spec.top_offset_log.clamp(0, (spec.win_log_h - 1).max(0));
+            let stage_h = (spec.win_log_h - top_off).max(1);
+            let top_h = (crate::headroom_banner_hit_height_log(
+                f64::from(top_off),
+                f64::from(stage_h),
+                spec.peek_edge,
+            )
+            .ceil() as i32)
+                .clamp(1, spec.win_log_h);
+            return LinuxInputRegionShape::Rects(vec![(0, 0, spec.win_log_w, top_h)]);
+        }
         return LinuxInputRegionShape::Empty;
     }
 
@@ -558,6 +571,17 @@ pub(crate) fn build_linux_input_region_shape(
         );
     }
 
+    if spec.headroom_banner_open {
+        let top_h = (crate::headroom_banner_hit_height_log(
+            f64::from(top_off),
+            f64::from(stage_h),
+            spec.peek_edge,
+        )
+        .ceil() as i32)
+            .clamp(1, win_h);
+        rects.push((0, 0, win_w, top_h));
+    }
+
     if let Some(picker_rects) = spec.picker_rects {
         for &(x, y, w, h) in &picker_rects {
             if w > 0 && h > 0 {
@@ -666,6 +690,7 @@ mod tests {
             scale_millis: 1000,
             peek_edge: "none",
             banner_open: false,
+            headroom_banner_open: false,
             top_offset_log: 0,
             left_offset_log: 0,
             right_offset_log: 0,
@@ -721,11 +746,32 @@ mod tests {
             win_log_h: 500,
             top_offset_log: 60,
             banner_open: true,
-            ..base
+            ..base.clone()
         });
         assert!(!point_in_shape(&banner_headroom, 200, 20)); // top bubble apron click-through
         assert!(point_in_shape(&banner_headroom, 10, 70)); // banner shifted down into stage
         assert!(point_in_shape(&banner_headroom, 200, 275)); // cat center shifted down by 60px
+
+        // Interactive headroom speech bubble (e.g. one-time Santa Hat unlock bubble) stays clickable in the top apron
+        let santa_headroom = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            win_log_h: 500,
+            top_offset_log: 60,
+            headroom_banner_open: true,
+            ..base.clone()
+        });
+        assert!(point_in_shape(&santa_headroom, 200, 20)); // top headroom bubble clickable
+        assert!(point_in_shape(&santa_headroom, 200, 275)); // cat center still clickable
+
+        // Even while click-through lock is enabled, the top Santa Hat bubble close button stays clickable while the cat passes through
+        let santa_locked = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            win_log_h: 500,
+            top_offset_log: 60,
+            locked: true,
+            headroom_banner_open: true,
+            ..base.clone()
+        });
+        assert!(point_in_shape(&santa_locked, 200, 20));
+        assert!(!point_in_shape(&santa_locked, 200, 275));
 
         // When a WM enforces a min floor wider than 20% pet (e.g. 160x160 > 84x88),
         // 3D centers across the full stage while 2D anchors bottom-right.

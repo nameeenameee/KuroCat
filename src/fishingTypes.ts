@@ -2,26 +2,34 @@ export type FishingCatchId = 'drumstick' | 'salmon' | 'lobster' | 'crown';
 export type FishingTreatFlavor = 'chicken' | 'salmon' | 'lobster';
 export type FishingReelMode = 'bar' | 'wheel';
 export type FishingPlayMode = 'companion' | 'manual';
+export type FishingRuleMode = 'casual' | 'focus';
 export type FishingSceneId = 'lotus' | 'boat' | 'ice';
 
 export const KEYS_PER_FISHING_CAST = 500;
 export const INITIAL_FISHING_CASTS = 5;
 export const CROWN_BONUS_CASTS = 20;
+/** Casual mode: unlimited casts, slower 10–15s random bite wait. */
+export const CASUAL_BITE_WAIT_MIN_S = 10.0;
+export const CASUAL_BITE_WAIT_MAX_S = 15.0;
+/** Focus (anti-slack) mode: 500 key+mouse inputs = 1 cast, unchanged 6–10s bite wait. */
+export const FOCUS_BITE_WAIT_MIN_S = 6.0;
+export const FOCUS_BITE_WAIT_MAX_S = 10.0;
 /** Optional debug flag: removes cast count limit & enables target fish picker for hands-on testing. */
 export const FISHING_UNLIMITED_CASTS_TEST = false;
 
-const ENV_TEST_CASTS_RAW = Number(import.meta.env.VITE_FISHING_TEST_CASTS ?? 0);
+const ENV_TEST_CASTS_RAW = Number(import.meta.env?.VITE_FISHING_TEST_CASTS ?? 0);
 const ENV_TEST_CASTS_GRANT =
   Number.isFinite(ENV_TEST_CASTS_RAW) && ENV_TEST_CASTS_RAW > 0 ? Math.floor(ENV_TEST_CASTS_RAW) : 0;
 
 /** Enables target-fish picker & instant-bite button on the fishing toolbar (off in production builds). */
 export const FISHING_TEST_PICKER_ENABLED =
   FISHING_UNLIMITED_CASTS_TEST ||
-  import.meta.env.VITE_FISHING_TEST_PICKER === '1' ||
-  import.meta.env.VITE_FISHING_TEST_PICKER === 'true';
+  import.meta.env?.VITE_FISHING_TEST_PICKER === '1' ||
+  import.meta.env?.VITE_FISHING_TEST_PICKER === 'true';
 
 export interface FishingSnapshot {
   active: boolean;
+  ruleMode: FishingRuleMode;
   playMode: FishingPlayMode;
   reelMode: FishingReelMode;
   sceneId: FishingSceneId;
@@ -45,6 +53,7 @@ export interface FishingSnapshot {
 export type FishingMenuCommand =
   | { action: 'start' }
   | { action: 'stop' }
+  | { action: 'set-rule-mode'; mode: FishingRuleMode }
   | { action: 'set-reel-mode'; mode: FishingReelMode }
   | { action: 'set-play-mode'; mode: FishingPlayMode }
   | { action: 'set-scene'; sceneId: FishingSceneId }
@@ -61,6 +70,8 @@ export interface DesktopFishingCallbacks {
   onExitRequested(): void;
   onWearCrownChange(wear: boolean): void;
   onDragWindowRequested?: () => void;
+  /** Returns true when a Skin Plaza / wardrobe headTop accessory is worn so the temporary fishing straw hat yields cleanly. */
+  hasCustomHeadAccessory?: () => boolean;
   isSoundMuted(): boolean;
   getSoundVolume(): number;
 }
@@ -79,6 +90,7 @@ export interface DesktopFishingLike {
   dispose(): void;
   applySnapshotFromStore(snap: FishingSnapshot): void;
   notifyEarnedCast(gainedCasts?: number): void;
+  setRuleMode(mode: FishingRuleMode): void;
   setReelMode(mode: FishingReelMode): void;
   setPlayMode(mode: FishingPlayMode): void;
   setSceneId(sceneId: FishingSceneId): void;
@@ -96,6 +108,7 @@ export interface DesktopFishingLike {
 
 export const DEFAULT_FISHING_SNAPSHOT: FishingSnapshot = {
   active: false,
+  ruleMode: 'casual',
   playMode: 'companion',
   reelMode: 'bar',
   sceneId: 'boat',
@@ -129,9 +142,74 @@ export const DEFAULT_FISHING_SNAPSHOT: FishingSnapshot = {
   },
 };
 
+export function normalizeFishingRuleMode(
+  raw: unknown,
+  _legacyTypingEnabled?: unknown,
+): FishingRuleMode {
+  if (raw === 'focus' || raw === 'anti_slack' || raw === 'anti-slack') return 'focus';
+  // Default all new installs and upgrading legacy snapshots (without explicit ruleMode) to 'casual'!
+  return 'casual';
+}
+
+export function isFishingUnlimitedCasts(
+  snap: Pick<FishingSnapshot, 'ruleMode'>,
+): boolean {
+  return FISHING_UNLIMITED_CASTS_TEST || snap.ruleMode === 'casual';
+}
+
+export function rollFishingWaitDuration(
+  ruleMode: FishingRuleMode,
+  luckyCastsLeft = 0,
+  rng: () => number = Math.random,
+): number {
+  const u = Math.max(0, Math.min(1, rng()));
+  const base =
+    ruleMode === 'casual'
+      ? CASUAL_BITE_WAIT_MIN_S + u * (CASUAL_BITE_WAIT_MAX_S - CASUAL_BITE_WAIT_MIN_S)
+      : FOCUS_BITE_WAIT_MIN_S + u * (FOCUS_BITE_WAIT_MAX_S - FOCUS_BITE_WAIT_MIN_S);
+  return base * (luckyCastsLeft > 0 ? 0.8 : 1.0);
+}
+
 export function normalizeFishingTreatFlavor(raw: unknown): FishingTreatFlavor {
   if (raw === 'salmon' || raw === 'lobster') return raw;
   return 'chicken';
+}
+
+export function getFishingTreatStock(
+  snap: Pick<FishingSnapshot, 'treatBag' | 'ingredients'>,
+  flavor: unknown,
+): number {
+  const flv = normalizeFishingTreatFlavor(flavor);
+  const bag = Math.max(0, Math.floor(Number(snap.treatBag?.[flv] ?? 0) || 0));
+  const ing = Math.max(0, Math.floor(Number(snap.ingredients?.[flv] ?? 0) || 0));
+  return bag + ing;
+}
+
+export function hasFishingTreatStock(
+  snap: Pick<FishingSnapshot, 'treatBag' | 'ingredients'>,
+  flavor: unknown,
+): boolean {
+  return getFishingTreatStock(snap, flavor) >= 1;
+}
+
+/**
+ * Consumes 1 treat of `flavor` ONLY after feeding actually succeeds (#239).
+ * Returns `true` if a treat was deducted from `treatBag` (or legacy `ingredients`).
+ */
+export function consumeFishingTreatOnSnapshot(
+  snap: Pick<FishingSnapshot, 'treatBag' | 'ingredients'>,
+  flavor: unknown,
+): boolean {
+  const flv = normalizeFishingTreatFlavor(flavor);
+  if (snap.treatBag[flv] >= 1) {
+    snap.treatBag[flv] -= 1;
+    return true;
+  }
+  if (snap.ingredients[flv] >= 1) {
+    snap.ingredients[flv] -= 1;
+    return true;
+  }
+  return false;
 }
 
 export function normalizeFishingSceneId(_raw: unknown): FishingSceneId {
@@ -143,13 +221,15 @@ export const FISHING_STORAGE_KEY = 'kurocat_fishing_v1';
 const DEV_TEST_CASTS_GRANT_KEY = 'kurocat_dev_fishing_casts_1000_v1';
 
 export function cloneFishingSnapshot(snap: FishingSnapshot): FishingSnapshot {
+  const ruleMode = normalizeFishingRuleMode(snap.ruleMode, snap.typingCountEnabled);
   const crownUnlocked = Boolean(snap.crownUnlocked);
   const goldRodUnlocked = Boolean(snap.goldRodUnlocked || crownUnlocked);
   return {
     ...snap,
+    ruleMode,
     reelMode: 'bar',
     sceneId: normalizeFishingSceneId(snap.sceneId),
-    typingCountEnabled: Boolean(snap.typingCountEnabled),
+    typingCountEnabled: ruleMode === 'focus',
     keysPerCast: KEYS_PER_FISHING_CAST,
     crownUnlocked,
     wearCrown: Boolean(crownUnlocked && snap.wearCrown),
@@ -168,9 +248,10 @@ export function loadFishingSnapshot(): FishingSnapshot {
     if (raw) {
       const p = JSON.parse(raw) as Partial<FishingSnapshot>;
       if (p.playMode === 'companion' || p.playMode === 'manual') base.playMode = p.playMode;
+      base.ruleMode = normalizeFishingRuleMode(p.ruleMode, p.typingCountEnabled);
       base.reelMode = 'bar';
       base.sceneId = normalizeFishingSceneId(p.sceneId);
-      base.typingCountEnabled = Boolean(p.typingCountEnabled);
+      base.typingCountEnabled = base.ruleMode === 'focus';
       base.keysPerCast = KEYS_PER_FISHING_CAST;
       if (typeof p.typingProgress === 'number' && Number.isFinite(p.typingProgress)) {
         base.typingProgress = Math.max(0, Math.min(KEYS_PER_FISHING_CAST - 1, Math.floor(p.typingProgress)));
@@ -226,7 +307,7 @@ export function loadFishingSnapshot(): FishingSnapshot {
   }
   base.active = false;
   const grantCastsTarget =
-    ENV_TEST_CASTS_GRANT > 0 ? ENV_TEST_CASTS_GRANT : import.meta.env.DEV ? 1000 : 0;
+    ENV_TEST_CASTS_GRANT > 0 ? ENV_TEST_CASTS_GRANT : import.meta.env?.DEV ? 1000 : 0;
   if (grantCastsTarget > 0) {
     const grantKey =
       ENV_TEST_CASTS_GRANT > 0
@@ -286,16 +367,19 @@ export function isModifierVk(vk: number): boolean {
 }
 
 /**
- * Strictly opt-in (off by default): ignores all keystrokes unless `snap.typingCountEnabled === true`,
- * and always ignores key-repeats, modifier keys, and ANY input during password privacy mode!
- * Returns how many new fishing casts were earned (+1 per 500 real keystrokes).
+ * Strictly opt-in (off in default Casual mode, auto-enabled in Focus / anti-slack mode):
+ * ignores all input unless `snap.ruleMode === 'focus' && snap.typingCountEnabled === true`,
+ * and always ignores key-repeats, bare modifier/system keys, and ANY input during password privacy mode!
+ * Counts both real keyboard presses (`kind: 'key'`) and mouse clicks (`kind: 'mouse'`).
+ * Returns how many new fishing casts were earned (+1 per 500 inputs).
  */
 export function recordTypingKeyOnSnapshot(
   snap: FishingSnapshot,
-  opts: { vk?: number; repeat?: boolean; privacyActive: boolean; count?: number },
+  opts: { vk?: number; repeat?: boolean; privacyActive: boolean; count?: number; kind?: 'key' | 'mouse' },
 ): number {
-  if (!snap.typingCountEnabled || opts.privacyActive || opts.repeat) return 0;
-  if (typeof opts.vk === 'number' && isModifierVk(opts.vk)) return 0;
+  if (snap.ruleMode !== 'focus' || !snap.typingCountEnabled || opts.privacyActive || opts.repeat) return 0;
+  const inputKind = opts.kind ?? 'key';
+  if (inputKind === 'key' && typeof opts.vk === 'number' && isModifierVk(opts.vk)) return 0;
   const n = Math.max(1, Math.floor(opts.count ?? 1));
   snap.typingTotalKeys += n;
   snap.typingProgress += n;

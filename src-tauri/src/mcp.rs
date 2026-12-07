@@ -1828,6 +1828,7 @@ fn cat_skin_properties_schema() -> Value {
         "rightEyeColorBottom": { "type": "string", "description": "Heterochromia (odd-eyed): optional viewer-right eye bottom iris hex color" },
         "pupilColor": { "type": "string" },
         "eyeCatchlight": { "type": "boolean" },
+        "eyeCatchlightStyle": { "type": "string", "enum": ["none", "single", "double", "star"], "description": "Eye catchlight style: none, single (1 dot), double (2 dots), star (sparkling 4-point starry eyes)" },
         "eyeRimColor": { "type": "string" },
         "squintColor": { "type": "string" },
         "squintGlowColor": { "type": "string" },
@@ -1857,12 +1858,12 @@ fn cat_skin_properties_schema() -> Value {
         "eyeSpacing": { "type": "number", "minimum": 0.72, "maximum": 1.35, "description": "Horizontal distance between eyes (0.72 close-set .. 1.35 wide-set)" },
         "eyeOffsetY": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Vertical eye placement (-1.0 higher .. +1.0 lower cute baby face)" },
         "eyeTilt": { "type": "number", "minimum": -0.50, "maximum": 0.50, "description": "Outer eye corner slant in radians (-0.50 droopy .. +0.50 upturned fox)" },
-        "pupilShape": { "type": "string", "enum": ["oval", "round", "slit", "dot", "star"], "description": "Pupil style: oval (classic cat), round (big anime), slit (sharp vertical cat slit), dot (tiny kawaii bead), star (4-point star sparkle)" },
+        "pupilShape": { "type": "string", "enum": ["oval", "round", "slit", "dot"], "description": "Pupil style: oval (classic cat), round (big anime), slit (sharp vertical cat slit), dot (tiny kawaii bead)" },
         "pupilScale": { "type": "number", "minimum": 0.40, "maximum": 1.45, "description": "Pupil size multiplier (default 1.0)" },
         "noseShape": { "type": "string", "enum": ["cat", "round", "wide", "small", "none"], "description": "Nose shape: cat (triangle), round (bear button), wide (tiger/capybara), small (tiny dot), none (hidden)" },
         "noseScale": { "type": "number", "minimum": 0.50, "maximum": 1.80, "description": "Nose size multiplier (default 1.0)" },
         "noseOffsetY": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Vertical nose placement (-1.0 higher .. +1.0 lower)" },
-        "mouthShape": { "type": "string", "enum": ["w", "smile", "flat", "open", "blep", "none"], "description": "Mouth style: w (classic :3 cat), smile (happy U smile), flat (deadpan straight), open (tiny o), blep (cute sticking-out pink tongue), none (hidden)" },
+        "mouthShape": { "type": "string", "enum": ["w", "smile", "flat", "blep", "none"], "description": "Mouth style: w (classic :3 cat), smile (happy U smile), flat (deadpan straight), blep (cute sticking-out pink tongue), none (hidden)" },
         "mouthScale": { "type": "number", "minimum": 0.55, "maximum": 1.70, "description": "Mouth size/width multiplier (default 1.0)" },
         "mouthOffsetY": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Vertical mouth placement (-1.0 higher .. +1.0 lower)" },
         "whiskerLength": { "type": "number", "minimum": 0.0, "maximum": 1.60, "description": "Whisker length multiplier (0.0 hides whiskers .. 1.60 long whiskers)" },
@@ -1903,7 +1904,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_cats",
-            "description": "List all available KuroCat skins (built-in cats, 'dafeiyu', and custom cats) and show which skin is currently active on screen.",
+            "description": "List all available KuroCat skins (built-in cats, 'dafeiyu', 'naiwa', and custom cats) and show which skin is currently active on screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -1967,7 +1968,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "switch_cat",
-            "description": "Switch the active skin displayed on the user's desktop by ID (e.g. 'black', 'ragdoll', 'orange-tabby', 'calico', 'tuxedo', 'siamese', 'dafeiyu', or any custom ID).",
+            "description": "Switch the active skin displayed on the user's desktop by ID (e.g. 'black', 'ragdoll', 'orange-tabby', 'calico', 'tuxedo', 'siamese', 'dafeiyu', 'naiwa', or any custom ID).",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
@@ -2002,7 +2003,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "catBreed": { "type": "string", "description": "Active skin ID to switch to (e.g. 'black', 'ragdoll', 'dafeiyu', or custom ID)." },
+                    "catBreed": { "type": "string", "description": "Active skin ID to switch to (e.g. 'black', 'ragdoll', 'dafeiyu', 'naiwa', or custom ID)." },
                     "laoWuHandover": { "type": "boolean", "default": true, "description": "Play the Lao Wu handover animation when switching between built-in 3D cats (default: true)." },
                     "renderMode": { "type": "string", "enum": ["2d", "3d"], "description": "Visual engine mode: '2d' or '3d'." },
                     "collarColor": { "type": "string", "enum": ["none", "red", "blue", "pink", "green"], "description": "Optional collar color (works with both classic bell and fish name tag)." },
@@ -2209,6 +2210,9 @@ fn execute_tool(
             }
             let mut s = load_settings();
             s.cat_breed = id.clone();
+            if id == "naiwa" && s.render_mode == "2d" {
+                s.render_mode = "3d".to_string();
+            }
             save_settings(&s);
             on_change();
             ok_text(json!({
@@ -2282,15 +2286,24 @@ fn execute_tool(
             if let Some(opacity) = args.get("opacity").and_then(|v| v.as_f64()) {
                 s.opacity = crate::config::normalize_opacity(opacity);
             }
+            let mut explicit_render_mode = false;
             if let Some(rm) = args.get("renderMode").and_then(|v| v.as_str()) {
+                explicit_render_mode = true;
                 s.render_mode = crate::config::normalize_render_mode(rm);
+            }
+            if s.render_mode == "2d" && s.cat_breed == "naiwa" {
+                if explicit_render_mode {
+                    s.cat_breed = "black".to_string();
+                } else {
+                    s.render_mode = "3d".to_string();
+                }
             }
             if let Some(cc) = args.get("collarColor").and_then(|v| v.as_str()) {
                 s.collar_color = crate::config::normalize_collar_color(cc);
             }
             let nt_opt = args.get("nameTagText").and_then(|v| v.as_str());
             let nm_opt = args.get("nameTagMaterial").and_then(|v| v.as_str());
-            if (nt_opt.is_some() || nm_opt.is_some()) && s.cat_breed != "dafeiyu" {
+            if (nt_opt.is_some() || nm_opt.is_some()) && !crate::cats::is_non_cat_breed(&s.cat_breed) {
                 let breed_id = s.cat_breed.clone();
                 let eff_locale = crate::i18n::effective_locale(&s.language);
                 let entry = s.cat_name_tags.entry(breed_id.clone()).or_insert_with(|| {

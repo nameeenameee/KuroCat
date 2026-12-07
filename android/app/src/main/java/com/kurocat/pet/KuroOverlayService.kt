@@ -77,6 +77,8 @@ class KuroOverlayService : Service(), KuroPetListener {
     private var overlayFishingActive = false
     @Volatile
     private var fishingDragRequested = false
+    @Volatile
+    private var santaBubbleVisible = false
     private var lastNotifKey: String? = null
     private var screenReceiverRegistered = false
 
@@ -288,6 +290,7 @@ class KuroOverlayService : Service(), KuroPetListener {
         KuroEventBus.unregister(this)
         overlayFishingActive = false
         fishingDragRequested = false
+        santaBubbleVisible = false
         KuroEventBus.overlayFishingActive.set(false)
         KuroEventBus.postOverlayStateChanged(false)
         detachOverlayWindow()
@@ -538,6 +541,19 @@ class KuroOverlayService : Service(), KuroPetListener {
                         fishingDragRequested = true
                     }
                 }
+
+                @JavascriptInterface
+                fun onKnittingStateChanged(json: String) {
+                    post {
+                        val next = KuroPrefs.mergeKnittingStateFromJson(this@KuroOverlayService, json)
+                        KuroEventBus.postKnittingStateChanged(next, "overlay")
+                    }
+                }
+
+                @JavascriptInterface
+                fun onSantaBubbleVisible(visible: Boolean) {
+                    santaBubbleVisible = visible
+                }
             }, "KuroAndroidHost")
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
@@ -666,6 +682,7 @@ class KuroOverlayService : Service(), KuroPetListener {
 
     private fun detachOverlayWindow() {
         pageReady = false
+        santaBubbleVisible = false
         val root = rootView
         val wv = webView
         rootView = null
@@ -742,6 +759,12 @@ class KuroOverlayService : Service(), KuroPetListener {
         evalJs("window.KuroAndroid && window.KuroAndroid.syncFishingState($escaped);")
     }
 
+    private fun syncKnittingStateToJs(state: KuroKnittingState) {
+        val json = KuroPrefs.knittingStateToJson(state).toString()
+        val escaped = JSONObject.quote(json)
+        evalJs("window.KuroAndroid && window.KuroAndroid.syncKnittingState($escaped);")
+    }
+
     override fun onTypingBurst(count: Int, kind: String) {
         if (petHidden || displaySleeping) return
         val safeKind = JSONObject.quote(kind)
@@ -792,6 +815,24 @@ class KuroOverlayService : Service(), KuroPetListener {
         }
     }
 
+    override fun onKnittingStateChanged(state: KuroKnittingState, source: String) {
+        if (source != "overlay") {
+            syncKnittingStateToJs(state)
+        }
+    }
+
+    override fun onOverlayKnittingCommand(action: String, arg: String?) {
+        when (action) {
+            "toggle-santa-hat" -> {
+                val wear = arg == "true"
+                evalJs("window.KuroAndroid && window.KuroAndroid.setWearSantaHat($wear);")
+            }
+            "dismiss-santa-bubble" -> {
+                evalJs("window.KuroAndroid && window.KuroAndroid.dismissSantaHatBubble();")
+            }
+        }
+    }
+
     override fun onOverlayFishingCommand(action: String, arg: String?) {
         when (action) {
             "start" -> {
@@ -800,6 +841,10 @@ class KuroOverlayService : Service(), KuroPetListener {
             }
             "stop" -> {
                 evalJs("window.KuroAndroid && window.KuroAndroid.stopFishing();")
+            }
+            "set-rule-mode" -> {
+                val safe = JSONObject.quote(if (arg == "focus") "focus" else "casual")
+                evalJs("window.KuroAndroid && window.KuroAndroid.setFishingRuleMode($safe);")
             }
             "set-play-mode" -> {
                 val safe = JSONObject.quote(if (arg == "manual") "manual" else "companion")

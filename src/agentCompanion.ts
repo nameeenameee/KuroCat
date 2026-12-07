@@ -34,7 +34,7 @@ export interface AgentCompanionEvent {
 }
 
 export interface AgentCompanionTarget {
-  onKeyDown(vk: number, repeat?: boolean): void;
+  onKeyDown(vk: number, repeat?: boolean, fromDirectClick?: boolean, synthetic?: boolean): void;
   onKeyUp(vk: number): void;
   triggerCuriousDemo(duration?: number): void;
   triggerCrossDemo(): void;
@@ -83,6 +83,8 @@ interface SessionGuard {
   doneAt: number;
 }
 
+export type AgentBubbleHeadwearTier = 'none' | 'crown' | 'hat' | 'tall';
+
 export interface AgentBubbleAnchorInput {
   stageHeight: number;
   peekEdge: 'none' | 'left' | 'right';
@@ -90,47 +92,64 @@ export interface AgentBubbleAnchorInput {
   keyboardLayout: string;
   headphonesOn: boolean;
   catBreed: string;
+  /** Top-of-head accessory clearance tier (Golden Crown, Plaza hats, fishing straw hat, tall wizard/chef/halo hats). */
+  headwear?: AgentBubbleHeadwearTier;
 }
 
 export interface AgentBubbleAnchorResult {
-  /** Desired CSS `bottom` distance from the window bottom edge so the lowest bubble hugs right above the cat. */
+  /** Desired CSS `bottom` distance from the window bottom edge so the lowest bubble hugs right above the pet/hat. */
   desiredBottomPx: number;
-  /** Space already available inside the un-extended pet stage above the bottom-most bubble anchor. */
+  /** Space already available inside the un-extended pet stage above the bottom-most bubble anchor (can be negative for tall hats). */
   builtInHeadroomPx: number;
 }
 
 /**
  * Computes the vertical bottom-anchor for the upward-stacking agent bubble container.
- * - Normal seated mode: clears ears / gaming headset / Dafeiyu top contour closely without covering the pet.
- * - Edge-peek mode (`left` / `right`): drops right onto the peeking head's upper contour (`ry ≈ 0.30–0.34`)
- *   so status pills hug the peeking pet instead of floating far away at the top center.
+ * - Normal mode: clears ears / Naiwa's tall standing silhouette / headphones / Golden Crown / Plaza hats with comfortable breathing room.
+ * - Edge-peek mode (`left` / `right`): hugs just above the peeking head + any active headwear.
+ * - When tall headwear reaches near the top of `#pet-stage`, `builtInHeadroomPx` may go negative so the native window
+ *   transparently expands upward via `bubble_headroom` while keeping the pet anchored at the same screen bottom (#177).
  */
 export function computeAgentBubbleAnchor(input: AgentBubbleAnchorInput): AgentBubbleAnchorResult {
   const stageH = Math.max(1, input.stageHeight);
   const topMargin = 6;
-  const gapAbovePet = Math.max(4, Math.min(7, Math.round(stageH * 0.014)));
+  const gapAbovePet = Math.max(7, Math.min(12, Math.round(stageH * 0.024)));
   const isDafeiyu = input.catBreed === 'dafeiyu';
+  const isNaiwa = input.catBreed === 'naiwa';
   const layout = input.keyboardLayout;
+  const headwear: AgentBubbleHeadwearTier = input.headwear ?? 'none';
 
   let headTopFrac: number;
   if (input.peekEdge === 'left' || input.peekEdge === 'right') {
-    headTopFrac = isDafeiyu ? 0.285 : 0.275;
+    headTopFrac = isDafeiyu ? 0.285 : isNaiwa ? 0.235 : 0.268;
   } else if (isDafeiyu) {
     headTopFrac = layout === '108' ? 0.195 : layout === '98' ? 0.205 : 0.215;
+  } else if (isNaiwa) {
+    // Standing 3D Naiwa frog reaches noticeably higher than a seated cat
+    headTopFrac = layout === '108' ? 0.166 : layout === '98' ? 0.142 : 0.118;
   } else if (input.is3D) {
-    if (layout === '108') headTopFrac = input.headphonesOn ? 0.185 : 0.208;
-    else if (layout === '98') headTopFrac = input.headphonesOn ? 0.159 : 0.184;
-    else headTopFrac = input.headphonesOn ? 0.134 : 0.162;
+    if (layout === '108') headTopFrac = input.headphonesOn ? 0.165 : 0.188;
+    else if (layout === '98') headTopFrac = input.headphonesOn ? 0.142 : 0.164;
+    else headTopFrac = input.headphonesOn ? 0.120 : 0.142;
   } else {
-    if (layout === '108') headTopFrac = input.headphonesOn ? 0.112 : 0.145;
-    else if (layout === '98') headTopFrac = input.headphonesOn ? 0.128 : 0.164;
-    else headTopFrac = input.headphonesOn ? 0.146 : 0.186;
+    if (layout === '108') headTopFrac = input.headphonesOn ? 0.105 : 0.135;
+    else if (layout === '98') headTopFrac = input.headphonesOn ? 0.120 : 0.152;
+    else headTopFrac = input.headphonesOn ? 0.136 : 0.172;
   }
 
-  const anchorTopPx = Math.max(topMargin, Math.round(stageH * headTopFrac) - gapAbovePet);
+  // Lift bubble cleanly above Golden Crown / Plaza hats / fishing straw hat so headwear is never obscured
+  if (headwear === 'crown') {
+    headTopFrac -= isNaiwa ? 0.078 : 0.074;
+  } else if (headwear === 'hat') {
+    headTopFrac -= isNaiwa ? 0.098 : 0.092;
+  } else if (headwear === 'tall') {
+    headTopFrac -= isNaiwa ? 0.145 : 0.140;
+  }
+
+  const rawAnchorTopPx = Math.round(stageH * headTopFrac) - gapAbovePet;
   return {
-    desiredBottomPx: Math.max(0, Math.round(stageH - anchorTopPx)),
-    builtInHeadroomPx: Math.max(0, anchorTopPx - topMargin),
+    desiredBottomPx: Math.max(0, Math.round(stageH - rawAnchorTopPx)),
+    builtInHeadroomPx: rawAnchorTopPx - topMargin,
   };
 }
 
@@ -460,8 +479,8 @@ export class AgentCompanionController {
     const speedRoll = Math.random();
     if (speedRoll < 0.35) {
       // Fast inspired coding flurry
-      this.burstMinDelayMs = 52;
-      this.burstSpanDelayMs = 56;
+      this.burstMinDelayMs = 68;
+      this.burstSpanDelayMs = 62;
     } else if (speedRoll < 0.8) {
       // Steady natural typing cadence
       this.burstMinDelayMs = 80;
@@ -552,7 +571,7 @@ export class AgentCompanionController {
       const target = this.getTarget();
       if (target) {
         const vk = this.pickNextCodingVk(endOfBurst);
-        target.onKeyDown(vk, false);
+        target.onKeyDown(vk, false, false, true);
         this.heldVirtualVks.add(vk);
         const holdMs = 42 + Math.floor(Math.random() * 73);
         const rid = window.setTimeout(() => {
@@ -581,13 +600,18 @@ export class AgentCompanionController {
   }
 
   /** Reconcile orphan DOM bubble nodes that are no longer tracked in `this.groupEls`. */
-  private pruneOrphans(): void {
+  private pruneOrphans(): boolean {
     const host = this.bubbleEl;
-    if (!host) return;
+    if (!host) return false;
+    let pruned = false;
     const live = new Set<HTMLElement>(this.groupEls.values());
     for (const el of Array.from(host.querySelectorAll<HTMLElement>('.agent-bubble'))) {
-      if (!live.has(el) && !el.classList.contains('leaving')) el.remove();
+      if (!live.has(el) && !el.classList.contains('leaving')) {
+        el.remove();
+        pruned = true;
+      }
     }
+    return pruned;
   }
 
   private createBubbleEl(groupKey: string): HTMLDivElement {
@@ -625,7 +649,7 @@ export class AgentCompanionController {
   private renderGroupedBubbles(animateRemoved: boolean): void {
     const host = this.bubbleEl;
     if (!host) return;
-    this.pruneOrphans();
+    const orphansPruned = this.pruneOrphans();
 
     const groups = new Map<
       string,
@@ -650,29 +674,70 @@ export class AgentCompanionController {
     const activeList = Array.from(groups.values()).slice(-AgentCompanionController.MAX_BUBBLES);
     const activeKeys = new Set(activeList.map((g) => g.groupKey));
 
-    for (const [gKey, el] of [...this.groupEls.entries()]) {
-      if (!activeKeys.has(gKey)) {
-        this.groupEls.delete(gKey);
-        if (animateRemoved) {
+    const staleKeys: string[] = [];
+    for (const gKey of this.groupEls.keys()) {
+      if (!activeKeys.has(gKey)) staleKeys.push(gKey);
+    }
+
+    const recyclable: HTMLDivElement[] = [];
+    let domMutated = false;
+
+    if (staleKeys.length > 0) {
+      if (animateRemoved) {
+        for (const gKey of staleKeys) {
+          const el = this.groupEls.get(gKey)!;
+          this.groupEls.delete(gKey);
           el.classList.add('leaving');
+          domMutated = true;
           window.setTimeout(() => {
             el.remove();
             this.onLayoutChange?.();
           }, 180);
-        } else {
-          el.remove();
+        }
+      } else {
+        // Move stale pills into a DOM-ordered pool instead of destroying them so active status/text
+        // updates reuse existing nodes in-place without replaying agentBubbleIn or churning DComp layers.
+        const staleElSet = new Set<HTMLDivElement>();
+        for (const gKey of staleKeys) {
+          const el = this.groupEls.get(gKey)!;
+          this.groupEls.delete(gKey);
+          staleElSet.add(el);
+        }
+        for (const child of Array.from(host.children)) {
+          if (staleElSet.has(child as HTMLDivElement)) {
+            recyclable.push(child as HTMLDivElement);
+            staleElSet.delete(child as HTMLDivElement);
+          }
+        }
+        for (const el of staleElSet) {
+          recyclable.push(el);
         }
       }
     }
 
+    let contentChanged = false;
     for (const g of activeList) {
       let el = this.groupEls.get(g.groupKey);
       if (el) {
+        if (el.classList.contains('leaving')) {
+          el.classList.remove('leaving');
+          contentChanged = true;
+        }
+      } else if (recyclable.length > 0) {
+        el = recyclable.shift()!;
+        el.dataset.session = g.groupKey;
         el.classList.remove('leaving');
+        if (el.parentNode !== host) {
+          host.appendChild(el);
+          domMutated = true;
+        }
+        this.groupEls.set(g.groupKey, el);
+        contentChanged = true;
       } else {
         el = this.createBubbleEl(g.groupKey);
         host.appendChild(el);
         this.groupEls.set(g.groupKey, el);
+        domMutated = true;
       }
 
       const icon =
@@ -692,19 +757,34 @@ export class AgentCompanionController {
         ? `${icon} ${g.label}${g.count > 1 ? ` ×${g.count}` : ''} · ${g.text}`
         : `${icon} ${g.count > 1 ? `×${g.count} ` : ''}${g.text}`;
 
-      el.dataset.tone = g.tone;
+      if (el.dataset.tone !== g.tone) {
+        el.dataset.tone = g.tone;
+        contentChanged = true;
+      }
       const textEl = el.querySelector('.agent-bubble-text') as HTMLSpanElement | null;
       if (textEl && textEl.textContent !== formatted) {
         textEl.textContent = formatted;
+        contentChanged = true;
       }
     }
 
-    if (this.bubbles.size === 0 || this.privacyPaused) {
+    for (const leftover of recyclable) {
+      leftover.remove();
+      domMutated = true;
+    }
+
+    const wasHidden = host.classList.contains('hidden');
+    const shouldHide = this.bubbles.size === 0 || this.privacyPaused;
+    if (shouldHide) {
       host.classList.add('hidden');
     } else {
       host.classList.remove('hidden');
     }
-    this.onLayoutChange?.();
+    const visibilityChanged = wasHidden !== shouldHide;
+
+    if (orphansPruned || domMutated || contentChanged || visibilityChanged) {
+      this.onLayoutChange?.();
+    }
   }
 
   private showBubble(

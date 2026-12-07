@@ -14,6 +14,15 @@ export async function prepareHead(id, loadArt, loadData) {
   const { ctx: stripCtx } = acquirePooledCanvas('guest-head-strip', layout.width, STRIP_H, true);
   // Reuse the fixed-slot GPU head atlas canvas across all colored guests.
   const { canvas: atlas, ctx } = acquirePooledCanvas('guest-head', layout.width, layout.height, false);
+  if (id === 'ragdoll') {
+    // New 3D Ragdoll head tiles carry their own alpha silhouette (preserving cheek fluff at every yaw angle).
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.imageSmoothingQuality = 'high';
+    for (const [i, [, x, y, w, h]] of layout.views.entries()) {
+      ctx.drawImage(color, ...layout.tiles[i], x, y, w, h);
+    }
+    return {atlas, views: layout.views};
+  }
   const channel = layout.channels[id];
   let masked = true;
   try {

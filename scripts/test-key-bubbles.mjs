@@ -99,6 +99,7 @@ test('3D paw and custom-tail input handlers use the same event label', async () 
         resolveKey: (vk) => ({ spec: resolveKeyByVk(vk, '65'), x: 0 }),
         getLayoutId: () => '65',
         keyTopWorld: noop,
+        pawKeyTopWorld: noop,
         setKeyDown: noop,
       },
       paws: { L: paw },

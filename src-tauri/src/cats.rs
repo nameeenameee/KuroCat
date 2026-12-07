@@ -101,6 +101,10 @@ pub struct CatSkinConfig {
     pub tail_fluffy: Option<bool>,
     #[serde(default)]
     pub tail_stripes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_hidden: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_style: Option<String>,
 
     // Eyes & face
     #[serde(default = "default_eye_top")]
@@ -111,6 +115,10 @@ pub struct CatSkinConfig {
     pub pupil_color: Option<String>,
     #[serde(default)]
     pub eye_catchlight: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eye_catchlight_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eye_eyeliner: Option<bool>,
     #[serde(default)]
     pub eye_rim_color: Option<String>,
     #[serde(default)]
@@ -143,7 +151,7 @@ pub struct CatSkinConfig {
     pub accent_side_color: Option<String>,
 
     // Optional contour & full facial sculpting overrides (v5.1.3+; omit to keep classic round cat!)
-    // faceShape: "round" | "square" | "wide" | "fox" | "oval"
+    // faceShape: "round" | "fox" | "oval" | "yuumi"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_shape: Option<String>,
     // Horizontal head width multiplier (0.78..=1.32, default 1.0)
@@ -182,7 +190,7 @@ pub struct CatSkinConfig {
     // Outer eye corner slant in radians (-0.50 droopy puppy .. +0.50 upturned fox, default 0.0)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eye_tilt: Option<f64>,
-    // pupilShape: "oval" | "round" | "slit" | "dot" | "star"
+    // pupilShape: "oval" | "round" | "slit" | "dot"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pupil_shape: Option<String>,
     // Pupil size multiplier (0.40..=1.45, default 1.0)
@@ -202,7 +210,7 @@ pub struct CatSkinConfig {
     // Vertical nose offset (-1.0 higher .. +1.0 lower, default 0.0)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nose_offset_y: Option<f64>,
-    // mouthShape: "w" | "smile" | "flat" | "open" | "blep" | "none"
+    // mouthShape: "w" | "smile" | "flat" | "blep" | "none"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouth_shape: Option<String>,
     // Mouth width/size multiplier (0.55..=1.70, default 1.0)
@@ -364,10 +372,16 @@ pub fn builtin_cats() -> Vec<CatSkinConfig> {
             tail_tip_color: Some("#584b40".to_string()),
             tail_fluffy: Some(true),
             tail_stripes: Some(false),
-            eye_color_top: "#2c5594".to_string(),
-            eye_color_bottom: Some("#a3d2f2".to_string()),
+            tail_style: Some("plume".to_string()),
+            face_shape: Some("yuumi".to_string()),
+            head_width: Some(1.01),
+            eye_color_top: "#244b8f".to_string(),
+            eye_color_bottom: Some("#92d6ff".to_string()),
+            pupil_shape: Some("round".to_string()),
             pupil_color: Some("#101624".to_string()),
             eye_catchlight: Some(true),
+            eye_catchlight_style: Some("single".to_string()),
+            eye_eyeliner: Some(true),
             eye_rim_color: Some("rgba(34, 39, 54, 0.85)".to_string()),
             squint_color: Some("#212533".to_string()),
             squint_glow_color: Some("rgba(174, 224, 255, 0.72)".to_string()),
@@ -666,7 +680,54 @@ pub fn builtin_cats() -> Vec<CatSkinConfig> {
             }),
             ..Default::default()
         },
+        CatSkinConfig {
+            id: "naiwa".to_string(),
+            name: "奶蛙".to_string(),
+            emoji: None,
+            builtin: true,
+            fur_color: "#f8df49".to_string(),
+            fur_secondary_color: Some("#e8b824".to_string()),
+            outline_color: Some("#7a5a10".to_string()),
+            leg_line_color: Some("rgba(138, 102, 16, 0.56)".to_string()),
+            pattern: Some("bicolor".to_string()),
+            mask_color: None,
+            forehead_bridge_color: None,
+            flank_color: None,
+            belly_bib_color: Some("#fff7d6".to_string()),
+            stripe_color: None,
+            calico_patch_color: None,
+            ear_outer_color: Some("#f8df49".to_string()),
+            ear_tip_color: None,
+            ear_inner_color: None,
+            ear_tuft_color: None,
+            tail_color: Some("#ff6e92".to_string()),
+            tail_tip_color: Some("#ff4f7b".to_string()),
+            tail_fluffy: Some(false),
+            tail_stripes: Some(false),
+            eye_color_top: "#ffffff".to_string(),
+            eye_color_bottom: Some("#eef3f8".to_string()),
+            pupil_color: Some("#121318".to_string()),
+            eye_catchlight: Some(true),
+            eye_rim_color: Some("#7a5a10".to_string()),
+            squint_color: Some("#5c4108".to_string()),
+            squint_glow_color: None,
+            nose_color: Some("#c28b16".to_string()),
+            mouth_color: Some("#5c3c0a".to_string()),
+            blush_color: Some("#ff8a75".to_string()),
+            whisker_color: Some("rgba(138, 102, 16, 0.24)".to_string()),
+            arm_color: Some("#f5d438".to_string()),
+            paw_color: Some("#e8a220".to_string()),
+            paw_outline_color: Some("#7a5a10".to_string()),
+            arm_crease_color: None,
+            accent_color: Some("#ffe14d".to_string()),
+            accent_side_color: Some("#d99f18".to_string()),
+            ..Default::default()
+        },
     ]
+}
+
+pub fn is_non_cat_breed(id: &str) -> bool {
+    matches!(id, "dafeiyu" | "naiwa")
 }
 
 pub fn load_custom_cats() -> Vec<CatSkinConfig> {
@@ -749,10 +810,9 @@ fn validate_opt_color(field: &str, val: &mut Option<String>) -> Result<(), Strin
 pub fn normalize_face_shape(raw: &str) -> Option<String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "round" | "default" | "cat" => Some("round".to_string()),
-        "square" | "box" | "tibetan-fox" | "fox-square" => Some("square".to_string()),
-        "wide" | "tiger" | "broad" | "bear" => Some("wide".to_string()),
         "fox" | "pointed" | "slim" | "v" => Some("fox".to_string()),
         "oval" | "tall" | "long" => Some("oval".to_string()),
+        "yuumi" | "ragdoll" | "fluffy" => Some("yuumi".to_string()),
         _ => None,
     }
 }
@@ -766,6 +826,7 @@ pub fn normalize_ear_shape(raw: &str) -> Option<String> {
         "wide" | "fennec" | "flare" => Some("wide".to_string()),
         "folded" | "fold" | "scottish-fold" | "scottish" => Some("folded".to_string()),
         "floppy" | "droopy" | "lop" | "dog" | "puppy" => Some("floppy".to_string()),
+        "none" | "hidden" | "earless" | "off" => Some("none".to_string()),
         _ => None,
     }
 }
@@ -776,7 +837,6 @@ pub fn normalize_pupil_shape(raw: &str) -> Option<String> {
         "round" | "circle" | "big" | "anime" => Some("round".to_string()),
         "slit" | "narrow" | "vertical" | "sharp" => Some("slit".to_string()),
         "dot" | "bead" | "button" | "small" => Some("dot".to_string()),
-        "star" | "sparkle" | "diamond" => Some("star".to_string()),
         _ => None,
     }
 }
@@ -794,10 +854,9 @@ pub fn normalize_nose_shape(raw: &str) -> Option<String> {
 
 pub fn normalize_mouth_shape(raw: &str) -> Option<String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "w" | "default" | "cat" | "omega" => Some("w".to_string()),
+        "w" | "default" | "cat" | "omega" | "open" | "o" | "surprised" => Some("w".to_string()),
         "smile" | "happy" | "u" => Some("smile".to_string()),
         "flat" | "straight" | "neutral" | "serious" | "line" => Some("flat".to_string()),
-        "open" | "o" | "surprised" => Some("open".to_string()),
         "blep" | "tongue" | "derp" => Some("blep".to_string()),
         "none" | "hidden" | "off" => Some("none".to_string()),
         _ => None,
@@ -878,11 +937,11 @@ pub fn sanitize_and_validate_cat(cat: &mut CatSkinConfig) -> Result<(), String> 
     if let Some(pat) = cat.pattern.as_deref() {
         let clean = pat.trim().to_ascii_lowercase();
         cat.pattern = match clean.as_str() {
-            "solid" | "bicolor" | "tuxedo" | "tabby" | "calico" | "siamese" => Some(clean),
+            "solid" | "bicolor" | "tuxedo" | "tabby" | "calico" | "siamese" | "shaded" => Some(clean),
             "" => None,
             _ => {
                 return Err(format!(
-                    "Invalid pattern '{}'. Expected one of: solid, bicolor, tuxedo, tabby, calico, siamese.",
+                    "Invalid pattern '{}'. Expected one of: solid, bicolor, tuxedo, tabby, calico, siamese, shaded.",
                     pat
                 ));
             }
@@ -896,10 +955,36 @@ pub fn sanitize_and_validate_cat(cat: &mut CatSkinConfig) -> Result<(), String> 
             cat.face_shape = Some(norm);
         } else {
             return Err(format!(
-                "Invalid faceShape '{}'. Expected one of: round, square, wide, fox, oval.",
+                "Invalid faceShape '{}'. Expected one of: round, fox, oval, yuumi.",
                 fs_raw
             ));
         }
+    }
+    if let Some(ts_raw) = cat.tail_style.as_deref() {
+        let clean = ts_raw.trim().to_ascii_lowercase();
+        cat.tail_style = match clean.as_str() {
+            "classic" | "plume" => Some(clean),
+            "" => None,
+            _ => {
+                return Err(format!(
+                    "Invalid tailStyle '{}'. Expected one of: classic, plume.",
+                    ts_raw
+                ));
+            }
+        };
+    }
+    if let Some(cs_raw) = cat.eye_catchlight_style.as_deref() {
+        let clean = cs_raw.trim().to_ascii_lowercase();
+        cat.eye_catchlight_style = match clean.as_str() {
+            "none" | "single" | "double" | "star" => Some(clean),
+            "" => None,
+            _ => {
+                return Err(format!(
+                    "Invalid eyeCatchlightStyle '{}'. Expected one of: none, single, double, star.",
+                    cs_raw
+                ));
+            }
+        };
     }
     if let Some(es_raw) = cat.ear_shape.as_deref() {
         if es_raw.trim().is_empty() {
@@ -908,19 +993,26 @@ pub fn sanitize_and_validate_cat(cat: &mut CatSkinConfig) -> Result<(), String> 
             cat.ear_shape = Some(norm);
         } else {
             return Err(format!(
-                "Invalid earShape '{}'. Expected one of: cat, round, tall, small, wide, folded, floppy.",
+                "Invalid earShape '{}'. Expected one of: cat, round, tall, small, wide, folded, floppy, none.",
                 es_raw
             ));
         }
     }
     if let Some(ps_raw) = cat.pupil_shape.as_deref() {
-        if ps_raw.trim().is_empty() {
+        let clean = ps_raw.trim().to_ascii_lowercase();
+        if clean.is_empty() {
             cat.pupil_shape = None;
-        } else if let Some(norm) = normalize_pupil_shape(ps_raw) {
+        } else if matches!(clean.as_str(), "star" | "sparkle" | "diamond") {
+            cat.pupil_shape = Some("oval".to_string());
+            if cat.eye_catchlight_style.is_none() {
+                cat.eye_catchlight_style = Some("star".to_string());
+                cat.eye_catchlight = Some(true);
+            }
+        } else if let Some(norm) = normalize_pupil_shape(&clean) {
             cat.pupil_shape = Some(norm);
         } else {
             return Err(format!(
-                "Invalid pupilShape '{}'. Expected one of: oval, round, slit, dot, star.",
+                "Invalid pupilShape '{}'. Expected one of: oval, round, slit, dot.",
                 ps_raw
             ));
         }
@@ -944,7 +1036,7 @@ pub fn sanitize_and_validate_cat(cat: &mut CatSkinConfig) -> Result<(), String> 
             cat.mouth_shape = Some(norm);
         } else {
             return Err(format!(
-                "Invalid mouthShape '{}'. Expected one of: w, smile, flat, open, blep, none.",
+                "Invalid mouthShape '{}'. Expected one of: w, smile, flat, blep, none.",
                 ms_raw
             ));
         }
@@ -1079,14 +1171,14 @@ pub fn cat_schema_guide() -> serde_json::Value {
         },
         "contourOptions": {
             "faceShape": {
-                "values": ["round", "square", "wide", "fox", "oval"],
-                "guide": "round = classic chubby cat; square = boxy Tibetan fox (藏狐方脸); wide = bold broad tiger/bear/lion cheeks (老虎宽腮); fox = sleek tapered fox chin; oval = taller bunny/capybara face"
+                "values": ["round", "fox", "oval", "yuumi"],
+                "guide": "round = classic chubby cat; fox = sleek tapered fox chin; oval = taller bunny/capybara face; yuumi = fluffy Ragdoll cheeks and chest ruff"
             },
             "headWidth": "Horizontal head width multiplier (0.78..1.32, default 1.0)",
             "jawSquareness": "Jaw/cheek angularity (0.0..1.0; 0.85..0.95 creates a crisp square face)",
             "earShape": {
-                "values": ["cat", "round", "tall", "small", "wide", "folded", "floppy"],
-                "guide": "cat = pointed cat ears; round = tiger/panda/bear round ears; tall = fox/bunny tall ears; small = Tibetan fox compact ears; wide = fennec flared ears; folded = Scottish Fold bent ears (折耳猫); floppy = lop-bunny hanging ears (垂耳兔)"
+                "values": ["cat", "round", "tall", "small", "wide", "folded", "floppy", "none"],
+                "guide": "cat = pointed cat ears; round = tiger/panda/bear round ears; tall = fox/bunny tall ears; small = Tibetan fox compact ears; wide = fennec flared ears; folded = Scottish Fold bent ears (折耳猫); floppy = lop-bunny hanging ears (垂耳兔); none = smooth earless round head (圆头耄耋 / 戴套头帽)"
             },
             "earScale": "Ear size multiplier (0.55..1.55, default 1.0)",
             "earSpacing": "Horizontal ear spread multiplier (0.70..1.35, default 1.0)",
@@ -1100,9 +1192,13 @@ pub fn cat_schema_guide() -> serde_json::Value {
             "eyeOffsetY": "Vertical eye placement (-1.0 higher on forehead .. +1.0 lower cute baby face, default 0.0)",
             "eyeTilt": "Outer eye corner slant in radians (-0.50 droopy gentle eyes .. +0.50 upturned fox eyes, default 0.0)",
             "eyeSquint": "Resting upper-eyelid droop (0.0..0.75; e.g. 0.50 for Tibetan fox deadpan gaze)",
+            "eyeCatchlightStyle": {
+                "values": ["none", "single", "double", "star"],
+                "guide": "none = no highlight; single = 1 crisp dot; double = classic 2 dots; star = sparkling 4-point starry eyes (星星眼)"
+            },
             "pupilShape": {
-                "values": ["oval", "round", "slit", "dot", "star"],
-                "guide": "oval = classic cat oval; round = big anime pupil; slit = sharp vertical cat slit; dot = tiny kawaii bead/button eyes (hamster/minimalist); star = sparkling 4-point star pupil"
+                "values": ["oval", "round", "slit", "dot"],
+                "guide": "oval = classic cat oval; round = big anime pupil; slit = sharp vertical cat slit; dot = tiny kawaii bead/button eyes (hamster/minimalist)"
             },
             "pupilScale": "Pupil size multiplier (0.40..1.45, default 1.0)",
             "heterochromia": "Set rightEyeColorTop (and optional rightEyeColorBottom) differently from eyeColorTop/eyeColorBottom for odd-eyed cats (异瞳/鸳鸯眼)!",
@@ -1113,8 +1209,8 @@ pub fn cat_schema_guide() -> serde_json::Value {
             "noseScale": "Nose size multiplier (0.50..1.80, default 1.0)",
             "noseOffsetY": "Vertical nose placement (-1.0 higher .. +1.0 lower, default 0.0)",
             "mouthShape": {
-                "values": ["w", "smile", "flat", "open", "blep", "none"],
-                "guide": "w = classic :3 cat mouth; smile = cheerful curved U smile; flat = deadpan straight line; open = tiny surprised o; blep = :3 with tiny sticking-out pink tongue (吐舌呆萌); none = hide mouth"
+                "values": ["w", "smile", "flat", "blep", "none"],
+                "guide": "w = classic :3 cat mouth; smile = cheerful curved U smile; flat = deadpan straight line; blep = :3 with tiny sticking-out pink tongue (吐舌呆萌); none = hide mouth"
             },
             "mouthScale": "Mouth size/width multiplier (0.55..1.70, default 1.0)",
             "mouthOffsetY": "Vertical mouth placement (-1.0 higher .. +1.0 lower, default 0.0)",
@@ -1133,81 +1229,6 @@ pub fn cat_schema_guide() -> serde_json::Value {
             "tip": "Use new custom IDs (e.g. 'bengal-tiger', 'tibetan-fox', 'my-calico') instead of built-in IDs unless you intentionally want to override a built-in skin (delete_cat resets an overridden built-in)."
         },
         "examples": {
-            "bengalTiger": {
-                "id": "bengal-tiger",
-                "name": "霸气小老虎",
-                "emoji": "🐯",
-                "pattern": "tabby",
-                "faceShape": "wide",
-                "headWidth": 1.16,
-                "jawSquareness": 0.42,
-                "earShape": "round",
-                "earScale": 0.92,
-                "eyeSquint": 0.16,
-                "bodyChubbiness": 1.12,
-                "furColor": "#f49235",
-                "furSecondaryColor": "#df7820",
-                "outlineColor": "#4c2c12",
-                "bellyBibColor": "#fff7ea",
-                "stripeColor": "#231a16",
-                "earOuterColor": "#231a16",
-                "earInnerColor": "#f4c8b4",
-                "tailColor": "#eb882c",
-                "tailTipColor": "#231a16",
-                "tailStripes": true,
-                "eyeColorTop": "#c97a10",
-                "eyeColorBottom": "#ffdf6b",
-                "eyeCatchlight": true,
-                "noseColor": "#e87884",
-                "blushColor": "#f596a2",
-                "armColor": "#f49235",
-                "pawColor": "#fff7ea",
-                "accentColor": "#ff9e2c",
-                "accentSideColor": "#c4620a",
-                "spots": [
-                    { "part": "head", "x": 0.0, "y": -0.58, "rx": 18, "ry": 5, "color": "#231a16", "opacity": 0.9 },
-                    { "part": "head", "x": -0.68, "y": 0.12, "rx": 14, "ry": 12, "color": "#fff7ea", "opacity": 0.95 },
-                    { "part": "head", "x": 0.68, "y": 0.12, "rx": 14, "ry": 12, "color": "#fff7ea", "opacity": 0.95 }
-                ]
-            },
-            "tibetanFox": {
-                "id": "tibetan-fox",
-                "name": "淡定藏狐",
-                "emoji": "🦊",
-                "pattern": "solid",
-                "faceShape": "square",
-                "headWidth": 1.22,
-                "jawSquareness": 0.94,
-                "earShape": "small",
-                "earScale": 0.76,
-                "eyeSquint": 0.50,
-                "bodyChubbiness": 1.04,
-                "furColor": "#c9a67d",
-                "furSecondaryColor": "#a88966",
-                "outlineColor": "#4e4032",
-                "bellyBibColor": "#efe9de",
-                "earOuterColor": "#a3825c",
-                "earTipColor": "#63503b",
-                "earInnerColor": "#dfd3c3",
-                "tailColor": "#b89670",
-                "tailTipColor": "#f4f1ea",
-                "tailFluffy": true,
-                "eyeColorTop": "#7c6742",
-                "eyeColorBottom": "#cdb278",
-                "eyeCatchlight": false,
-                "noseColor": "#2c2420",
-                "mouthColor": "#4d3e34",
-                "whiskerColor": "rgba(78, 64, 50, 0.5)",
-                "armColor": "#b8956e",
-                "pawColor": "#ede6da",
-                "accentColor": "#d9a86c",
-                "accentSideColor": "#9a6d38",
-                "spots": [
-                    { "part": "head", "x": 0.0, "y": 0.44, "rx": 34, "ry": 15, "color": "#f2ece2", "opacity": 0.94 },
-                    { "part": "head", "x": -0.74, "y": 0.20, "rx": 16, "ry": 18, "color": "#ded3c4", "opacity": 0.72 },
-                    { "part": "head", "x": 0.74, "y": 0.20, "rx": 16, "ry": 18, "color": "#ded3c4", "opacity": 0.72 }
-                ]
-            },
             "myCalico": {
                 "id": "my-calico",
                 "name": "定制三花",
@@ -1273,8 +1294,8 @@ mod tests {
     #[test]
     fn validates_colors_and_clamps_contour_fields() {
         let mut cat = builtin_cats().remove(0);
-        cat.id = "tibetan-fox".to_string();
-        cat.face_shape = Some("SQUARE".to_string());
+        cat.id = "custom-yuumi".to_string();
+        cat.face_shape = Some("YUUMI".to_string());
         cat.ear_shape = Some("Floppy".to_string());
         cat.pupil_shape = Some("SLIT".to_string());
         cat.nose_shape = Some("Wide".to_string());
@@ -1300,7 +1321,7 @@ mod tests {
         cat.blush_scale = Some(4.0);
         cat.body_chubbiness = Some(2.0);
         sanitize_and_validate_cat(&mut cat).expect("valid custom cat should pass");
-        assert_eq!(cat.face_shape.as_deref(), Some("square"));
+        assert_eq!(cat.face_shape.as_deref(), Some("yuumi"));
         assert_eq!(cat.ear_shape.as_deref(), Some("floppy"));
         assert_eq!(cat.pupil_shape.as_deref(), Some("slit"));
         assert_eq!(cat.nose_shape.as_deref(), Some("wide"));

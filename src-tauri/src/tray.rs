@@ -130,11 +130,15 @@ fn build_breed_submenu(
     app: &AppHandle,
     lang: &str,
     active_breed: &str,
+    hide_naiwa: bool,
 ) -> tauri::Result<(Submenu<Wry>, Vec<(String, CheckMenuItem<Wry>)>)> {
     let cats = all_cats();
     let mut builtins: Vec<CatSkinConfig> = Vec::new();
     let mut customs: Vec<CatSkinConfig> = Vec::new();
     for cat in cats {
+        if hide_naiwa && cat.id == "naiwa" {
+            continue;
+        }
         if cat.builtin {
             builtins.push(cat);
         } else {
@@ -238,7 +242,9 @@ pub fn sync_checkmarks(s: &AppSettings) {
         .ok()
         .and_then(|guard| guard.clone());
     if let Some(h) = handles {
-        let _ = h.feed_treat.set_enabled(s.cat_breed != "dafeiyu");
+        let _ = h
+            .feed_treat
+            .set_enabled(!crate::cats::is_non_cat_breed(&s.cat_breed));
         let _ = h.click_through.set_checked(s.click_through_locked);
         let _ = h.hover_fade_off.set_checked(s.hover_fade_mode == "off");
         let _ = h.hover_fade_ctrl.set_checked(s.hover_fade_mode == "ctrl");
@@ -340,7 +346,7 @@ fn build_tray_menu(
         app,
         "feed_treat",
         t(lang, "tray.feed_treat"),
-        initial.cat_breed != "dafeiyu",
+        !crate::cats::is_non_cat_breed(&initial.cat_breed),
         None::<&str>,
     )?;
     let toggle_show = MenuItem::with_id(app, "toggle_show", t(lang, "tray.toggle_show"), true, None::<&str>)?;
@@ -671,7 +677,13 @@ fn build_tray_menu(
         ],
     )?;
 
-    let (breed_menu, breed_items) = build_breed_submenu(app, lang, &initial.cat_breed)?;
+    #[cfg(windows)]
+    let win7_2d_only = crate::win_needs_win7_ulw();
+    #[cfg(not(windows))]
+    let win7_2d_only = false;
+    let hide_naiwa = initial.render_mode == "2d" || win7_2d_only;
+    let (breed_menu, breed_items) =
+        build_breed_submenu(app, lang, &initial.cat_breed, hide_naiwa)?;
 
     let scale_25 = CheckMenuItem::with_id(app, "scale_25", t(lang, "tray.scale_25"), true, (initial.scale - 0.25).abs() < 0.015, None::<&str>)?;
     let scale_50 = CheckMenuItem::with_id(app, "scale_50", t(lang, "tray.scale_50"), true, (initial.scale - 0.50).abs() < 0.015, None::<&str>)?;

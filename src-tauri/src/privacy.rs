@@ -497,127 +497,30 @@ mod win_impl {
         false
     }
 
-    /// Heavy CAD / BIM / EDA / 3D / DCC / game-engine binaries whose single-threaded MFC/WPF/DX
-    /// UI loops suffer catastrophic stalls when external tools poll `IUIAutomation::GetFocusedElement()`
-    /// (activating WPF `AutomationPeer` trees / `WM_GETOBJECT` storms on AutoCAD, ZWCAD, Revit, etc.).
+    /// Additional non-heavy-GPU binaries whose single-threaded MFC/WPF/UI loops still suffer stalls
+    /// when external tools poll `IUIAutomation::GetFocusedElement()` (2D digital art apps kept out
+    /// of 30 FPS heavy-GPU Eco Mode so pen ink stays 60 FPS, plus Adobe video & CAD helper binaries).
+    /// All CAD/BIM/MCAD/CAE/CAM/EDA/3D/Slicer/Engine binaries are handled via the single source of
+    /// truth `crate::game_detect::classify_windows_heavy_gpu_app`.
     /// Native Win32 `ES_PASSWORD` dialogs inside these apps STILL trigger privacy guard at zero cost.
-    const UIA_SKIP_EXES: &[&str] = &[
-        // CAD / Architecture / BIM
-        "acad.exe",
-        "acadlt.exe",
-        "accoreconsole.exe",
-        "acwebbrowser.exe",
-        "adcefwebbrowser.exe",
-        "adsso.exe",
-        "aclauncher.exe",
-        "cutecad.exe",
-        "cutocad.exe",
-        "zwcad.exe",
-        "zwcadm.exe",
-        "zw3d.exe",
-        "gcad.exe",
-        "gstarcad.exe",
-        "bricscad.exe",
-        "draftsight.exe",
-        "nanocad.exe",
-        "caxa.exe",
-        "caxacad.exe",
-        "caxadraft.exe",
-        "revit.exe",
-        "navisworks.exe",
-        "archicad.exe",
-        "sketchup.exe",
-        "layout.exe",
-        "civil3d.exe",
-        "tarch.exe",
-        "pkpm.exe",
-        "yjk.exe",
-        "glodon.exe",
-        "bimmake.exe",
-        "tekla.exe",
-        // MCAD / CAE / CAM / EDA
-        "sldworks.exe",
-        "inventor.exe",
-        "ugraf.exe",
-        "cnext.exe",
-        "catstart.exe",
-        "xtop.exe",
-        "parametric.exe",
-        "creoagent.exe",
-        "solidedge.exe",
-        "fusion360.exe",
-        "rhino.exe",
-        "ansys.exe",
-        "abaqus.exe",
-        "comsol.exe",
-        "mastercam.exe",
-        "altium.exe",
-        "allegro.exe",
-        "pads.exe",
-        "kicad.exe",
-        "pcbnew.exe",
-        "eeschema.exe",
-        "lceda.exe",
-        // 3D / DCC / Painting / Video / Game Engines
-        "3dsmax.exe",
-        "maya.exe",
-        "blender.exe",
-        "cinema 4d.exe",
-        "houdini.exe",
-        "houdinifx.exe",
-        "zbrush.exe",
-        "substance painter.exe",
-        "adobe substance 3d painter.exe",
-        "marmoset.exe",
+    const UIA_EXTRA_SKIP_EXES: &[&str] = &[
         "photoshop.exe",
         "illustrator.exe",
-        "afterfx.exe",
-        "premiere pro.exe",
-        "adobe premiere pro.exe",
-        "resolve.exe",
         "clipstudiopaint.exe",
         "sai.exe",
         "sai2.exe",
         "krita.exe",
         "cubismeditor.exe",
-        "unrealeditor.exe",
-        "ue4editor.exe",
-        "unity.exe",
-        "godot.exe",
+        "afterfx.exe",
+        "premiere pro.exe",
+        "adobe premiere pro.exe",
+        "layout.exe",
+        "accoreconsole.exe",
+        "adsso.exe",
+        "aclauncher.exe",
+        "catstart.exe",
+        "creoagent.exe",
     ];
-
-    /// Unambiguous versioned CAD executable families (e.g. `zwcad2024.exe`, `gstarcad2025.exe`,
-    /// `caxa2024.exe`, `bricscad24.exe`) that ship year/edition suffixes on their main binary name.
-    const UIA_SKIP_EXE_PREFIXES: &[&str] = &[
-        "zwcad",
-        "zw3d",
-        "gstarcad",
-        "caxa",
-        "bricscad",
-        "draftsight",
-        "nanocad",
-        "cutecad",
-        "cutocad",
-    ];
-
-    /// Short CAD prefixes that require a version/edition suffix (digits, `_`, `-`, `lt`, `m`) so
-    /// unrelated binaries like `academy.exe`, `gcadapter.exe`, or `tarchive.exe` are never matched.
-    const UIA_SKIP_VERSIONED_PREFIXES: &[&str] = &["acad", "gcad", "tarch"];
-
-    fn is_cad_version_suffix(suffix: &str) -> bool {
-        if suffix.is_empty() {
-            return true;
-        }
-        let b = suffix.as_bytes()[0];
-        if b.is_ascii_digit() || b == b'_' || b == b'-' || b == b' ' {
-            return true;
-        }
-        if let Some(rest) = suffix.strip_prefix("lt") {
-            return rest.is_empty()
-                || matches!(rest.as_bytes()[0], b'0'..=b'9' | b'_' | b'-' | b' ');
-        }
-        suffix == "m"
-    }
 
     /// Microsoft Office desktop executables (Word / Excel / PowerPoint). Word 2010 and other
     /// Office builds hang or freeze their status bar / document canvas when external processes
@@ -700,7 +603,9 @@ mod win_impl {
         lower == "chrome_renderwidgethosthwnd" || lower == "internet explorer_server"
     }
 
-    fn is_ths_osr_exe(exe_name: &str) -> bool {
+    pub(super) fn is_ths_osr_exe(exe_path_or_name: &str) -> bool {
+        let lower = exe_path_or_name.trim().replace('/', "\\").to_ascii_lowercase();
+        let exe_name = lower.rsplit('\\').next().unwrap_or("");
         matches!(exe_name, "happ.exe" | "hexin.exe")
     }
 
@@ -711,27 +616,12 @@ mod win_impl {
     }
 
     pub(super) fn should_skip_uia_for_exe(exe_path_or_name: &str) -> bool {
+        if crate::game_detect::classify_windows_heavy_gpu_app(exe_path_or_name) {
+            return true;
+        }
         let lower = exe_path_or_name.trim().replace('/', "\\").to_ascii_lowercase();
         let exe_name = lower.rsplit('\\').next().unwrap_or("");
-        if exe_name.is_empty() {
-            return false;
-        }
-        if UIA_SKIP_EXES.contains(&exe_name) {
-            return true;
-        }
-        let Some(stem) = exe_name.strip_suffix(".exe") else {
-            return false;
-        };
-        if UIA_SKIP_EXE_PREFIXES
-            .iter()
-            .any(|prefix| stem.starts_with(prefix))
-        {
-            return true;
-        }
-        UIA_SKIP_VERSIONED_PREFIXES.iter().any(|prefix| {
-            stem.strip_prefix(prefix)
-                .is_some_and(is_cad_version_suffix)
-        })
+        !exe_name.is_empty() && UIA_EXTRA_SKIP_EXES.contains(&exe_name)
     }
 
     /// Document & CAD viewport HWND classes that NEVER contain web/custom password fields
@@ -1090,9 +980,11 @@ mod win_impl {
         uia: IUIAutomation,
         pwd_focus_cond: Option<IUIAutomationCondition>,
         woken_hwnds: Vec<(isize, Instant)>,
-        /// `(pid, exe_name, negative_cached_at)`: positive matches (`None`) stay cached for the
-        /// process lifetime; transient `OpenProcess` failures (`Some(Instant)`) expire after 2s so
-        /// AV/EDR denials never permanently blind CAD UIA skip checks.
+        /// `(pid, exe_path_lower, negative_cached_at)`: stores the full lowercased image path so
+        /// path-qualified matchers (e.g. Altium Designer `X2.EXE` under `\altium`) work cleanly.
+        /// Positive matches (`None`) stay cached for the process lifetime; transient `OpenProcess`
+        /// failures (`Some(Instant)`) expire after 2s so AV/EDR denials never permanently blind
+        /// CAD UIA skip checks.
         exe_cache: Vec<(u32, String, Option<Instant>)>,
         slow_breaker: SlowPidBreaker,
         last_idle_uia: Option<((isize, isize), Instant, bool)>,
@@ -1163,16 +1055,12 @@ mod win_impl {
                 if hproc.is_null() {
                     String::new()
                 } else {
-                    let mut buf = [0u16; 320];
+                    let mut buf = [0u16; 512];
                     let mut len = buf.len() as u32;
                     let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len);
                     let _ = CloseHandle(hproc);
                     if ok != 0 && len > 0 {
-                        let full = String::from_utf16_lossy(&buf[..len as usize]);
-                        full.rsplit('\\')
-                            .next()
-                            .unwrap_or("")
-                            .to_ascii_lowercase()
+                        String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase()
                     } else {
                         String::new()
                     }
@@ -1792,71 +1680,72 @@ mod win_impl {
         if crate::input_hook::is_windows_display_sleeping() {
             return false;
         }
-        let snap = inspect_win32_focus();
-        let own_pid = std::process::id();
-        let now = Instant::now();
-        if let Some(ref s) = snap {
-            // Fast, zero-IPC Win32 ES_PASSWORD bit check ALWAYS runs first — covers native
-            // password dialogs even inside CAD / Office / circuit-broken processes!
-            if s.is_classic_password {
-                return true;
-            }
-            // If the 同花顺 OSR login latch is already active and the user momentarily clicks
-            // topmost KuroCat itself, hold the latch across the 1.8s debounce window (#80).
-            if (s.fg_pid == own_pid || s.focus_pid == own_pid)
-                && uia.as_deref().and_then(|d| d.ths_login_latch).is_some()
-            {
-                if let Some(det) = uia.as_deref_mut() {
-                    let held = update_ths_login_latch(
-                        &mut det.ths_login_latch,
-                        s.fg_pid,
-                        "",
-                        &s.fg_cls_name,
-                        "",
-                        false,
-                        false,
-                        now,
-                    );
-                    if held {
-                        return true;
-                    }
-                }
-            }
-            if s.fg_pid == own_pid || s.focus_pid == own_pid {
-                if let Some(det) = uia.as_deref_mut() {
-                    if sync_fg_hwnd_for_click_cache(&mut det.last_fg_hwnd, s.fg as isize, true) {
-                        crate::input_hook::clear_windows_left_click_pos();
-                    }
-                } else {
+        let Some(snap) = inspect_win32_focus() else {
+            if let Some(det) = uia.as_deref_mut() {
+                if sync_fg_hwnd_for_click_cache(&mut det.last_fg_hwnd, 0, false) {
                     crate::input_hook::clear_windows_left_click_pos();
                 }
-                return false;
             }
-            let focused_is_embedded_web = is_chromium_or_embedded_web_class(&s.cls_name);
-            if s.is_multiline_classic_edit
-                || is_known_document_canvas_class(&s.cls_name)
-                || (!focused_is_embedded_web && is_known_document_canvas_class(&s.fg_cls_name))
-            {
-                return false;
+            return false;
+        };
+        let own_pid = std::process::id();
+        let now = Instant::now();
+        // Fast, zero-IPC Win32 ES_PASSWORD bit check ALWAYS runs first — covers native
+        // password dialogs even inside CAD / Office / circuit-broken processes!
+        if snap.is_classic_password {
+            return true;
+        }
+        // If the 同花顺 OSR login latch is already active and the user momentarily clicks
+        // topmost KuroCat itself, hold the latch across the 1.8s debounce window (#80).
+        if (snap.fg_pid == own_pid || snap.focus_pid == own_pid)
+            && uia.as_deref().and_then(|d| d.ths_login_latch).is_some()
+        {
+            if let Some(det) = uia.as_deref_mut() {
+                let held = update_ths_login_latch(
+                    &mut det.ths_login_latch,
+                    snap.fg_pid,
+                    "",
+                    &snap.fg_cls_name,
+                    "",
+                    false,
+                    false,
+                    now,
+                );
+                if held {
+                    return true;
+                }
             }
+        }
+        if snap.fg_pid == own_pid || snap.focus_pid == own_pid {
+            if let Some(det) = uia.as_deref_mut() {
+                if sync_fg_hwnd_for_click_cache(&mut det.last_fg_hwnd, snap.fg as isize, true) {
+                    crate::input_hook::clear_windows_left_click_pos();
+                }
+            } else {
+                crate::input_hook::clear_windows_left_click_pos();
+            }
+            return false;
+        }
+        let focused_is_embedded_web = is_chromium_or_embedded_web_class(&snap.cls_name);
+        if snap.is_multiline_classic_edit
+            || is_known_document_canvas_class(&snap.cls_name)
+            || (!focused_is_embedded_web && is_known_document_canvas_class(&snap.fg_cls_name))
+        {
+            return false;
         }
 
         let Some(det) = uia.as_deref_mut() else {
             return false;
         };
 
-        let fg_hwnd_key = snap.as_ref().map(|s| s.fg as isize).unwrap_or(0);
+        let fg_hwnd_key = snap.fg as isize;
         if sync_fg_hwnd_for_click_cache(&mut det.last_fg_hwnd, fg_hwnd_key, false) {
             crate::input_hook::clear_windows_left_click_pos();
         }
-        let fg_pid = snap.as_ref().map(|s| s.fg_pid).unwrap_or(0);
-        let focus_pid = snap.as_ref().map(|s| s.focus_pid).unwrap_or(0);
-        let focused_is_embedded_web = snap
-            .as_ref()
-            .is_some_and(|s| is_chromium_or_embedded_web_class(&s.cls_name));
-        let fg_is_browser_cls = snap
-            .as_ref()
-            .is_some_and(|s| is_browser_window_class(&s.fg_cls_name) || is_browser_window_class(&s.cls_name));
+        let fg_pid = snap.fg_pid;
+        let focus_pid = snap.focus_pid;
+        let fg_is_browser_cls =
+            is_browser_window_class(&snap.fg_cls_name) || is_browser_window_class(&snap.cls_name);
 
         let mut fg_exe_name = String::new();
         let mut is_browser_fg = fg_is_browser_cls;
@@ -1870,22 +1759,18 @@ mod win_impl {
         // Maintain active 同花顺 OSR login latch across same-PID WPF Popup dropdowns (empty title)
         // and brief 1.8s focus flickers; immediately clear if the titled main trading window opens (#80).
         if det.ths_login_latch.is_some() {
-            let fg_cls = snap.as_ref().map(|s| s.fg_cls_name.as_str()).unwrap_or("");
-            let title = snap
-                .as_ref()
-                .map(|s| get_window_title_truncated(s.fg))
-                .unwrap_or_default();
+            let title = get_window_title_truncated(snap.fg);
             if update_ths_login_latch(
                 &mut det.ths_login_latch,
                 fg_pid,
                 &fg_exe_name,
-                fg_cls,
+                &snap.fg_cls_name,
                 &title,
                 false,
                 false,
                 now,
             ) {
-                det.maybe_log_privacy_debug(snap.as_ref(), &fg_exe_name, true, now);
+                det.maybe_log_privacy_debug(Some(&snap), &fg_exe_name, true, now);
                 return true;
             }
         }
@@ -1913,12 +1798,13 @@ mod win_impl {
         }
 
         let is_browser_like = is_browser_fg || is_browser_focus;
-        // Skip cross-process UIA/MSAA/EM probes while an active PC game is foreground so 140ms
-        // accessibility IPC never stutters gameplay or triggers anti-cheat warnings. Browsers
-        // (including immediate Alt-Tab during game_detect's grace window) and embedded launcher
-        // WebViews (`Chrome_RenderWidgetHostHWND`) remain protected without delay.
+        // Skip cross-process UIA/MSAA/EM probes while an active PC game or heavy CAD/3D GPU app is
+        // foreground (matching macOS & Linux parity) so 140ms accessibility IPC never stutters
+        // viewports/gameplay or triggers anti-cheat warnings. Browsers (including immediate Alt-Tab
+        // during game_detect's grace window) and embedded launcher WebViews
+        // (`Chrome_RenderWidgetHostHWND`) remain protected without delay.
         if should_skip_uia_for_game(
-            crate::game_detect::is_game_active(),
+            crate::game_detect::is_heavy_gpu_app_active(),
             is_browser_like,
             focused_is_embedded_web,
         ) && det.ths_login_latch.is_none()
@@ -1926,27 +1812,25 @@ mod win_impl {
             return false;
         }
 
-        if let Some(ref s) = snap {
-            if s.needs_em_probe && det.probe_em_password_char_cached(s.hwnd_focus) {
-                return true;
-            }
-            // Smart idle backoff: when the same non-password window/control stays focused and the
-            // user hasn't clicked or typed in the last 1.2s, throttle UIA from 140ms to 560ms.
-            let focus_pair = (s.fg as isize, s.hwnd_focus as isize);
-            if let Some((prev_pair, checked_at, prev_pwd)) = det.last_idle_uia {
-                if !prev_pwd
-                    && prev_pair == focus_pair
-                    && now.duration_since(checked_at) < IDLE_UIA_BACKOFF_TTL
-                    && !crate::input_hook::has_recent_key_or_click(1200)
-                {
-                    return false;
-                }
+        if snap.needs_em_probe && det.probe_em_password_char_cached(snap.hwnd_focus) {
+            return true;
+        }
+        // Smart idle backoff: when the same non-password window/control stays focused and the
+        // user hasn't clicked or typed in the last 1.2s, throttle UIA from 140ms to 560ms.
+        let focus_pair = (snap.fg as isize, snap.hwnd_focus as isize);
+        if let Some((prev_pair, checked_at, prev_pwd)) = det.last_idle_uia {
+            if !prev_pwd
+                && prev_pair == focus_pair
+                && now.duration_since(checked_at) < IDLE_UIA_BACKOFF_TTL
+                && !crate::input_hook::has_recent_key_or_click(1200)
+            {
+                return false;
             }
         }
 
         let probe_start = Instant::now();
         det.just_woke_renderer = false;
-        let is_pwd = det.focused_is_password(snap.as_ref(), is_browser_like, &fg_exe_name);
+        let is_pwd = det.focused_is_password(Some(&snap), is_browser_like, &fg_exe_name);
         let elapsed = probe_start.elapsed();
         let sample_now = Instant::now();
         // Never trip the slow breaker on a confirmed password hit. Web browsers use a dedicated
@@ -1971,17 +1855,15 @@ mod win_impl {
                 }
             }
         }
-        if let Some(ref s) = snap {
-            // If we JUST woke a cold web renderer on this tick, skip the 560ms idle backoff so the
-            // very next 140ms tick re-queries Blink once its async DOM accessibility tree lands.
-            if det.just_woke_renderer && !is_pwd {
-                det.last_idle_uia = None;
-            } else {
-                det.last_idle_uia =
-                    Some(((s.fg as isize, s.hwnd_focus as isize), sample_now, is_pwd));
-            }
+        // If we JUST woke a cold web renderer on this tick, skip the 560ms idle backoff so the
+        // very next 140ms tick re-queries Blink once its async DOM accessibility tree lands.
+        if det.just_woke_renderer && !is_pwd {
+            det.last_idle_uia = None;
+        } else {
+            det.last_idle_uia =
+                Some(((snap.fg as isize, snap.hwnd_focus as isize), sample_now, is_pwd));
         }
-        det.maybe_log_privacy_debug(snap.as_ref(), &fg_exe_name, is_pwd, sample_now);
+        det.maybe_log_privacy_debug(Some(&snap), &fg_exe_name, is_pwd, sample_now);
         is_pwd
     }
 
@@ -2021,8 +1903,9 @@ mod win_impl {
                 .unwrap_or_default()
                 .replace(['\r', '\n', '|'], " ");
             let recent_3s = crate::input_hook::has_recent_key_or_click(3000);
+            let exe_basename = fg_exe_name.rsplit('\\').next().unwrap_or(fg_exe_name);
             let line = format!(
-                "ts={ts_ms} | pwd={is_pwd} | latched={latched} | fg=0x{fg_hwnd:x} | pid={fg_pid} | exe={fg_exe_name} | fg_cls={fg_cls} | title={fg_title} | focus=0x{focus_hwnd:x} | focus_cls={focus_cls} | recent3s={recent_3s}"
+                "ts={ts_ms} | pwd={is_pwd} | latched={latched} | fg=0x{fg_hwnd:x} | pid={fg_pid} | exe={exe_basename} | fg_cls={fg_cls} | title={fg_title} | focus=0x{focus_hwnd:x} | focus_cls={focus_cls} | recent3s={recent_3s}"
             );
             write_privacy_debug_line(&line);
         }
@@ -3365,7 +3248,25 @@ mod tests {
         assert!(super::win_impl::should_skip_uia_for_exe("cutecad.exe"));
         assert!(super::win_impl::should_skip_uia_for_exe("cutocad.exe"));
         assert!(super::win_impl::should_skip_uia_for_exe("caxadraft.exe"));
-        // Browsers, password managers, chat, and financial clients MUST remain protected by UIA!
+        // Unified single-source-of-truth CAD / BIM / EDA / Slicer / Altium X2 coverage
+        assert!(super::win_impl::should_skip_uia_for_exe("dwgtrueview.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe("pmcad.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe("satwe.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe("gtj2025.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe("t20arch_v9.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe("bambu-studio.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe("d5_render.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe("openscad.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe("kicad.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe("afterfx.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe("layout.exe"));
+        assert!(super::win_impl::should_skip_uia_for_exe(
+            r"C:\Program Files\Altium\AD24\X2.EXE"
+        ));
+        assert!(super::win_impl::should_skip_uia_for_exe(
+            "D:/Altium Designer 23/X2.EXE"
+        ));
+        // Browsers, password managers, chat, financial clients, and non-Altium X2.EXE MUST remain protected by UIA!
         assert!(!super::win_impl::should_skip_uia_for_exe("chrome.exe"));
         assert!(!super::win_impl::should_skip_uia_for_exe("msedge.exe"));
         assert!(!super::win_impl::should_skip_uia_for_exe("firefox.exe"));
@@ -3375,6 +3276,21 @@ mod tests {
         assert!(!super::win_impl::should_skip_uia_for_exe("WeChat.exe"));
         assert!(!super::win_impl::should_skip_uia_for_exe("hexin.exe"));
         assert!(!super::win_impl::should_skip_uia_for_exe("WINWORD.EXE"));
+        assert!(!super::win_impl::should_skip_uia_for_exe("X2.EXE"));
+        assert!(!super::win_impl::should_skip_uia_for_exe(
+            r"C:\Games\SpaceSim\X2.EXE"
+        ));
+
+        // 同花顺 OSR detector handles both bare executable names and full cached paths
+        assert!(super::win_impl::is_ths_osr_exe("happ.exe"));
+        assert!(super::win_impl::is_ths_osr_exe("hexin.exe"));
+        assert!(super::win_impl::is_ths_osr_exe(
+            r"C:\Program Files\THS\happ.exe"
+        ));
+        assert!(super::win_impl::is_ths_osr_exe("D:/Hexin/HEXIN.EXE"));
+        assert!(!super::win_impl::is_ths_osr_exe(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
 
         // Office apps skip UIA on native surfaces (fixes Word 2010 status bar freeze #118)
         // while keeping zero-IPC ES_PASSWORD and embedded WebView2/Chromium sign-in popups active.
@@ -3729,6 +3645,20 @@ mod tests {
             false,
         ));
         assert_eq!(last_fg_hwnd, browser_hwnd);
+
+        // Null foreground (Lock screen / UAC / focus transition) transitions to 0 and clears stale clicks;
+        // staying null does not repeatedly claim a change.
+        assert!(super::win_impl::sync_fg_hwnd_for_click_cache(
+            &mut last_fg_hwnd,
+            0,
+            false,
+        ));
+        assert_eq!(last_fg_hwnd, 0);
+        assert!(!super::win_impl::sync_fg_hwnd_for_click_cache(
+            &mut last_fg_hwnd,
+            0,
+            false,
+        ));
     }
 
     #[cfg(windows)]

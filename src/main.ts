@@ -14,10 +14,18 @@ import { catAudio } from './audio';
 import {
   AgentCompanionController,
   computeAgentBubbleAnchor,
+  type AgentBubbleHeadwearTier,
   type AgentCompanionEvent,
 } from './agentCompanion';
 import { applyPetInteraction, type PetInteractionEvent } from './petInteraction';
-import { DEFAULT_BUILTIN_CATS, shouldHideCatDecor, type CatSkinConfig } from './catSkins';
+import {
+  DEFAULT_BUILTIN_CATS,
+  isNonCatBreedId,
+  isPlazaAccessorySlotSupportedForBreed,
+  shouldHideCatDecor,
+  supportsAnyPlazaAccessories,
+  type CatSkinConfig,
+} from './catSkins';
 import {
   buildNameTagConfigForCat,
   isNameTagMaterial,
@@ -36,12 +44,44 @@ import {
   type KeySpec,
 } from './keyboardLayout';
 import type { CollarColorId, KuroCatEngine3D } from './catEngine3d';
+import {
+  KNITTING_STORAGE_KEY,
+  KNITTING_TARGET_SECONDS,
+  loadKnittingPersisted,
+  mergeKnittingPersisted,
+  normalizeKnittingPersisted,
+  saveKnittingPersisted,
+  type KnittingPersistedState,
+} from './knittingState';
+import type { AccessoryStage3D } from './wardrobeAccessories';
+import type { CustomParts3DStage } from './wardrobeParts3d';
+import {
+  drawCustomFishingArm2D,
+  drawCustomParts2D,
+  drawHeterochromiaEyeOverlay2D,
+  hasAnyCustomParts2D,
+} from './wardrobeParts2d';
+import {
+  createEmptyLoadout,
+  type AccessoryLoadout,
+  type AccessoryTabSlot,
+  type CustomCatParts2D,
+  type CustomSlotAccessory,
+  type Sprite2DSpec,
+  type WardrobeSkinAssets,
+  type WardrobeState,
+} from './wardrobeTypes';
+import { resolveAdoptCode } from './wardrobeCodec';
+import type { PlazaCharacter3DInput } from './plazaCharacter3d';
 import type { DesktopFishingController } from './fishingDesktop';
 import type { DesktopFishingController2D } from './fishingDesktop2d';
 import {
   cloneFishingSnapshot,
+  consumeFishingTreatOnSnapshot,
+  hasFishingTreatStock,
   isModifierVk,
   loadFishingSnapshot,
+  normalizeFishingRuleMode,
   normalizeFishingTreatFlavor,
   recordTypingKeyOnSnapshot,
   saveFishingSnapshot,
@@ -49,6 +89,7 @@ import {
   type DesktopFishingLike,
   type FishingCatchId,
   type FishingMenuCommand,
+  type FishingRuleMode,
   type FishingSnapshot,
   type FishingTreatFlavor,
 } from './fishingTypes';
@@ -138,6 +179,23 @@ interface WindowCursorInfo {
   hoverFade?: boolean;
 }
 
+interface GamepadPayload {
+  active?: boolean;
+  lx: number;
+  ly: number;
+  rx: number;
+  ry: number;
+  lt: number;
+  rt: number;
+  buttons: number;
+}
+
+interface KuroWindowDispatchBridge extends Window {
+  __kuroDispatchInput?: (payload: InputEvent) => void;
+  __kuroDispatchCursor?: (payload: WindowCursorInfo) => void;
+  __kuroDispatchGamepad?: (payload: GamepadPayload | null | undefined) => void;
+}
+
 interface UpdateInfo {
   currentVersion: string;
   latestVersion: string;
@@ -176,7 +234,7 @@ function saveDismissedVersion(version: string): void {
   }
 }
 
-let appVersion = '5.1.5';
+let appVersion = '5.2.0';
 let latestUpdateInfo: UpdateInfo | null = null;
 let updateBusy = false;
 let dismissedVersion: string | null = loadDismissedVersion();
@@ -342,6 +400,10 @@ let nameTagDebounceTimer: number | null = null;
 let lastSyncedTagBreed = '';
 const petStageEl = document.getElementById('pet-stage') as HTMLDivElement | null;
 const agentBubbleEl = document.getElementById('agent-bubble') as HTMLDivElement | null;
+const santaHatBubbleEl = document.getElementById('santa-hat-bubble') as HTMLDivElement | null;
+const btnSantaHatBubbleCloseEl = document.getElementById(
+  'btn-santa-hat-bubble-close',
+) as HTMLButtonElement | null;
 const treatHudPillEl = document.getElementById('treat-hud-pill') as HTMLDivElement | null;
 const treatHudDotEl = document.getElementById('treat-hud-dot') as HTMLSpanElement | null;
 const treatHudTextEl = document.getElementById('treat-hud-text') as HTMLSpanElement | null;
@@ -355,26 +417,588 @@ let currentPeekEdge: PeekEdge = 'none';
 let currentPeekPreviewEdge: PeekEdge = 'none';
 let win7AfterRenderHook: (() => void) | null = null;
 const isTauriRuntime = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-const stageHost: HandoverStageHost | undefined =
-  isTauriRuntime && !isMacPlatform()
-    ? {
-        begin: async (stageId) => {
-          const g = await invoke<HandoverStageGeometry>('begin_handover_stage', { stageId });
-          if (g && Number.isFinite(g.baseWidth) && g.baseWidth > 0) {
-            document.documentElement.style.setProperty('--pet-stage-w', `${g.baseWidth}px`);
-          }
-          return g;
-        },
-        end: async (stageId) => {
-          await invoke('end_handover_stage', { stageId });
-        },
-        onSettled: () => {
-          document.documentElement.style.removeProperty('--pet-stage-w');
-        },
-      }
-    : undefined;
+const stageHost: HandoverStageHost | undefined = isTauriRuntime
+  ? {
+      begin: async (stageId) => {
+        const domW = Math.max(1, Math.round(petStageEl?.clientWidth || window.innerWidth));
+        const g = await invoke<HandoverStageGeometry>('begin_handover_stage', { stageId });
+        if (
+          g &&
+          Number.isFinite(g.baseWidth) &&
+          g.baseWidth > 0 &&
+          Number.isFinite(g.width) &&
+          g.width > g.baseWidth + 2
+        ) {
+          document.documentElement.style.removeProperty('--bubble-stage-w');
+          document.documentElement.style.removeProperty('--bubble-pad-left');
+          document.documentElement.style.removeProperty('--bubble-pad-right');
+          document.documentElement.style.setProperty(
+            '--pet-stage-w',
+            `${Math.min(domW, g.baseWidth)}px`,
+          );
+        }
+        return g;
+      },
+      end: async (stageId) => {
+        await invoke('end_handover_stage', { stageId });
+      },
+      onSettled: () => {
+        document.documentElement.style.removeProperty('--pet-stage-w');
+      },
+    }
+  : undefined;
 let appliedCatId: string | null = null;
 let appliedCatSkin: CatSkinConfig | null = null;
+
+// Wardrobe state (locally imported plaza skins, 2D/3D custom parts & 2D/3D accessories)
+let wardrobeState: WardrobeState = {
+  plazaBaseUrl: 'https://kurocat.org/skins',
+  activeAccessories: createEmptyLoadout(),
+  activeAssetSkinId: null,
+  importedSkins: [],
+  importedAccessories: [],
+};
+const wardrobeAssetsCache = new Map<string, WardrobeSkinAssets>();
+const wardrobeSkinTimestamps = new Map<string, number>();
+const wardrobeAssetsPending = new Set<string>();
+let wardrobeAcc3d: AccessoryStage3D | null = null;
+let wardrobeParts3d: CustomParts3DStage | null = null;
+let wardrobeAccMod: typeof import('./wardrobeAccessories') | null = null;
+let wardrobeAccModPromise: Promise<typeof import('./wardrobeAccessories')> | null = null;
+let wardrobe2dPhase = 0;
+let wardrobe2dLastTs = performance.now();
+
+function loadWardrobeAccModule(): Promise<typeof import('./wardrobeAccessories')> {
+  if (wardrobeAccMod) return Promise.resolve(wardrobeAccMod);
+  if (!wardrobeAccModPromise) {
+    wardrobeAccModPromise = import('./wardrobeAccessories').then((m) => {
+      wardrobeAccMod = m;
+      return m;
+    });
+  }
+  return wardrobeAccModPromise;
+}
+
+function getEffectiveWardrobeLoadout(): AccessoryLoadout {
+  const base: AccessoryLoadout = {
+    ...createEmptyLoadout(),
+    ...(wardrobeState.activeAccessories || {}),
+  };
+  const assetOwnerId = wardrobeState.activeAssetSkinId || settings.catBreed;
+  const cachedAssets = assetOwnerId ? wardrobeAssetsCache.get(assetOwnerId) : undefined;
+  if (cachedAssets?.customSlotAccessories && base.customSlotMeta) {
+    const activeSlots: Partial<Record<AccessoryTabSlot, CustomSlotAccessory | null>> = {};
+    for (const slot of Object.keys(base.customSlotMeta) as AccessoryTabSlot[]) {
+      const entry = cachedAssets.customSlotAccessories[slot];
+      if (entry?.dataUrl) activeSlots[slot] = entry;
+    }
+    if (Object.keys(activeSlots).length > 0) {
+      base.customSlotAccessories = activeSlots;
+    }
+  }
+  if (cachedAssets?.customSticker?.dataUrl) {
+    base.customSticker = cachedAssets.customSticker;
+  }
+  return base;
+}
+
+function hasPlazaHeadTop(lo: AccessoryLoadout): boolean {
+  return Boolean(
+    lo.headTop ||
+      lo.customSlotAccessories?.headTop?.dataUrl ||
+      lo.customSlotMeta?.headTop,
+  );
+}
+
+function getPlazaHeadTopSignature(state: WardrobeState): string {
+  const acc = state.activeAccessories;
+  if (!acc) return '';
+  const customMeta = acc.customSlotMeta?.headTop;
+  const customKey = customMeta ? `${customMeta.name || 'custom'}:${state.activeAssetSkinId || ''}` : '';
+  return `${acc.headTop || ''}|${customKey}`;
+}
+
+let knittingPersisted: KnittingPersistedState = loadKnittingPersisted();
+let lastKnittingSaveMs = 0;
+const knittingChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('kurocat-knitting-v1') : null;
+
+function persistKnittingState(force = false): void {
+  const now = performance.now();
+  if (!force && now - lastKnittingSaveMs < 15_000) return;
+  lastKnittingSaveMs = now;
+  saveKnittingPersisted(knittingPersisted);
+  try {
+    knittingChannel?.postMessage({ type: 'set-state', state: knittingPersisted });
+  } catch {
+    // ignore closed channel
+  }
+}
+
+function syncTopInteractiveBannerState(): void {
+  const toastOpen = Boolean(updateToastEl && !updateToastEl.classList.contains('hidden'));
+  const santaBubbleOpen = Boolean(
+    santaHatBubbleEl && !santaHatBubbleEl.classList.contains('hidden'),
+  );
+  void invoke('set_update_banner_open', { open: toastOpen }).catch(() => {});
+  void invoke('set_headroom_banner_open', { open: santaBubbleOpen }).catch(() => {});
+}
+
+function shouldShowSantaHatBubble(): boolean {
+  return Boolean(
+    knittingPersisted.santaHatUnlocked &&
+      !knittingPersisted.santaHatBubbleDismissed &&
+      !privacyActive &&
+      !treatModeActive &&
+      !fishingSnapshot.active &&
+      !tailPickerOpen,
+  );
+}
+
+function syncSantaHatBubbleUI(): void {
+  if (!santaHatBubbleEl) return;
+  const show = shouldShowSantaHatBubble();
+  const wasHidden = santaHatBubbleEl.classList.contains('hidden');
+  if (show === !wasHidden) return;
+  santaHatBubbleEl.classList.toggle('hidden', !show);
+  syncTopInteractiveBannerState();
+  scheduleAgentBubbleLayout();
+  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+}
+
+function dismissSantaHatBubble(): void {
+  if (knittingPersisted.santaHatBubbleDismissed) {
+    syncSantaHatBubbleUI();
+    return;
+  }
+  knittingPersisted = { ...knittingPersisted, santaHatBubbleDismissed: true };
+  engine3d?.setKnittingState({ santaHatBubbleDismissed: true });
+  persistKnittingState(true);
+  syncSantaHatBubbleUI();
+}
+
+if (santaHatBubbleEl) {
+  const stopBubbleEvent = (e: Event) => {
+    e.stopPropagation();
+  };
+  santaHatBubbleEl.addEventListener('mousedown', stopBubbleEvent);
+  santaHatBubbleEl.addEventListener('pointerdown', stopBubbleEvent);
+  santaHatBubbleEl.addEventListener('click', stopBubbleEvent);
+}
+if (btnSantaHatBubbleCloseEl) {
+  const handleSantaBubbleClose = (e: Event) => {
+    if (e instanceof MouseEvent && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dismissSantaHatBubble();
+  };
+  btnSantaHatBubbleCloseEl.addEventListener('pointerdown', handleSantaBubbleClose);
+  btnSantaHatBubbleCloseEl.addEventListener('click', handleSantaBubbleClose);
+}
+
+function applyExternalKnittingState(nextRaw: unknown, forceReplace = false): void {
+  const next = forceReplace
+    ? normalizeKnittingPersisted(nextRaw)
+    : mergeKnittingPersisted(knittingPersisted, nextRaw);
+  const prevWear = knittingPersisted.wearSantaHat;
+  const prevUnlocked = knittingPersisted.santaHatUnlocked;
+  knittingPersisted = next;
+
+  if (next.wearSantaHat && next.santaHatUnlocked && fishingSnapshot.wearCrown) {
+    fishingSnapshot.wearCrown = false;
+    engine3d?.setCrownVisible(false);
+    engine?.setCrownVisible(false);
+    fishingController?.applySnapshotFromStore(fishingSnapshot);
+    syncFishingSnapshotToBackend(true);
+  }
+  if (engine3d) {
+    if (next.santaHatUnlocked === prevUnlocked && next.wearSantaHat !== prevWear) {
+      engine3d.setSantaHatVisible(next.wearSantaHat, true);
+    } else {
+      engine3d.setKnittingState(next);
+    }
+  }
+  engine?.setSantaHatVisible(isSantaHatActive());
+  if (active3d && engine3d && wardrobeAcc3d) {
+    const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+    const effectiveAcc = filterWardrobeLoadoutForBreed(activeCat?.id, getRenderWardrobeLoadout());
+    wardrobeAcc3d.apply({
+      ...effectiveAcc,
+      headset: isNonCatBreedId(activeCat?.id) ? false : shouldWearHeadphonesNow(),
+    });
+  }
+  syncSantaHatBubbleUI();
+  scheduleAgentBubbleLayout();
+}
+
+if (knittingChannel) {
+  knittingChannel.onmessage = (ev) => {
+    const msg = ev.data as { type?: string; state?: unknown } | null;
+    if (msg?.type === 'set-state' && msg.state) {
+      applyExternalKnittingState(msg.state);
+    }
+  };
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === KNITTING_STORAGE_KEY && ev.newValue) {
+      try {
+        applyExternalKnittingState(JSON.parse(ev.newValue));
+      } catch {
+        // ignore malformed storage
+      }
+    }
+  });
+  if (import.meta.env.DEV) {
+    (window as unknown as Record<string, unknown>).__kurocatKnittingDev = {
+      unlock: () => {
+        const next: KnittingPersistedState = {
+          ...knittingPersisted,
+          totalSeconds: KNITTING_TARGET_SECONDS,
+          santaHatUnlocked: true,
+          wearSantaHat: true,
+          santaHatBubbleDismissed: false,
+        };
+        applyExternalKnittingState(next, true);
+        persistKnittingState(true);
+      },
+      setProgress: (pct: number) => {
+        const p = Math.max(0, Math.min(1, pct));
+        const next: KnittingPersistedState = {
+          ...knittingPersisted,
+          totalSeconds: Math.round(p * KNITTING_TARGET_SECONDS),
+          santaHatUnlocked: p >= 1,
+          wearSantaHat: p >= 1,
+          santaHatBubbleDismissed: false,
+        };
+        applyExternalKnittingState(next, true);
+        persistKnittingState(true);
+      },
+      reset: () => {
+        const next: KnittingPersistedState = {
+          enabled: true,
+          totalSeconds: 0,
+          santaHatUnlocked: false,
+          wearSantaHat: false,
+          santaHatBubbleDismissed: false,
+          sessionsCount: 0,
+        };
+        applyExternalKnittingState(next, true);
+        persistKnittingState(true);
+      },
+      fastKnit: (scale = 360) => {
+        engine3d?.setKnittingTimeScale(scale);
+        engine3d?.startKnittingDemo();
+      },
+    };
+  }
+}
+
+function isGoldenCrownActive(): boolean {
+  return Boolean(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+}
+
+function isSantaHatActive(): boolean {
+  return Boolean(
+    knittingPersisted.santaHatUnlocked &&
+      knittingPersisted.wearSantaHat &&
+      !isGoldenCrownActive(),
+  );
+}
+
+function getRenderWardrobeLoadout(): AccessoryLoadout {
+  const lo = getEffectiveWardrobeLoadout();
+  if (
+    !isPlazaAccessorySlotSupportedForBreed(settings.catBreed, 'headTop') ||
+    (!isGoldenCrownActive() && !isSantaHatActive()) ||
+    !hasPlazaHeadTop(lo)
+  ) {
+    return lo;
+  }
+  const next: AccessoryLoadout = { ...lo, headTop: null };
+  if (lo.customSlotAccessories?.headTop) {
+    const restSlots = { ...lo.customSlotAccessories };
+    delete restSlots.headTop;
+    next.customSlotAccessories = restSlots;
+  }
+  return next;
+}
+
+function filterWardrobeLoadoutForBreed(
+  breedId: string | null | undefined,
+  lo: AccessoryLoadout,
+): AccessoryLoadout {
+  if (!supportsAnyPlazaAccessories(breedId)) return createEmptyLoadout();
+  if (!isNonCatBreedId(breedId)) return lo;
+
+  const allowHead = isPlazaAccessorySlotSupportedForBreed(breedId, 'headTop');
+  const allowFace = isPlazaAccessorySlotSupportedForBreed(breedId, 'face');
+  const allowNeck = isPlazaAccessorySlotSupportedForBreed(breedId, 'neck');
+  const allowHeadset = isPlazaAccessorySlotSupportedForBreed(breedId, 'headset');
+
+  const next: AccessoryLoadout = {
+    headTop: allowHead ? lo.headTop : null,
+    headTopColor: allowHead ? lo.headTopColor : undefined,
+    headTopAccent: allowHead ? lo.headTopAccent : undefined,
+    face: allowFace ? lo.face : null,
+    neck: allowNeck ? lo.neck : null,
+    neckColor: allowNeck ? lo.neckColor : undefined,
+    neckAccent: allowNeck ? lo.neckAccent : undefined,
+    headset: allowHeadset ? lo.headset : false,
+  };
+
+  if (lo.customSlotAccessories) {
+    const filteredSlots: Partial<Record<AccessoryTabSlot, CustomSlotAccessory | null>> = {};
+    for (const slot of Object.keys(lo.customSlotAccessories) as AccessoryTabSlot[]) {
+      if (isPlazaAccessorySlotSupportedForBreed(breedId, slot)) {
+        filteredSlots[slot] = lo.customSlotAccessories[slot];
+      }
+    }
+    if (Object.keys(filteredSlots).length > 0) next.customSlotAccessories = filteredSlots;
+  }
+
+  if (lo.customSlotMeta) {
+    const filteredMeta: NonNullable<AccessoryLoadout['customSlotMeta']> = {};
+    for (const slot of Object.keys(lo.customSlotMeta) as AccessoryTabSlot[]) {
+      if (isPlazaAccessorySlotSupportedForBreed(breedId, slot)) {
+        filteredMeta[slot] = lo.customSlotMeta[slot];
+      }
+    }
+    if (Object.keys(filteredMeta).length > 0) next.customSlotMeta = filteredMeta;
+  }
+
+  if (lo.transforms) {
+    const filteredTf: NonNullable<AccessoryLoadout['transforms']> = {};
+    for (const slot of Object.keys(lo.transforms) as AccessoryTabSlot[]) {
+      if (isPlazaAccessorySlotSupportedForBreed(breedId, slot)) {
+        filteredTf[slot] = lo.transforms[slot];
+      }
+    }
+    if (Object.keys(filteredTf).length > 0) next.transforms = filteredTf;
+  }
+
+  return next;
+}
+
+function hasAnyActiveWardrobeAccessory(lo: AccessoryLoadout): boolean {
+  const hasCustomSlot = Boolean(
+    lo.customSlotAccessories && Object.values(lo.customSlotAccessories).some((x) => Boolean(x?.dataUrl)),
+  );
+  return Boolean(lo.headTop || lo.face || lo.neck || hasCustomSlot || lo.customSticker?.dataUrl);
+}
+
+function getActiveCustomParts2D(): CustomCatParts2D | null {
+  const curId = settings.catBreed || 'black';
+  const entry = wardrobeState.importedSkins.find((s) => s.id === curId);
+  if (!entry?.hasCustomParts2D) return null;
+  const cached = wardrobeAssetsCache.get(curId);
+  if (!cached?.customParts2D || !hasAnyCustomParts2D(cached.customParts2D)) return null;
+  return cached.customParts2D;
+}
+
+function getActiveCustomParts3D(): CustomCatParts2D | null {
+  const curId = settings.catBreed || 'black';
+  const entry = wardrobeState.importedSkins.find((s) => s.id === curId);
+  if (!entry?.hasCustomParts3D) return null;
+  const cached = wardrobeAssetsCache.get(curId);
+  if (!cached?.customParts3D || !hasAnyCustomParts2D(cached.customParts3D)) return null;
+  return cached.customParts3D;
+}
+
+function isActiveOpenCharacter(id?: string): boolean {
+  const targetId = id || settings.catBreed || 'black';
+  const entry = wardrobeState.importedSkins.find((s) => s.id === targetId);
+  if (!entry) return false;
+  return Boolean(
+    entry.hasSprite2D ||
+      entry.hasProcedural3D ||
+      entry.hasGlb3D ||
+      entry.characterKind === 'sprite_2d' ||
+      entry.characterKind === 'procedural_3d' ||
+      entry.characterKind === 'glb_3d',
+  );
+}
+
+function getActivePlazaSprite2D(): Sprite2DSpec | null {
+  const curId = settings.catBreed || 'black';
+  const entry = wardrobeState.importedSkins.find((s) => s.id === curId);
+  if (!entry?.hasSprite2D && entry?.characterKind !== 'sprite_2d') return null;
+  const cached = wardrobeAssetsCache.get(curId);
+  if (!cached?.sprite2d || !cached.sprite2d.layers || Object.keys(cached.sprite2d.layers).length === 0) {
+    return null;
+  }
+  return cached.sprite2d;
+}
+
+function getActivePlaza3DCharacter(): PlazaCharacter3DInput | null {
+  const curId = settings.catBreed || 'black';
+  const entry = wardrobeState.importedSkins.find((s) => s.id === curId);
+  if (!entry) return null;
+  const cached = wardrobeAssetsCache.get(curId);
+  if (
+    (entry.hasProcedural3D || entry.characterKind === 'procedural_3d') &&
+    cached?.procedural3d &&
+    Array.isArray(cached.procedural3d.primitives) &&
+    cached.procedural3d.primitives.length > 0
+  ) {
+    return { kind: 'procedural_3d', id: curId, procedural3d: cached.procedural3d };
+  }
+  if (
+    (entry.hasGlb3D || entry.characterKind === 'glb_3d') &&
+    cached?.glb3d &&
+    (cached.glb3d.dataUrl || cached.glb3d.url)
+  ) {
+    return { kind: 'glb_3d', id: curId, glb3d: cached.glb3d };
+  }
+  return null;
+}
+
+const legacyOpenSkinRepairAttempted = new Set<string>();
+
+function maybeAutoHealLegacyOpenSkin(curSkin: WardrobeState['importedSkins'][number] | undefined): void {
+  if (!curSkin || !isTauriRuntime) return;
+  if (
+    curSkin.hasSprite2D ||
+    curSkin.hasProcedural3D ||
+    curSkin.hasGlb3D ||
+    curSkin.hasCustomParts2D ||
+    curSkin.hasCustomParts3D
+  ) {
+    return;
+  }
+  if (!/^KC(?:2D|3D)-[A-Z0-9]{4,12}$/i.test(curSkin.shortCode || '')) return;
+  if ((curSkin.skin?.furColor || '').toLowerCase() !== '#17161c') return;
+  if (legacyOpenSkinRepairAttempted.has(curSkin.id)) return;
+  legacyOpenSkinRepairAttempted.add(curSkin.id);
+
+  void resolveAdoptCode(curSkin.shortCode, wardrobeState.plazaBaseUrl)
+    .then((resolved) => {
+      if (!resolved.ok) return;
+      const pkg = resolved.pkg;
+      if (!pkg.sprite2d && !pkg.procedural3d && !pkg.glb3d) return;
+      return invoke('import_wardrobe_skin', { payload: pkg });
+    })
+    .catch(() => {});
+}
+
+function pruneUnusedWardrobeAssets(): void {
+  if (wardrobeAssetsCache.size === 0) return;
+  const keep = new Set<string>();
+  if (settings.catBreed) keep.add(settings.catBreed);
+  if (wardrobeState.activeAssetSkinId) keep.add(wardrobeState.activeAssetSkinId);
+  for (const key of Array.from(wardrobeAssetsCache.keys())) {
+    if (!keep.has(key)) {
+      wardrobeAssetsCache.delete(key);
+    }
+  }
+}
+
+function ensureWardrobeAssetsLoaded(): void {
+  pruneUnusedWardrobeAssets();
+  const ids = new Set<string>();
+  const curSkin = wardrobeState.importedSkins.find((s) => s.id === settings.catBreed);
+  maybeAutoHealLegacyOpenSkin(curSkin);
+  if (
+    curSkin?.hasCustomParts2D ||
+    curSkin?.hasCustomParts3D ||
+    curSkin?.hasSprite2D ||
+    curSkin?.hasProcedural3D ||
+    curSkin?.hasGlb3D
+  ) {
+    ids.add(curSkin.id);
+  }
+  if (wardrobeState.activeAssetSkinId) ids.add(wardrobeState.activeAssetSkinId);
+
+  for (const id of ids) {
+    if (wardrobeAssetsCache.has(id) || wardrobeAssetsPending.has(id)) continue;
+    wardrobeAssetsPending.add(id);
+    void invoke<WardrobeSkinAssets>('get_wardrobe_skin_assets', { id })
+      .then((assets) => {
+        if (id !== settings.catBreed && id !== wardrobeState.activeAssetSkinId) return;
+        wardrobeAssetsCache.set(id, assets || {});
+        if (active3d && engine3d) {
+          syncEngine3DState();
+        } else if (engine) {
+          syncEngine2DState();
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        wardrobeAssetsPending.delete(id);
+      });
+  }
+
+  const lo = getEffectiveWardrobeLoadout();
+  const needsOverlayHeadset = shouldWearHeadphonesNow() && Boolean(curSkin?.hasCustomParts2D);
+  if ((hasAnyActiveWardrobeAccessory(lo) || needsOverlayHeadset) && !wardrobeAccMod) {
+    void loadWardrobeAccModule().then(() => {
+      if (active3d && engine3d) syncEngine3DState();
+      else if (engine) syncEngine2DState();
+    });
+  }
+}
+
+function renderWardrobe2DPass(
+  ctx: CanvasRenderingContext2D,
+  target: KuroCatEngine,
+  opts: { inCatSpace: boolean; skipArms: boolean; skipOverlays: boolean },
+): void {
+  if (isNonCatBreedId(settings.catBreed) || isActiveOpenCharacter(settings.catBreed)) return;
+  const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+  const parts2d = getActiveCustomParts2D();
+  const hasParts = Boolean(parts2d);
+  if (parts2d && activeCat) {
+    drawCustomParts2D(ctx, target, parts2d, activeCat, opts);
+  }
+  if (activeCat) {
+    drawHeterochromiaEyeOverlay2D(ctx, target, activeCat, { inCatSpace: opts.inCatSpace });
+  }
+  const lo: AccessoryLoadout = {
+    ...getRenderWardrobeLoadout(),
+    headset: shouldWearHeadphonesNow(),
+  };
+  const needsOverlayHeadset =
+    Boolean(lo.headset) &&
+    Boolean(wardrobeAccMod) &&
+    !wardrobeAccMod!.shouldUseNative2DHeadset(lo, hasParts);
+  if ((hasAnyActiveWardrobeAccessory(lo) || needsOverlayHeadset) && wardrobeAccMod) {
+    const now = performance.now();
+    const dt = Math.min(0.05, Math.max(0, (now - wardrobe2dLastTs) / 1000));
+    wardrobe2dLastTs = now;
+    wardrobe2dPhase = (wardrobe2dPhase + dt) % 628;
+    wardrobeAccMod.drawAccessories2D(ctx, target, lo, wardrobe2dPhase, hasParts, opts.inCatSpace);
+  }
+}
+
+function attachEngine2DAfterRender(target: KuroCatEngine): void {
+  target.onRenderFishingCatOverlay = (ctx, fishingActive) => {
+    renderWardrobe2DPass(ctx, target, {
+      inCatSpace: true,
+      skipArms: fishingActive,
+      skipOverlays: true,
+    });
+  };
+  target.onDrawCustomFishingArm = (ctx, side, sx, sy, px, py, squash) => {
+    if (isNonCatBreedId(settings.catBreed) || isActiveOpenCharacter(settings.catBreed)) return false;
+    const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+    const parts2d = getActiveCustomParts2D();
+    if (!parts2d || !activeCat) return false;
+    return drawCustomFishingArm2D(ctx, target, parts2d, activeCat, side, sx, sy, px, py, squash);
+  };
+  target.onAfterRender = () => {
+    if (!target.isFishing2DSceneActive()) {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        renderWardrobe2DPass(ctx, target, {
+          inCatSpace: false,
+          skipArms: false,
+          skipOverlays: false,
+        });
+      }
+    }
+    win7AfterRenderHook?.();
+  };
+}
 
 function setAllPeekEdge(edge: PeekEdge): void {
   currentPeekEdge = edge;
@@ -478,18 +1102,23 @@ function cleanupTreatModeDesktop(stopEngines: boolean): void {
   if (wasActive || stopEngines) {
     void invoke('set_treat_active', { active: false }).catch(() => {});
   }
+  syncSantaHatBubbleUI();
   syncWin7OverlayFn?.(false);
 }
 
 function handleTreatEngineUpdate(source: '2d' | '3d', st: TreatStatusSnapshot): void {
   if (source === '2d' && st.fedCount > lastTreatFedCount2d) {
     lastTreatFedCount2d = st.fedCount;
-    void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
-    onDesktopTreatFinished();
+    if (!st.autoDemo) {
+      void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
+      onDesktopTreatFinished(st.flavor);
+    }
   } else if (source === '3d' && st.fedCount > lastTreatFedCount3d) {
     lastTreatFedCount3d = st.fedCount;
-    void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
-    onDesktopTreatFinished();
+    if (!st.autoDemo) {
+      void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
+      onDesktopTreatFinished(st.flavor);
+    }
   }
 
   const activeSource: '2d' | '3d' = active3d && engine3d ? '3d' : '2d';
@@ -509,7 +1138,12 @@ function handleTreatEngineUpdate(source: '2d' | '3d', st: TreatStatusSnapshot): 
 }
 
 function startTreatModeDesktop(flavor?: string): void {
-  if (privacyActive || settings.catBreed === 'dafeiyu') {
+  const resolved = normalizeTreatFlavor(flavor ?? settings.treatFlavor);
+  if (
+    privacyActive ||
+    isNonCatBreedId(settings.catBreed) ||
+    !hasFishingTreatStock(fishingSnapshot, resolved)
+  ) {
     void invoke('set_treat_active', { active: false }).catch(() => {});
     return;
   }
@@ -522,7 +1156,6 @@ function startTreatModeDesktop(flavor?: string): void {
     void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
   }
 
-  const resolved = normalizeTreatFlavor(flavor ?? settings.treatFlavor);
   treatActiveFlavor = resolved;
   treatModeActive = true;
   treatPointerDown = false;
@@ -544,6 +1177,7 @@ function startTreatModeDesktop(flavor?: string): void {
   if (activeTreatEngine) {
     renderTreatHud(activeTreatEngine.getTreatStatus());
   }
+  syncSantaHatBubbleUI();
 }
 
 // ---- Desktop 3D & 2D Fishing Mode (Cats + DaFeiYu) & Typing-to-Cast Bridge ----
@@ -573,7 +1207,7 @@ function buildFishingCallbacks(): DesktopFishingCallbacks {
     },
     onStartTreatFeeding(flavor) {
       stopFishingDesktop();
-      if (settings.catBreed !== 'dafeiyu') {
+      if (!isNonCatBreedId(settings.catBreed)) {
         startTreatModeDesktop(flavor);
       }
     },
@@ -583,12 +1217,23 @@ function buildFishingCallbacks(): DesktopFishingCallbacks {
     onWearCrownChange(wear) {
       const visible = fishingSnapshot.crownUnlocked && wear;
       fishingSnapshot.wearCrown = visible;
+      if (visible && knittingPersisted.wearSantaHat) {
+        knittingPersisted = { ...knittingPersisted, wearSantaHat: false };
+        persistKnittingState(true);
+      }
       engine3d?.setCrownVisible(visible);
       engine?.setCrownVisible(visible);
+      engine?.setSantaHatVisible(isSantaHatActive());
+      if (active3d && engine3d) syncEngine3DState();
+      else if (engine) syncEngine2DState();
       syncFishingSnapshotToBackend(true);
     },
     onDragWindowRequested() {
       requestFishingWindowDrag?.();
+    },
+    hasCustomHeadAccessory() {
+      if (!isPlazaAccessorySlotSupportedForBreed(settings.catBreed, 'headTop')) return false;
+      return hasPlazaHeadTop(getEffectiveWardrobeLoadout());
     },
     isSoundMuted() {
       return Boolean(settings.soundMuted);
@@ -633,7 +1278,9 @@ function scheduleFishingIdleDispose(): void {
 
 function syncFishingSnapshotToBackend(immediate = false): void {
   const payload = cloneFishingSnapshot(fishingSnapshot);
-  void invoke('sync_fishing_state', { snapshot: payload }).catch(() => {});
+  if (isTauriRuntime) {
+    void invoke('sync_fishing_state', { snapshot: payload }).catch(() => {});
+  }
   if (immediate) {
     if (fishingPersistTimer !== null) {
       window.clearTimeout(fishingPersistTimer);
@@ -648,8 +1295,10 @@ function syncFishingSnapshotToBackend(immediate = false): void {
   }
 }
 
-function onDesktopTreatFinished(): void {
+function onDesktopTreatFinished(flavor?: string): void {
+  consumeFishingTreatOnSnapshot(fishingSnapshot, flavor ?? treatActiveFlavor);
   fishingSnapshot.luckyCastsLeft = 3;
+  fishingController?.applySnapshotFromStore(fishingSnapshot);
   fishingController?.onTreatFeedingFinished(true);
   syncFishingSnapshotToBackend(true);
 }
@@ -682,7 +1331,9 @@ function disposeFishingController(): void {
   fishingPendingTestCatch = null;
   if (fishingSnapshot.active) {
     fishingSnapshot.active = false;
-    void invoke('set_fishing_active', { active: false }).catch(() => {});
+    if (isTauriRuntime) {
+      void invoke('set_fishing_active', { active: false }).catch(() => {});
+    }
     syncFishingSnapshotToBackend(true);
   }
   agentCompanion.syncExternalActivityState();
@@ -701,9 +1352,12 @@ function stopFishingDesktop(): void {
   if (fishingSnapshot.active) {
     fishingSnapshot.active = false;
   }
-  void invoke('set_fishing_active', { active: false }).catch(() => {});
+  if (isTauriRuntime) {
+    void invoke('set_fishing_active', { active: false }).catch(() => {});
+  }
   syncFishingSnapshotToBackend(true);
   agentCompanion.syncExternalActivityState();
+  syncSantaHatBubbleUI();
   scheduleFishingIdleDispose();
 }
 
@@ -831,11 +1485,25 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
     ctrl.start();
     if (testCatchId) {
       ctrl.triggerBite(testCatchId);
+    } else if (import.meta.env.DEV && !isTauriRuntime) {
+      const q = new URLSearchParams(window.location.search);
+      const qPhase = q.get('fishingPhase');
+      const qCatch = q.get('catch') as FishingCatchId | null;
+      if (qPhase === 'reeling' || qPhase === 'caught') {
+        const catchId: FishingCatchId =
+          qCatch === 'drumstick' || qCatch === 'salmon' || qCatch === 'lobster' || qCatch === 'crown'
+            ? qCatch
+            : 'salmon';
+        ctrl.debugForcePhase(qPhase, catchId);
+      }
     }
     fishingSnapshot = cloneFishingSnapshot(ctrl.getSnapshot());
     fishingSnapshot.active = true;
     agentCompanion.syncExternalActivityState();
-    void invoke('set_fishing_active', { active: true }).catch(() => {});
+    syncSantaHatBubbleUI();
+    if (isTauriRuntime) {
+      void invoke('set_fishing_active', { active: true }).catch(() => {});
+    }
     syncFishingSnapshotToBackend(true);
     return;
   }
@@ -868,7 +1536,10 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   fishingSnapshot = cloneFishingSnapshot(ctrl2d.getSnapshot());
   fishingSnapshot.active = true;
   agentCompanion.syncExternalActivityState();
-  void invoke('set_fishing_active', { active: true }).catch(() => {});
+  syncSantaHatBubbleUI();
+  if (isTauriRuntime) {
+    void invoke('set_fishing_active', { active: true }).catch(() => {});
+  }
   syncFishingSnapshotToBackend(true);
 }
 
@@ -881,6 +1552,14 @@ function handleFishingMenuCommand(cmd: FishingMenuCommand): void {
     case 'stop':
       stopFishingDesktop();
       break;
+    case 'set-rule-mode': {
+      const nextMode: FishingRuleMode = normalizeFishingRuleMode(cmd.mode);
+      fishingSnapshot.ruleMode = nextMode;
+      fishingSnapshot.typingCountEnabled = nextMode === 'focus';
+      fishingController?.setRuleMode(nextMode);
+      syncFishingSnapshotToBackend(true);
+      break;
+    }
     case 'set-reel-mode':
       fishingSnapshot.reelMode = 'bar';
       fishingController?.setReelMode('bar');
@@ -898,11 +1577,14 @@ function handleFishingMenuCommand(cmd: FishingMenuCommand): void {
       fishingController?.setSceneId('boat');
       syncFishingSnapshotToBackend(true);
       break;
-    case 'set-typing-count':
-      fishingSnapshot.typingCountEnabled = Boolean(cmd.enabled);
-      fishingController?.setTypingCountEnabled(fishingSnapshot.typingCountEnabled);
+    case 'set-typing-count': {
+      const nextMode: FishingRuleMode = cmd.enabled ? 'focus' : 'casual';
+      fishingSnapshot.ruleMode = nextMode;
+      fishingSnapshot.typingCountEnabled = nextMode === 'focus';
+      fishingController?.setRuleMode(nextMode);
       syncFishingSnapshotToBackend(true);
       break;
+    }
     case 'exchange-treat': {
       const flv: FishingTreatFlavor = normalizeFishingTreatFlavor(cmd.flavor);
       if (fishingController) {
@@ -917,24 +1599,20 @@ function handleFishingMenuCommand(cmd: FishingMenuCommand): void {
       break;
     }
     case 'feed-treat': {
+      // Strictly forbid non-cat characters (e.g. Naiwa, DaFeiYu) from eating or consuming cat treats!
       const flv: FishingTreatFlavor = normalizeFishingTreatFlavor(cmd.flavor);
-      let canFeed = false;
-      if (fishingSnapshot.treatBag[flv] >= 1) {
-        fishingSnapshot.treatBag[flv] -= 1;
-        canFeed = true;
-      } else if (fishingSnapshot.ingredients[flv] >= 1) {
-        fishingSnapshot.ingredients[flv] -= 1;
-        canFeed = true;
-      }
-      if (!canFeed) {
+      if (
+        privacyActive ||
+        isNonCatBreedId(settings.catBreed) ||
+        !hasFishingTreatStock(fishingSnapshot, flv)
+      ) {
         syncFishingSnapshotToBackend(true);
         return;
       }
-      fishingController?.applySnapshotFromStore(fishingSnapshot);
+      // Do NOT deduct stock upfront (#239): consume 1 treat only in `onDesktopTreatFinished()`
+      // once the cat actually finishes eating!
       if (fishingSnapshot.active) {
         stopFishingDesktop();
-      } else {
-        syncFishingSnapshotToBackend(true);
       }
       startTreatModeDesktop(flv);
       break;
@@ -943,11 +1621,18 @@ function handleFishingMenuCommand(cmd: FishingMenuCommand): void {
       if (!fishingSnapshot.crownUnlocked) return;
       const nextWear = typeof cmd.wear === 'boolean' ? cmd.wear : !fishingSnapshot.wearCrown;
       fishingSnapshot.wearCrown = nextWear;
+      if (nextWear && knittingPersisted.wearSantaHat) {
+        knittingPersisted = { ...knittingPersisted, wearSantaHat: false };
+        persistKnittingState(true);
+      }
       engine3d?.setCrownVisible(nextWear);
       engine?.setCrownVisible(nextWear);
+      engine?.setSantaHatVisible(isSantaHatActive());
       if (fishingController) {
         fishingController.setWearCrown(nextWear);
       } else {
+        if (active3d && engine3d) syncEngine3DState();
+        else if (engine) syncEngine2DState();
         syncFishingSnapshotToBackend(true);
       }
       break;
@@ -990,19 +1675,113 @@ type BubbleHeadroomInsets = {
   right: number;
   epoch?: number;
   stale?: boolean;
+  baseWidth?: number;
+  baseHeight?: number;
 };
 type BubbleHeadroomRequest = { top: number; horiz: number };
 
 let appliedBubbleHeadroomLog = 0;
 let appliedBubbleLeftLog = 0;
 let appliedBubbleRightLog = 0;
+let canonicalBaseStageW = 0;
+let canonicalBaseStageH = 0;
 let bubbleHeadroomEpoch = 0;
 let lastBubbleReqTop = 0;
 let lastBubbleReqHoriz = 0;
 let bubbleHeadroomInFlight = false;
+let pendingResizeAfterHeadroom = false;
 let bubbleHeadroomQueuedReq: BubbleHeadroomRequest | null = null;
 let bubbleHeadroomShrinkTimer: number | null = null;
 let bubbleLayoutRafId: number | null = null;
+
+function isBubbleHeadroomActiveOrInFlight(): boolean {
+  return (
+    bubbleHeadroomInFlight ||
+    appliedBubbleHeadroomLog > 0 ||
+    appliedBubbleLeftLog > 0 ||
+    appliedBubbleRightLog > 0
+  );
+}
+
+function updateCanonicalBaseStage(baseWidth?: number, baseHeight?: number): void {
+  if (typeof baseWidth === 'number' && Number.isFinite(baseWidth) && baseWidth > 0) {
+    canonicalBaseStageW = Math.max(1, Math.round(baseWidth));
+  }
+  if (typeof baseHeight === 'number' && Number.isFinite(baseHeight) && baseHeight > 0) {
+    canonicalBaseStageH = Math.max(1, Math.round(baseHeight));
+  }
+}
+
+function syncBubblePadCssFromApplied(): void {
+  if (appliedBubbleLeftLog > 0 || appliedBubbleRightLog > 0) {
+    document.documentElement.style.setProperty('--bubble-pad-left', `${appliedBubbleLeftLog}px`);
+    document.documentElement.style.setProperty('--bubble-pad-right', `${appliedBubbleRightLog}px`);
+  } else {
+    document.documentElement.style.removeProperty('--bubble-pad-left');
+    document.documentElement.style.removeProperty('--bubble-pad-right');
+  }
+}
+
+/**
+ * Mirrors Rust `compute_horizontal_extension` (symmetric split with bezel spill) so in-flight
+ * CSS `--bubble-pad-left` matches Rust's exact `left / (left + right)` ratio even when parked
+ * against the right/left screen bezel (#232).
+ */
+function estimateInFlightLeftRatio(baseStageW: number, requestedHoriz: number): number {
+  if (requestedHoriz <= 0 || typeof window === 'undefined' || !window.screen) {
+    return 0.5;
+  }
+  const scr = window.screen as Screen & { availLeft?: number };
+  const winLeft = Number.isFinite(window.screenX) ? window.screenX : NaN;
+  const availLeft =
+    typeof scr.availLeft === 'number' && Number.isFinite(scr.availLeft) ? scr.availLeft : 0;
+  const availWidth =
+    Number.isFinite(scr.availWidth) && scr.availWidth > 0 ? scr.availWidth : NaN;
+  if (!Number.isFinite(winLeft) || !Number.isFinite(availWidth)) {
+    return 0.5;
+  }
+  const workLeft = availLeft;
+  const workRight = availLeft + availWidth;
+  if (winLeft + baseStageW < workLeft - 2 || winLeft > workRight + 2) {
+    return 0.5;
+  }
+  const petLeft = winLeft + appliedBubbleLeftLog;
+  const availL = Math.max(0, petLeft - workLeft);
+  const availR = Math.max(0, workRight - (petLeft + baseStageW));
+  const total = Math.min(requestedHoriz, availL + availR);
+  if (total <= 0) {
+    return 0.5;
+  }
+  const idealLeft = total / 2;
+  const idealRight = total - idealLeft;
+  let estLeft: number;
+  if (idealLeft > availL) {
+    estLeft = availL;
+  } else if (idealRight > availR) {
+    const estRight = availR;
+    estLeft = Math.min(total - estRight, availL);
+  } else {
+    estLeft = idealLeft;
+  }
+  const ratio = estLeft / total;
+  return Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0.5;
+}
+
+function setInFlightBubblePadLeft(baseStageW: number, ratio: number): void {
+  if (ratio <= 0.001) {
+    document.documentElement.style.setProperty('--bubble-pad-left', '0px');
+  } else if (ratio >= 0.999) {
+    document.documentElement.style.setProperty(
+      '--bubble-pad-left',
+      `calc(100vw - ${baseStageW}px)`,
+    );
+  } else {
+    document.documentElement.style.setProperty(
+      '--bubble-pad-left',
+      `calc((100vw - ${baseStageW}px) * ${ratio.toFixed(6)})`,
+    );
+  }
+}
 
 function clearTransientStageLocks(): void {
   document.documentElement.style.removeProperty('--pet-stage-h');
@@ -1018,6 +1797,8 @@ function resetBubbleHeadroomCss(nextEpoch?: number): void {
   appliedBubbleHeadroomLog = 0;
   appliedBubbleLeftLog = 0;
   appliedBubbleRightLog = 0;
+  canonicalBaseStageW = 0;
+  canonicalBaseStageH = 0;
   lastBubbleReqTop = 0;
   lastBubbleReqHoriz = 0;
   bubbleHeadroomQueuedReq = null;
@@ -1031,13 +1812,78 @@ function resetBubbleHeadroomCss(nextEpoch?: number): void {
   clearTransientStageLocks();
 }
 
+function applyBubbleHeadroomSync(raw: BubbleHeadroomInsets | null): void {
+  if (!raw || typeof raw !== 'object' || raw.stale) return;
+  const nextEpoch = typeof raw.epoch === 'number' && Number.isFinite(raw.epoch) ? raw.epoch : 0;
+  if (nextEpoch < bubbleHeadroomEpoch) return;
+
+  const nextTop = Number.isFinite(raw.top) && raw.top > 0 ? raw.top : 0;
+  const nextLeft = Number.isFinite(raw.left) && raw.left > 0 ? raw.left : 0;
+  const nextRight = Number.isFinite(raw.right) && raw.right > 0 ? raw.right : 0;
+
+  const insetsChanged =
+    Math.abs(nextTop - appliedBubbleHeadroomLog) > 0.01 ||
+    Math.abs(nextLeft - appliedBubbleLeftLog) > 0.01 ||
+    Math.abs(nextRight - appliedBubbleRightLog) > 0.01;
+
+  const epochAdvanced = nextEpoch > bubbleHeadroomEpoch;
+  bubbleHeadroomEpoch = nextEpoch;
+  appliedBubbleHeadroomLog = nextTop;
+  appliedBubbleLeftLog = nextLeft;
+  appliedBubbleRightLog = nextRight;
+  lastBubbleReqTop = Math.round(nextTop);
+  lastBubbleReqHoriz = Math.round(nextLeft + nextRight);
+  if (epochAdvanced) {
+    bubbleHeadroomQueuedReq = null;
+  }
+  if (nextTop <= 0 && nextLeft <= 0 && nextRight <= 0 && bubbleHeadroomShrinkTimer !== null) {
+    window.clearTimeout(bubbleHeadroomShrinkTimer);
+    bubbleHeadroomShrinkTimer = null;
+  }
+  updateCanonicalBaseStage(raw.baseWidth, raw.baseHeight);
+
+  document.documentElement.style.setProperty('--bubble-headroom', `${nextTop}px`);
+  syncBubblePadCssFromApplied();
+  clearTransientStageLocks();
+  if (insetsChanged) {
+    engine?.resize();
+    engine3d?.resize();
+  }
+  applyAgentBubbleStackPosition();
+}
+
 function getPetStageHeight(): number {
+  if (!isBubbleHeadroomActiveOrInFlight()) {
+    if (window.innerHeight > 0) {
+      canonicalBaseStageH = Math.max(1, Math.round(window.innerHeight));
+    }
+    const raw = petStageEl?.clientHeight
+      ? Math.min(petStageEl.clientHeight, window.innerHeight)
+      : Math.max(1, Math.round(window.innerHeight));
+    return Math.max(1, raw);
+  }
+  if (canonicalBaseStageH > 0) {
+    return canonicalBaseStageH;
+  }
   const insetDerived = Math.max(1, Math.round(window.innerHeight - appliedBubbleHeadroomLog));
   const raw = petStageEl?.clientHeight ? Math.min(petStageEl.clientHeight, window.innerHeight) : insetDerived;
   return Math.max(1, raw);
 }
 
 function getPetStageWidth(): number {
+  if (!isBubbleHeadroomActiveOrInFlight()) {
+    const handoverActive = Boolean(document.documentElement.style.getPropertyValue('--pet-stage-w'));
+    if (!handoverActive && window.innerWidth > 0) {
+      canonicalBaseStageW = Math.max(1, Math.round(window.innerWidth));
+    }
+    const raw = petStageEl?.clientWidth
+      ? Math.min(petStageEl.clientWidth, window.innerWidth)
+      : Math.max(1, Math.round(window.innerWidth));
+    return Math.max(1, raw);
+  }
+  if (canonicalBaseStageW > 0) {
+    return canonicalBaseStageW;
+  }
   const insetDerived = Math.max(
     1,
     Math.round(window.innerWidth - appliedBubbleLeftLog - appliedBubbleRightLog),
@@ -1046,14 +1892,43 @@ function getPetStageWidth(): number {
   return Math.max(1, raw);
 }
 
+function getActiveBubbleHeadwearTier(): AgentBubbleHeadwearTier {
+  const breedId = settings.catBreed;
+  if (isGoldenCrownActive()) {
+    return 'crown';
+  }
+  if (isSantaHatActive()) {
+    return 'hat';
+  }
+  if (isPlazaAccessorySlotSupportedForBreed(breedId, 'headTop')) {
+    const lo = getEffectiveWardrobeLoadout();
+    const headId = lo.headTop;
+    const headTf = lo.transforms?.headTop;
+    const boosted = Boolean(headTf && ((headTf.scale ?? 1) > 1.25 || (headTf.y ?? 0) > 0.25));
+    if (headId === 'witch-hat' || headId === 'chef-hat' || headId === 'halo') {
+      return 'tall';
+    }
+    if (headId || lo.customSlotAccessories?.headTop?.dataUrl || lo.customSlotMeta?.headTop) {
+      return boosted ? 'tall' : 'hat';
+    }
+  }
+  if (!isNonCatBreedId(breedId) && Boolean(fishingController?.isActive() || fishingSnapshot.active)) {
+    return 'hat';
+  }
+  return 'none';
+}
+
 function applyAgentBubbleStackPosition(): {
   neededHeadroomLog: number;
   neededHorizLog: number;
   visible: boolean;
 } {
-  if (!agentBubbleEl) return { neededHeadroomLog: 0, neededHorizLog: 0, visible: false };
+  if (!agentBubbleEl && !santaHatBubbleEl) {
+    return { neededHeadroomLog: 0, neededHorizLog: 0, visible: false };
+  }
   const peek = currentPeekEdge;
-  agentBubbleEl.dataset.peek = peek;
+  if (agentBubbleEl) agentBubbleEl.dataset.peek = peek;
+  if (santaHatBubbleEl) santaHatBubbleEl.dataset.peek = peek;
 
   const stageH = getPetStageHeight();
   const stageW = getPetStageWidth();
@@ -1062,16 +1937,28 @@ function applyAgentBubbleStackPosition(): {
     peekEdge: peek,
     is3D: Boolean(active3d && engine3d),
     keyboardLayout: settings.keyboardLayout,
-    headphonesOn: shouldWearHeadphonesNow(),
+    headphonesOn: isNonCatBreedId(settings.catBreed) ? false : shouldWearHeadphonesNow(),
     catBreed: settings.catBreed,
+    headwear: getActiveBubbleHeadwearTier(),
   });
 
-  const visible =
-    !agentBubbleEl.classList.contains('hidden') && agentCompanion.getActiveSessionCount() > 0;
-  const stackH = visible ? agentBubbleEl.offsetHeight : 0;
+  const agentVisible = Boolean(
+    agentBubbleEl &&
+      !agentBubbleEl.classList.contains('hidden') &&
+      agentCompanion.getActiveSessionCount() > 0,
+  );
+  const santaVisible = Boolean(
+    santaHatBubbleEl && !santaHatBubbleEl.classList.contains('hidden'),
+  );
+  const visible = agentVisible || santaVisible;
+  const agentH = agentVisible && agentBubbleEl ? agentBubbleEl.offsetHeight : 0;
+  const santaH = santaVisible && santaHatBubbleEl ? santaHatBubbleEl.offsetHeight : 0;
+  const santaTailPx = santaVisible && !agentVisible ? 6 : 0;
+  const stackGap = agentVisible && santaVisible ? 6 : 0;
+  const totalStackH = agentH + stackGap + santaH + santaTailPx;
   const topMargin = 6;
   const neededHeadroomLog = visible
-    ? Math.max(0, Math.ceil(stackH - anchor.builtInHeadroomPx))
+    ? Math.max(0, Math.ceil(totalStackH - anchor.builtInHeadroomPx))
     : 0;
   const handoverActive = Boolean(document.documentElement.style.getPropertyValue('--pet-stage-w'));
   const neededHorizLog =
@@ -1082,11 +1969,18 @@ function applyAgentBubbleStackPosition(): {
   // Clamp bottom against the actual window height so even when parked at the top bezel of the
   // monitor (where native headroom expansion clamps to work_area.top), the top pill never clips.
   const effectiveWinH = Math.max(stageH, window.innerHeight, stageH + appliedBubbleHeadroomLog);
-  const maxSafeBottom = Math.max(0, Math.floor(effectiveWinH - stackH - topMargin));
-  const finalBottom = visible
+  const maxSafeBottom = Math.max(0, Math.floor(effectiveWinH - totalStackH - topMargin));
+  const baseBottom = visible
     ? Math.min(anchor.desiredBottomPx, maxSafeBottom)
     : anchor.desiredBottomPx;
-  agentBubbleEl.style.setProperty('--agent-bubble-bottom', `${finalBottom}px`);
+  if (agentBubbleEl) {
+    agentBubbleEl.style.setProperty('--agent-bubble-bottom', `${baseBottom}px`);
+  }
+  if (santaHatBubbleEl) {
+    santaHatBubbleEl.dataset.stacked = agentVisible ? 'above' : 'solo';
+    const santaBottom = agentVisible ? baseBottom + agentH + stackGap : baseBottom + santaTailPx;
+    santaHatBubbleEl.style.setProperty('--santa-bubble-bottom', `${santaBottom}px`);
+  }
 
   return { neededHeadroomLog, neededHorizLog, visible };
 }
@@ -1109,39 +2003,32 @@ function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
     return;
   }
 
-  // Temporarily lock `#pet-stage` dimensions ONLY for the in-flight frame while native expansion
-  // or collapse runs, then release immediately once resolved so `.pet-stage` stays driven by
-  // reactive `calc(100vw - left - right)` / `calc(100vh - top)` and never flickers (#177).
-  if (targetTop > 0 && appliedBubbleHeadroomLog <= 0) {
-    const baseStageH = Math.max(1, Math.round(window.innerHeight));
-    document.documentElement.style.setProperty('--pet-stage-h', `${baseStageH}px`);
-  } else if (targetTop === 0 && appliedBubbleHeadroomLog > 0) {
+  // Temporarily lock `#pet-stage` dimensions across EVERY in-flight transition (0->N, N->M, N->0)
+  // while native expansion or collapse runs, then release immediately once resolved so `.pet-stage`
+  // stays driven by reactive `calc(100vw - left - right)` / `calc(100vh - top)` with zero bounce (#177, #232).
+  if (targetTop !== curTop) {
     const baseStageH = Math.max(1, Math.round(getPetStageHeight()));
     document.documentElement.style.setProperty('--pet-stage-h', `${baseStageH}px`);
   }
   const hasHorizApplied = appliedBubbleLeftLog > 0 || appliedBubbleRightLog > 0;
-  if (targetHoriz > 0 && !hasHorizApplied) {
-    const baseStageW = Math.max(1, Math.round(window.innerWidth));
-    document.documentElement.style.setProperty('--bubble-stage-w', `${baseStageW}px`);
-    document.documentElement.style.setProperty(
-      '--bubble-pad-left',
-      `calc((100vw - ${baseStageW}px) * 0.5)`,
-    );
-  } else if (targetHoriz === 0 && hasHorizApplied) {
+  if (targetHoriz !== curHoriz) {
     const baseStageW = Math.max(1, Math.round(getPetStageWidth()));
     document.documentElement.style.setProperty('--bubble-stage-w', `${baseStageW}px`);
-    if (appliedBubbleLeftLog <= 0.5) {
-      document.documentElement.style.setProperty('--bubble-pad-left', '0px');
-    } else if (appliedBubbleRightLog <= 0.5) {
-      document.documentElement.style.setProperty(
-        '--bubble-pad-left',
-        `calc(100vw - ${baseStageW}px)`,
-      );
-    } else {
-      document.documentElement.style.setProperty(
-        '--bubble-pad-left',
-        `calc((100vw - ${baseStageW}px) * 0.5)`,
-      );
+    if (targetHoriz > 0 && !hasHorizApplied) {
+      const estRatio = estimateInFlightLeftRatio(baseStageW, targetHoriz);
+      setInFlightBubblePadLeft(baseStageW, estRatio);
+    } else if (hasHorizApplied) {
+      if (appliedBubbleLeftLog <= 0.5) {
+        setInFlightBubblePadLeft(baseStageW, 0);
+      } else if (appliedBubbleRightLog <= 0.5) {
+        setInFlightBubblePadLeft(baseStageW, 1);
+      } else {
+        const appliedTotal = appliedBubbleLeftLog + appliedBubbleRightLog;
+        setInFlightBubblePadLeft(
+          baseStageW,
+          appliedTotal > 0 ? appliedBubbleLeftLog / appliedTotal : 0.5,
+        );
+      }
     }
   }
 
@@ -1149,6 +2036,7 @@ function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
   lastBubbleReqTop = targetTop;
   lastBubbleReqHoriz = targetHoriz;
   bubbleHeadroomInFlight = true;
+  pendingResizeAfterHeadroom = false;
   void invoke<BubbleHeadroomInsets | number>('set_agent_bubble_headroom', {
     requestedLog: targetTop,
     requestedHorizLog: targetHoriz,
@@ -1157,13 +2045,25 @@ function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
     .then((raw) => {
       if (reqEpoch !== bubbleHeadroomEpoch) {
         clearTransientStageLocks();
+        if (pendingResizeAfterHeadroom) {
+          pendingResizeAfterHeadroom = false;
+          engine?.resize();
+          engine3d?.resize();
+        }
         return;
       }
       if (typeof raw !== 'number' && raw?.stale) {
         if (typeof raw.epoch === 'number' && raw.epoch > bubbleHeadroomEpoch) {
           bubbleHeadroomEpoch = raw.epoch;
         }
+        updateCanonicalBaseStage(raw.baseWidth, raw.baseHeight);
+        syncBubblePadCssFromApplied();
         clearTransientStageLocks();
+        if (pendingResizeAfterHeadroom) {
+          pendingResizeAfterHeadroom = false;
+          engine?.resize();
+          engine3d?.resize();
+        }
         scheduleAgentBubbleLayout();
         return;
       }
@@ -1175,39 +2075,48 @@ function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
               left: Number.isFinite(raw?.left) && raw.left > 0 ? raw.left : 0,
               right: Number.isFinite(raw?.right) && raw.right > 0 ? raw.right : 0,
               epoch: raw?.epoch,
+              baseWidth: raw?.baseWidth,
+              baseHeight: raw?.baseHeight,
             };
       if (typeof parsed.epoch === 'number' && parsed.epoch > bubbleHeadroomEpoch) {
         bubbleHeadroomEpoch = parsed.epoch;
       }
-      const prevHoriz = appliedBubbleLeftLog + appliedBubbleRightLog;
+      updateCanonicalBaseStage(parsed.baseWidth, parsed.baseHeight);
       appliedBubbleHeadroomLog = parsed.top;
       appliedBubbleLeftLog = parsed.left;
       appliedBubbleRightLog = parsed.right;
 
       document.documentElement.style.setProperty('--bubble-headroom', `${parsed.top}px`);
-      if (parsed.left > 0 || parsed.right > 0) {
-        document.documentElement.style.setProperty('--bubble-pad-left', `${parsed.left}px`);
-        document.documentElement.style.setProperty('--bubble-pad-right', `${parsed.right}px`);
-      } else {
-        document.documentElement.style.removeProperty('--bubble-pad-left');
-        document.documentElement.style.removeProperty('--bubble-pad-right');
-      }
+      syncBubblePadCssFromApplied();
       // Always release temporary px locks so `.pet-stage` tracks real viewport dimensions
       // via `calc(100vw - left - right)` / `calc(100vh - top)`.
       clearTransientStageLocks();
+      pendingResizeAfterHeadroom = false;
       engine?.resize();
       engine3d?.resize();
-      applyAgentBubbleStackPosition();
-      if (Math.abs(parsed.left + parsed.right - prevHoriz) > 0.5) {
+      const after = applyAgentBubbleStackPosition();
+      const appliedTopRound = Math.round(appliedBubbleHeadroomLog);
+      const appliedHorizRound = Math.round(appliedBubbleLeftLog + appliedBubbleRightLog);
+      const needsFollowUpGrow =
+        after.visible &&
+        ((appliedTopRound > 0
+          ? after.neededHeadroomLog > appliedTopRound + 1
+          : after.neededHeadroomLog > 0) ||
+          (appliedHorizRound > 0
+            ? after.neededHorizLog > appliedHorizRound + 1
+            : after.neededHorizLog > 0));
+      const needsFollowUpCollapse =
+        !after.visible && (appliedTopRound > 0 || appliedHorizRound > 0);
+      if (needsFollowUpGrow || needsFollowUpCollapse) {
         scheduleAgentBubbleLayout();
       }
     })
     .catch(() => {
+      syncBubblePadCssFromApplied();
       clearTransientStageLocks();
-      if (appliedBubbleLeftLog <= 0 && appliedBubbleRightLog <= 0) {
-        document.documentElement.style.removeProperty('--bubble-pad-left');
-        document.documentElement.style.removeProperty('--bubble-pad-right');
-      }
+      pendingResizeAfterHeadroom = false;
+      engine?.resize();
+      engine3d?.resize();
     })
     .finally(() => {
       bubbleHeadroomInFlight = false;
@@ -1225,36 +2134,60 @@ function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
 }
 
 function syncAgentBubbleLayout(): void {
-  const { neededHeadroomLog, neededHorizLog } = applyAgentBubbleStackPosition();
+  const { neededHeadroomLog, neededHorizLog, visible } = applyAgentBubbleStackPosition();
   const currentTop = Math.round(appliedBubbleHeadroomLog);
   const currentHoriz = Math.round(appliedBubbleLeftLog + appliedBubbleRightLog);
-  const needsGrow = neededHeadroomLog > currentTop || neededHorizLog > currentHoriz;
-  const needsShrink = neededHeadroomLog < currentTop || neededHorizLog < currentHoriz;
 
-  if (needsGrow) {
+  if (visible) {
+    // Sticky high-water-mark while bubbles are visible: never shrink mid-session (the transparent
+    // apron is click-through) and require a >=2px deadband when already expanded (#232).
     if (bubbleHeadroomShrinkTimer !== null) {
       window.clearTimeout(bubbleHeadroomShrinkTimer);
       bubbleHeadroomShrinkTimer = null;
     }
-    flushBubbleHeadroomRequest({
-      top: Math.max(neededHeadroomLog, currentTop),
-      horiz: Math.max(neededHorizLog, currentHoriz),
-    });
-  } else if (needsShrink) {
-    // Delay shrinking past the 180ms `.leaving` fade-out so rapid session churn never bounces.
+    if (
+      bubbleHeadroomQueuedReq !== null &&
+      bubbleHeadroomQueuedReq.top === 0 &&
+      bubbleHeadroomQueuedReq.horiz === 0
+    ) {
+      bubbleHeadroomQueuedReq = null;
+    }
+    const baseTop = bubbleHeadroomInFlight
+      ? (bubbleHeadroomQueuedReq?.top ?? lastBubbleReqTop)
+      : currentTop;
+    const baseHoriz = bubbleHeadroomInFlight
+      ? (bubbleHeadroomQueuedReq?.horiz ?? lastBubbleReqHoriz)
+      : currentHoriz;
+    const topNeedsGrow =
+      baseTop > 0 ? neededHeadroomLog > baseTop + 1 : neededHeadroomLog > 0;
+    const horizNeedsGrow =
+      baseHoriz > 0 ? neededHorizLog > baseHoriz + 1 : neededHorizLog > 0;
+    if (topNeedsGrow || horizNeedsGrow) {
+      flushBubbleHeadroomRequest({
+        top: topNeedsGrow ? Math.max(neededHeadroomLog, baseTop) : baseTop,
+        horiz: horizNeedsGrow ? Math.max(neededHorizLog, baseHoriz) : baseHoriz,
+      });
+    }
+    return;
+  }
+
+  // No bubbles visible: collapse back to zero only after the 260ms fade-out / churn grace window.
+  const hasPendingExpand =
+    bubbleHeadroomInFlight && (lastBubbleReqTop > 0 || lastBubbleReqHoriz > 0);
+  if (currentTop > 0 || currentHoriz > 0 || hasPendingExpand) {
     if (bubbleHeadroomShrinkTimer !== null) {
       window.clearTimeout(bubbleHeadroomShrinkTimer);
     }
     bubbleHeadroomShrinkTimer = window.setTimeout(() => {
       bubbleHeadroomShrinkTimer = null;
       const latest = applyAgentBubbleStackPosition();
+      if (latest.visible) return;
       const curT = Math.round(appliedBubbleHeadroomLog);
       const curH = Math.round(appliedBubbleLeftLog + appliedBubbleRightLog);
-      if (latest.neededHeadroomLog !== curT || latest.neededHorizLog !== curH) {
-        flushBubbleHeadroomRequest({
-          top: latest.neededHeadroomLog,
-          horiz: latest.neededHorizLog,
-        });
+      const pendingGrow =
+        bubbleHeadroomInFlight && (lastBubbleReqTop > 0 || lastBubbleReqHoriz > 0);
+      if (curT > 0 || curH > 0 || pendingGrow) {
+        flushBubbleHeadroomRequest({ top: 0, horiz: 0 });
       }
     }, 260);
   } else if (bubbleHeadroomShrinkTimer !== null) {
@@ -1292,14 +2225,31 @@ const agentCompanion = new AgentCompanionController({
 });
 
 window.addEventListener('resize', () => {
+  // Gate canvas resize & bubble layout while native headroom frame change is in-flight;
+  // `.then()` / `.catch()` releases stage locks and resizes engines once CSS insets match (#232).
+  if (bubbleHeadroomInFlight) {
+    pendingResizeAfterHeadroom = true;
+    return;
+  }
   // Self-heal if native window shrank underneath stale bubble insets or transient px locks.
   if (
-    !bubbleHeadroomInFlight &&
-    ((appliedBubbleHeadroomLog > 0 && window.innerHeight <= appliedBubbleHeadroomLog + 32) ||
-      (appliedBubbleLeftLog + appliedBubbleRightLog > 0 &&
-        window.innerWidth <= appliedBubbleLeftLog + appliedBubbleRightLog + 32))
+    (appliedBubbleHeadroomLog > 0 && window.innerHeight <= appliedBubbleHeadroomLog + 32) ||
+    (appliedBubbleLeftLog + appliedBubbleRightLog > 0 &&
+      window.innerWidth <= appliedBubbleLeftLog + appliedBubbleRightLog + 32)
   ) {
     resetBubbleHeadroomCss();
+  } else if (
+    appliedBubbleHeadroomLog <= 0 &&
+    appliedBubbleLeftLog <= 0 &&
+    appliedBubbleRightLog <= 0
+  ) {
+    const handoverActive = Boolean(document.documentElement.style.getPropertyValue('--pet-stage-w'));
+    if (!handoverActive && window.innerWidth > 0) {
+      canonicalBaseStageW = Math.max(1, Math.round(window.innerWidth));
+    }
+    if (window.innerHeight > 0) {
+      canonicalBaseStageH = Math.max(1, Math.round(window.innerHeight));
+    }
   }
   engine?.resize();
   engine3d?.resize();
@@ -1307,6 +2257,10 @@ window.addEventListener('resize', () => {
 });
 if (petStageEl && typeof ResizeObserver !== 'undefined') {
   const stageResizeObserver = new ResizeObserver(() => {
+    if (bubbleHeadroomInFlight) {
+      pendingResizeAfterHeadroom = true;
+      return;
+    }
     engine?.resize();
     engine3d?.resize();
   });
@@ -1337,6 +2291,10 @@ function bindCanvas3dListeners(el: HTMLCanvasElement): void {
     if (engine3d) {
       const dead = engine3d;
       engine3d = null;
+      wardrobeParts3d?.dispose();
+      wardrobeParts3d = null;
+      wardrobeAcc3d?.dispose();
+      wardrobeAcc3d = null;
       dead.stop();
       if (active3d) {
         active3d = false;
@@ -1389,6 +2347,10 @@ function replaceCanvas3d(): HTMLCanvasElement {
 
 function disposeEngine3D(): void {
   if (!engine3d) return;
+  wardrobeParts3d?.dispose();
+  wardrobeParts3d = null;
+  wardrobeAcc3d?.dispose();
+  wardrobeAcc3d = null;
   if (fishingControllerKind === '3d') {
     disposeFishingController();
   }
@@ -1423,7 +2385,8 @@ function schedule3dDisposeIf2D(): void {
 }
 
 function shouldWearHeadphonesNow(): boolean {
-  if (settings.catBreed === 'dafeiyu') return false;
+  if (isNonCatBreedId(settings.catBreed)) return false;
+  if (wardrobeState.activeAccessories?.headset) return true;
   const hm: HeadphoneMode =
     settings.headphoneMode === 'auto' || settings.headphoneMode === 'on'
       ? settings.headphoneMode
@@ -1434,7 +2397,7 @@ function shouldWearHeadphonesNow(): boolean {
 }
 
 function shouldUseTabletNow(): boolean {
-  if (settings.catBreed === 'dafeiyu') return false;
+  if (isNonCatBreedId(settings.catBreed)) return false;
   const tm =
     settings.tabletMode === 'mouse' || settings.tabletMode === 'tablet'
       ? settings.tabletMode
@@ -1445,7 +2408,7 @@ function shouldUseTabletNow(): boolean {
 }
 
 function shouldUseGamepadNow(): boolean {
-  if (settings.catBreed === 'dafeiyu') return false;
+  if (isNonCatBreedId(settings.catBreed)) return false;
   const gm =
     settings.gamepadMode === 'off' || settings.gamepadMode === 'on'
       ? settings.gamepadMode
@@ -1456,13 +2419,26 @@ function shouldUseGamepadNow(): boolean {
 }
 
 function wants3DNow(): boolean {
-  if (tailPickerOpen || isWin7Ulw || webgl3dUnavailable) return false;
+  if (settings.catBreed === 'dafeiyu' || tailPickerOpen || isWin7Ulw || webgl3dUnavailable) {
+    return false;
+  }
   const activeCat = catList.find((c) => c.id === settings.catBreed);
   if (activeCat?.model3d?.modelFile) return true;
-  return (
-    settings.renderMode !== '2d' &&
-    settings.catBreed !== 'dafeiyu'
-  );
+  // Naiwa is strictly 3D-only (always uses 3D engine even when global renderMode is '2d')
+  if (settings.catBreed === 'naiwa') return true;
+  const activeImported = wardrobeState.importedSkins.find((s) => s.id === settings.catBreed);
+  if (activeImported?.hasSprite2D || activeImported?.characterKind === 'sprite_2d') {
+    return false;
+  }
+  if (
+    activeImported?.hasProcedural3D ||
+    activeImported?.hasGlb3D ||
+    activeImported?.characterKind === 'procedural_3d' ||
+    activeImported?.characterKind === 'glb_3d'
+  ) {
+    return true;
+  }
+  return settings.renderMode !== '2d';
 }
 
 function syncEngine3DState(): void {
@@ -1487,20 +2463,43 @@ function syncEngine3DState(): void {
 
   engine3d.showKeyBubbles = settings.showKeyBubbles;
   engine3d.setRenderStyle('3d');
+  ensureWardrobeAssetsLoaded();
   if (activeCat && !engine3d.isHandoverActive()) {
     engine3d.setCatSkin(activeCat);
   }
-  engine3d.setCollar(activeCat?.id === 'dafeiyu' ? 'none' : collar);
+  const plaza3d = isNonCatBreedId(activeCat?.id) ? null : getActivePlaza3DCharacter();
+  engine3d.setPlazaCustomCharacter(plaza3d);
+  const isOpenChar = Boolean(plaza3d) || isActiveOpenCharacter(activeCat?.id);
+  const isNonCat = isNonCatBreedId(activeCat?.id) || isOpenChar;
+  if (activeCat && wardrobeParts3d) {
+    void wardrobeParts3d.apply(isNonCat ? null : getActiveCustomParts3D(), activeCat);
+  }
+  const effectiveAcc = isOpenChar
+    ? createEmptyLoadout()
+    : filterWardrobeLoadoutForBreed(activeCat?.id, getRenderWardrobeLoadout());
+  const hasPlazaNeck = Boolean(effectiveAcc.neck || effectiveAcc.customSlotAccessories?.neck?.dataUrl);
+  const headphonesOn = isNonCat ? false : shouldWearHeadphonesNow();
+
+  if (wardrobeAcc3d) {
+    wardrobeAcc3d.apply({
+      ...effectiveAcc,
+      headset: headphonesOn,
+    });
+  } else {
+    engine3d.setHeadphones(headphonesOn);
+  }
+  engine3d.setCollar(isNonCat || hasPlazaNeck ? 'none' : collar);
   engine3d.setNameTag(
-    buildNameTagConfigForCat({
-      catId: activeCat?.id ?? settings.catBreed,
-      customCatName: activeCat?.name,
-      builtin: activeCat?.builtin !== false,
-      collarColor: collar,
-      catNameTags: settings.catNameTags,
-    }),
+    isNonCat || hasPlazaNeck
+      ? { enabled: false, name: '' }
+      : buildNameTagConfigForCat({
+          catId: activeCat?.id ?? settings.catBreed,
+          customCatName: activeCat?.name,
+          builtin: activeCat?.builtin !== false,
+          collarColor: collar,
+          catNameTags: settings.catNameTags,
+        }),
   );
-  engine3d.setHeadphones(shouldWearHeadphonesNow());
   engine3d.setTabletActive(shouldUseTabletNow());
   engine3d.setGamepadActive(shouldUseGamepadNow());
   engine3d.setGameActive(gameActive || gpuEcoActive);
@@ -1516,6 +2515,7 @@ function syncEngine3DState(): void {
   engine3d.setPeekEdge(currentPeekEdge);
   engine3d.setPeekPreview(currentPeekPreviewEdge);
   engine3d.resize();
+  scheduleAgentBubbleLayout();
 }
 
 function syncEngine2DState(): void {
@@ -1544,15 +2544,32 @@ function syncEngine2DState(): void {
   engine.syncPrivacyLabel();
   engine.showKeyBubbles = settings.showKeyBubbles;
   engine.setCatAppearance(nextCatId, activeCat);
-  engine.setHeadphones(shouldWearHeadphonesNow());
+  ensureWardrobeAssetsLoaded();
+  const plazaSprite2d = isNonCatBreedId(nextCatId) ? null : getActivePlazaSprite2D();
+  engine.setPlazaSprite2D(plazaSprite2d);
+  const isOpen2d = Boolean(plazaSprite2d) || isActiveOpenCharacter(nextCatId);
+  const effectiveAcc2d = getRenderWardrobeLoadout();
+  const hasParts2d = Boolean(getActiveCustomParts2D());
+  const hasPlazaNeck2d = Boolean(effectiveAcc2d.neck || effectiveAcc2d.customSlotAccessories?.neck?.dataUrl);
+  const useNative2dHeadset = isOpen2d
+    ? false
+    : wardrobeAccMod
+      ? wardrobeAccMod.shouldUseNative2DHeadset(
+          { ...effectiveAcc2d, headset: shouldWearHeadphonesNow() },
+          hasParts2d,
+        )
+      : shouldWearHeadphonesNow() && !hasParts2d;
+  engine.setHeadphones(useNative2dHeadset);
   engine.setNameTag(
-    buildNameTagConfigForCat({
-      catId: activeCat?.id ?? settings.catBreed,
-      customCatName: activeCat?.name,
-      builtin: activeCat?.builtin !== false,
-      collarColor,
-      catNameTags: settings.catNameTags,
-    }),
+    isOpen2d || hasPlazaNeck2d
+      ? { enabled: false, name: '' }
+      : buildNameTagConfigForCat({
+          catId: activeCat?.id ?? settings.catBreed,
+          customCatName: activeCat?.name,
+          builtin: activeCat?.builtin !== false,
+          collarColor,
+          catNameTags: settings.catNameTags,
+        }),
   );
   engine.setTabletActive(shouldUseTabletNow());
   engine.setGamepadActive(shouldUseGamepadNow());
@@ -1564,6 +2581,7 @@ function syncEngine2DState(): void {
   engine.setTailKeyConfig(tailMode, tailIds);
   engine.setPrivacyMode(privacyActive);
   engine.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  engine.setSantaHatVisible(isSantaHatActive());
   engine.setEyeGazeMode(eyeGazeMode);
   engine.setFpsCap(fpsCapNum);
   engine.setPeekEdge(currentPeekEdge);
@@ -1576,6 +2594,7 @@ function syncEngine2DState(): void {
     engine.setTailPickerActive(true, tailPickerSelection);
   }
   engine.resize();
+  scheduleAgentBubbleLayout();
 }
 
 function disposeEngine2D(): void {
@@ -1588,6 +2607,8 @@ function disposeEngine2D(): void {
   old.onDeepSleep = null;
   old.onInteractionSync = null;
   old.onTreatUpdate = null;
+  old.onRenderFishingCatOverlay = null;
+  old.onDrawCustomFishingArm = null;
   old.onAfterRender = null;
   old.stop();
   old.releaseCachedResources();
@@ -1623,13 +2644,12 @@ function ensureEngine2D(): Promise<KuroCatEngine | null> {
       if (engine) return engine;
       const created = new KuroCatEngine(canvas);
       created.onDeepSleep = () => {
+        pruneUnusedWardrobeAssets();
         void invoke('trim_idle_memory').catch(() => {});
       };
       created.onInteractionSync = syncPetInteractionToLive;
       created.onTreatUpdate = (st) => handleTreatEngineUpdate('2d', st);
-      if (win7AfterRenderHook) {
-        created.onAfterRender = win7AfterRenderHook;
-      }
+      attachEngine2DAfterRender(created);
       lastTreatFedCount2d = 0;
       engine = created;
       syncEngine2DState();
@@ -1769,8 +2789,12 @@ function activateRenderEngine(): void {
     if (canvas3dDirty) {
       replaceCanvas3d();
     }
-    loading3dPromise = import('./catEngine3d')
-      .then(({ KuroCatEngine3D }) => {
+    loading3dPromise = Promise.all([
+      import('./catEngine3d'),
+      loadWardrobeAccModule(),
+      import('./wardrobeParts3d'),
+    ])
+      .then(([{ KuroCatEngine3D }, accMod, parts3dMod]) => {
         if (canvas3dDirty) {
           replaceCanvas3d();
         }
@@ -1796,13 +2820,47 @@ function activateRenderEngine(): void {
           throw new Error('WebGL context lost immediately after creation');
         }
         engine3d = created;
+        wardrobeAcc3d = new accMod.AccessoryStage3D(created);
+        wardrobeParts3d = new parts3dMod.CustomParts3DStage(created);
         engine3d.setDisplaySleeping(displaySleeping);
         lastTreatFedCount3d = 0;
         engine3d.onDeepSleep = () => {
+          pruneUnusedWardrobeAssets();
           void invoke('trim_idle_memory').catch(() => {});
         };
         engine3d.onInteractionSync = syncPetInteractionToLive;
         engine3d.onTreatUpdate = (st) => handleTreatEngineUpdate('3d', st);
+        engine3d.setKnittingState(knittingPersisted);
+        engine3d.onKnittingChange = (snap, reason) => {
+          knittingPersisted = {
+            enabled: snap.enabled,
+            totalSeconds: snap.totalSeconds,
+            santaHatUnlocked: snap.santaHatUnlocked,
+            wearSantaHat: snap.wearSantaHat,
+            santaHatBubbleDismissed: snap.santaHatBubbleDismissed,
+            sessionsCount: snap.sessionsCount,
+          };
+          const immediate = reason !== 'progress';
+          persistKnittingState(immediate);
+          if (reason === 'unlocked' || reason === 'hat') {
+            if (snap.wearSantaHat && fishingSnapshot.wearCrown) {
+              fishingSnapshot.wearCrown = false;
+              fishingController?.applySnapshotFromStore(fishingSnapshot);
+              syncFishingSnapshotToBackend(true);
+            }
+            engine?.setSantaHatVisible(isSantaHatActive());
+            if (active3d && engine3d && wardrobeAcc3d) {
+              const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+              const effectiveAcc = filterWardrobeLoadoutForBreed(activeCat?.id, getRenderWardrobeLoadout());
+              wardrobeAcc3d.apply({
+                ...effectiveAcc,
+                headset: isNonCatBreedId(activeCat?.id) ? false : shouldWearHeadphonesNow(),
+              });
+            }
+            syncSantaHatBubbleUI();
+            scheduleAgentBubbleLayout();
+          }
+        };
         activateRenderEngine();
         if (fishingPendingStart) {
           const pendingCatch = fishingPendingTestCatch ?? undefined;
@@ -1848,7 +2906,9 @@ function formatHeaderCatName(cat: CatSkinConfig): string {
 function renderBreedPills(): void {
   if (!breedPillsEl) return;
   breedPillsEl.innerHTML = '';
-  for (const cat of catList) {
+  const hideNaiwa = isWin7Ulw || settings.renderMode === '2d';
+  const visibleCats = hideNaiwa ? catList.filter((c) => c.id !== 'naiwa') : catList;
+  for (const cat of visibleCats) {
     const btn = document.createElement('button');
     btn.className = 'breed-pill';
     btn.dataset.breed = cat.id;
@@ -1994,6 +3054,8 @@ let adminStatus: { supported: boolean; elevated: boolean } = { supported: false,
 function syncMenuUI(): void {
   setActiveLocale(settings.language, resolvedBackendLocale);
   applyDomTranslations();
+  btnSantaHatBubbleCloseEl?.setAttribute('aria-label', t('knitting.close_title'));
+  syncSantaHatBubbleUI();
   engine3d?.syncPrivacyLabel();
   engine?.syncPrivacyLabel();
   fishingController?.refreshLocale?.();
@@ -2022,9 +3084,9 @@ function syncMenuUI(): void {
     settings.collarColor === 'green'
       ? settings.collarColor
       : 'none';
-  const isDafeiyu = settings.catBreed === 'dafeiyu';
+  const isNonCat = isNonCatBreedId(settings.catBreed);
   const eyeGazeMode: 'screen' | 'window' = settings.eyeGazeMode === 'window' ? 'window' : 'screen';
-  if (isDafeiyu && treatModeActive) {
+  if (isNonCat && treatModeActive) {
     cleanupTreatModeDesktop(true);
   }
 
@@ -2119,20 +3181,22 @@ function syncMenuUI(): void {
     const hideCatDecor = shouldHideCatDecor(activeCat);
     const legacyTreatBtnEl = document.getElementById('btn-legacy-feed-treat');
     if (legacyTreatBtnEl) {
-      legacyTreatBtnEl.classList.toggle('hidden', hideCatDecor);
+      legacyTreatBtnEl.classList.toggle('hidden', hideCatDecor || isNonCat);
     }
+    const isDafeiyu = settings.catBreed === 'dafeiyu';
     const renderModeRowEl = document.getElementById('render-mode-row');
     if (renderModeRowEl) {
-      renderModeRowEl.classList.toggle('hidden', hideCatDecor);
+      // DaFeiYu is 2D-only and Naiwa / custom 3D models are 3D-only — hide render mode switcher
+      renderModeRowEl.classList.toggle('hidden', hideCatDecor || isNonCat);
     }
     const collarRowEl = document.getElementById('collar-row');
     if (collarRowEl) {
-      collarRowEl.classList.toggle('hidden', hideCatDecor);
+      collarRowEl.classList.toggle('hidden', hideCatDecor || isNonCat);
     }
     if (nameTagSwitch) nameTagSwitch.checked = !activeTagEntry.hidden;
     if (nameTagInputEl?.parentElement) nameTagInputEl.parentElement.hidden = !!activeTagEntry.hidden;
     if (nameTagRowEl) {
-      nameTagRowEl.classList.toggle('hidden', hideCatDecor);
+      nameTagRowEl.classList.toggle('hidden', hideCatDecor || isNonCat);
     }
     if (
       nameTagInputEl &&
@@ -2147,7 +3211,7 @@ function syncMenuUI(): void {
     if (nameTagMatRowEl) {
       nameTagMatRowEl.classList.toggle(
         'hidden',
-        isDafeiyu || !!activeTagEntry.hidden || activeTagEntry.name.length === 0 || collarColor === 'none',
+        isNonCat || !!activeTagEntry.hidden || activeTagEntry.name.length === 0 || collarColor === 'none',
       );
     }
     menuEl.querySelectorAll<HTMLButtonElement>('[data-tagmat]').forEach((btn) => {
@@ -2165,7 +3229,7 @@ function syncMenuUI(): void {
     });
     const headphoneRowEl = document.getElementById('headphone-row');
     if (headphoneRowEl) {
-      headphoneRowEl.classList.toggle('hidden', isDafeiyu);
+      headphoneRowEl.classList.toggle('hidden', isNonCat);
     }
 
     const tabletMode =
@@ -2177,7 +3241,7 @@ function syncMenuUI(): void {
     });
     const tabletRowEl = document.getElementById('tablet-row');
     if (tabletRowEl) {
-      tabletRowEl.classList.toggle('hidden', isDafeiyu);
+      tabletRowEl.classList.toggle('hidden', isNonCat);
     }
 
     const gamepadMode =
@@ -2204,7 +3268,7 @@ function syncMenuUI(): void {
     }
     const gamepadRowEl = document.getElementById('gamepad-row');
     if (gamepadRowEl) {
-      gamepadRowEl.classList.toggle('hidden', isDafeiyu);
+      gamepadRowEl.classList.toggle('hidden', isNonCat);
     }
 
     const headerEl = document.getElementById('menu-header');
@@ -2244,14 +3308,17 @@ function syncMenuUI(): void {
     !peekingNow;
 
   engine?.setCatAppearance(nextCatId, activeCat);
-  if (!allowHandover || !wants3DNow()) {
+  const nextIsOpenChar = isActiveOpenCharacter(nextCatId);
+  const prevIsOpenChar = isActiveOpenCharacter(prevCatId ?? undefined);
+  if (!allowHandover || !wants3DNow() || isNonCatBreedId(nextCatId) || nextIsOpenChar) {
     engine3d?.cancelHandover();
   } else if (
     breedChanged &&
     active3d &&
     engine3d &&
     !engine3d.isContextLost() &&
-    prevCatId !== 'dafeiyu' &&
+    !isNonCatBreedId(prevCatId) &&
+    !prevIsOpenChar &&
     activeCat
   ) {
     engine3d.transitionToSkin(activeCat, prevCatSkin ?? undefined);
@@ -2259,15 +3326,33 @@ function syncMenuUI(): void {
   appliedCatId = nextCatId;
   appliedCatSkin = activeCat ? { ...activeCat } : null;
 
-  engine?.setHeadphones(shouldWearHeadphonesNow());
+  ensureWardrobeAssetsLoaded();
+  const plazaSprite2d = isNonCatBreedId(nextCatId) ? null : getActivePlazaSprite2D();
+  engine?.setPlazaSprite2D(plazaSprite2d);
+  engine3d?.setPlazaCustomCharacter(isNonCatBreedId(nextCatId) ? null : getActivePlaza3DCharacter());
+  const isOpen2d = Boolean(plazaSprite2d) || nextIsOpenChar;
+  const effectiveAcc2d = getRenderWardrobeLoadout();
+  const hasParts2d = Boolean(getActiveCustomParts2D());
+  const hasPlazaNeck2d = Boolean(effectiveAcc2d.neck || effectiveAcc2d.customSlotAccessories?.neck?.dataUrl);
+  const useNative2dHeadset = isOpen2d
+    ? false
+    : wardrobeAccMod
+      ? wardrobeAccMod.shouldUseNative2DHeadset(
+          { ...effectiveAcc2d, headset: shouldWearHeadphonesNow() },
+          hasParts2d,
+        )
+      : shouldWearHeadphonesNow() && !hasParts2d;
+  engine?.setHeadphones(useNative2dHeadset);
   engine?.setNameTag(
-    buildNameTagConfigForCat({
-      catId: activeCat?.id ?? settings.catBreed,
-      customCatName: activeCat?.name,
-      builtin: activeCat?.builtin !== false,
-      collarColor,
-      catNameTags: settings.catNameTags,
-    }),
+    isOpen2d || hasPlazaNeck2d
+      ? { enabled: false, name: '' }
+      : buildNameTagConfigForCat({
+          catId: activeCat?.id ?? settings.catBreed,
+          customCatName: activeCat?.name,
+          builtin: activeCat?.builtin !== false,
+          collarColor,
+          catNameTags: settings.catNameTags,
+        }),
   );
   engine?.setTabletActive(shouldUseTabletNow());
   engine3d?.setTabletActive(shouldUseTabletNow());
@@ -2288,7 +3373,7 @@ function syncMenuUI(): void {
   catAudio.setMasterVolume(normalizeVolume(settings.soundVolume));
   catAudio.setMuted(Boolean(settings.soundMuted));
   catAudio.setEnabled(settings.soundEnabled);
-  catAudio.setIdlePurrEnabled(Boolean(settings.idlePurrEnabled));
+  catAudio.setIdlePurrEnabled(nextCatId === 'naiwa' ? false : Boolean(settings.idlePurrEnabled));
   catAudio.setTypingSoundEnabled(Boolean(settings.typingSoundEnabled));
   activateRenderEngine();
   if (tailPickerOpen) syncTailPickerSelection();
@@ -2394,6 +3479,7 @@ async function openTailPicker(): Promise<void> {
     tailPickerStatusOverride = null;
     tailPickerOpen = true;
     closeContextMenu();
+    syncSantaHatBubbleUI();
     tailPickerBarEl.classList.remove('hidden');
     await ensureEngine2D();
     syncMenuUI();
@@ -2411,6 +3497,7 @@ function closeTailPicker(): void {
   tailPickerStatusOverride = null;
   tailPickerSelection.clear();
   tailPickerBarEl.classList.add('hidden');
+  syncSantaHatBubbleUI();
   canvas.classList.remove('tail-key-hover');
   engine?.setTailPickerActive(false);
   syncTailPickerBounds();
@@ -2681,7 +3768,7 @@ function hideUpdateToast(restorePendingUpdate = false): void {
   }
   if (!updateToastEl.classList.contains('hidden')) {
     updateToastEl.classList.add('hidden');
-    void invoke('set_update_banner_open', { open: false });
+    syncTopInteractiveBannerState();
     syncWin7OverlayFn?.(false);
   }
 }
@@ -2714,7 +3801,7 @@ function showUpdateToast(
   }
   btnToastOpenEl.classList.toggle('hidden', !options.showOpen);
   updateToastEl.classList.remove('hidden');
-  void invoke('set_update_banner_open', { open: true });
+  syncTopInteractiveBannerState();
   requestAnimationFrame(() => syncWin7OverlayFn?.(false));
 
   if (options.autoHideMs && options.autoHideMs > 0) {
@@ -2821,9 +3908,10 @@ async function triggerManualUpdateCheck(): Promise<void> {
 
 async function bootstrap(): Promise<void> {
   try {
-    const [loadedSettings, loadedCats, loadedVer, resolvedLoc, loadedAdmin] = await Promise.all([
+    const [loadedSettings, loadedCats, loadedWardrobe, loadedVer, resolvedLoc, loadedAdmin] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
+      invoke<WardrobeState>('get_wardrobe_state').catch(() => wardrobeState),
       invoke<string>('get_app_version'),
       invoke<string>('get_resolved_locale').catch(() => ''),
       invoke<{ supported: boolean; elevated: boolean }>('get_admin_status').catch(() => ({
@@ -2831,11 +3919,18 @@ async function bootstrap(): Promise<void> {
         elevated: false,
       })),
     ]);
+    wardrobeState = loadedWardrobe;
     settings = loadedSettings;
     adminStatus = loadedAdmin;
     lastKnownLockState = settings.clickThroughLocked;
+    const filterRemovedBuiltins = (list: CatSkinConfig[]) =>
+      list.filter(
+        (c) =>
+          c.builtin === false ||
+          (c.id !== 'silver-shaded' && c.id !== 'maodie' && c.id !== 'banana-cat' && c.id !== 'doge'),
+      );
     if (Array.isArray(loadedCats) && loadedCats.length > 0) {
-      catList = loadedCats;
+      catList = filterRemovedBuiltins(loadedCats);
     }
     if (loadedVer) {
       appVersion = loadedVer;
@@ -2850,6 +3945,88 @@ async function bootstrap(): Promise<void> {
     });
     syncMenuUI();
   } catch (err) {
+    if (import.meta.env.DEV && !('__TAURI_INTERNALS__' in window)) {
+      const q = new URLSearchParams(window.location.search);
+      const qCat = q.get('cat')?.trim();
+      if (qCat) settings.catBreed = qCat;
+      settings.renderMode = q.get('mode') === '2d' ? '2d' : '3d';
+      await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
+      onLocaleLoaded(() => {
+        syncMenuUI();
+      });
+      syncMenuUI();
+      const mapCodeToVk = (e: KeyboardEvent): number => {
+        if (e.code === 'Space') return 0x20;
+        if (e.code === 'Enter') return 0x0d;
+        if (e.code === 'Backspace') return 0x08;
+        const ch = e.key.toUpperCase();
+        if (ch.length === 1 && ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) {
+          return ch.charCodeAt(0);
+        }
+        return e.keyCode || 0;
+      };
+      window.addEventListener('keydown', (e) => {
+        const vk = mapCodeToVk(e);
+        if (vk && engine3d) engine3d.onKeyDown(vk, e.repeat, false);
+      });
+      window.addEventListener('keyup', (e) => {
+        const vk = mapCodeToVk(e);
+        if (vk && engine3d) engine3d.onKeyUp(vk);
+      });
+      window.addEventListener('pointermove', (e) => {
+        if (!engine3d) return;
+        const nx = e.clientX / Math.max(1, window.innerWidth);
+        const ny = e.clientY / Math.max(1, window.innerHeight);
+        engine3d.onGlobalMouseMove(nx, ny);
+      });
+      window.addEventListener('mousedown', (e) => {
+        if (!engine3d) return;
+        if (e.button === 0) engine3d.onMouseDown('left');
+        if (e.button === 2) engine3d.onMouseDown('right');
+      });
+      window.addEventListener('mouseup', (e) => {
+        if (!engine3d) return;
+        if (e.button === 0) engine3d.onMouseUp('left');
+        if (e.button === 2) engine3d.onMouseUp('right');
+      });
+      window.addEventListener('click', (e) => {
+        if (!engine3d || fishingSnapshot.active) return;
+        engine3d.onCatTapAtClientPoint(e.clientX, e.clientY);
+      });
+      if (q.get('fishing') === '1') {
+        void startFishingDesktop().then(() => {
+          (window as unknown as Record<string, unknown>).__kurocatFishingDev = {
+            triggerBite: (id?: FishingCatchId) => {
+              fishingController?.handleMenuCommand({ action: 'summon-test', catchId: id });
+            },
+            controller: () => fishingController,
+          };
+        });
+      }
+      const qPeek = q.get('peek');
+      if (qPeek === 'left' || qPeek === 'right') {
+        setAllPeekEdge(qPeek);
+      }
+      if (q.get('privacy') === '1') {
+        privacyActive = true;
+        engine?.setPrivacyMode(true);
+        engine3d?.setPrivacyMode(true);
+      }
+      if (q.get('santaBubble') === '1') {
+        const next: KnittingPersistedState = {
+          ...knittingPersisted,
+          totalSeconds: KNITTING_TARGET_SECONDS,
+          santaHatUnlocked: true,
+          wearSantaHat: true,
+          santaHatBubbleDismissed: false,
+        };
+        applyExternalKnittingState(next);
+        persistKnittingState(true);
+      } else {
+        syncSantaHatBubbleUI();
+      }
+      return;
+    }
     console.error('Failed to load settings or cats:', err);
     await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
     onLocaleLoaded(() => {
@@ -3092,8 +4269,69 @@ async function bootstrap(): Promise<void> {
 
   await listen<CatSkinConfig[]>('kuro-cats', (ev) => {
     if (Array.isArray(ev.payload) && ev.payload.length > 0) {
-      catList = ev.payload;
+      catList = ev.payload.filter(
+        (c) =>
+          c.builtin === false ||
+          (c.id !== 'silver-shaded' && c.id !== 'maodie' && c.id !== 'banana-cat' && c.id !== 'doge'),
+      );
       syncMenuUI();
+    }
+  });
+
+  await listen<WardrobeState>('kuro-wardrobe', (ev) => {
+    if (ev.payload) {
+      const prevHeadSig = getPlazaHeadTopSignature(wardrobeState);
+      wardrobeState = ev.payload;
+      const nextHeadSig = getPlazaHeadTopSignature(wardrobeState);
+      const nextHasHead = Boolean(
+        wardrobeState.activeAccessories?.headTop || wardrobeState.activeAccessories?.customSlotMeta?.headTop,
+      );
+      // If user actively equips/changes a Plaza headTop hat while wearing the Fishing Golden Crown,
+      // yield wearCrown cleanly (keeping crownUnlocked in bag) so the newly chosen hat displays with zero overlap!
+      if (
+        nextHasHead &&
+        nextHeadSig !== prevHeadSig &&
+        fishingSnapshot.crownUnlocked &&
+        fishingSnapshot.wearCrown
+      ) {
+        fishingSnapshot.wearCrown = false;
+        engine3d?.setCrownVisible(false);
+        engine?.setCrownVisible(false);
+        fishingController?.applySnapshotFromStore(fishingSnapshot);
+        syncFishingSnapshotToBackend(true);
+      }
+      if (
+        nextHasHead &&
+        nextHeadSig !== prevHeadSig &&
+        knittingPersisted.santaHatUnlocked &&
+        knittingPersisted.wearSantaHat
+      ) {
+        knittingPersisted = { ...knittingPersisted, wearSantaHat: false };
+        persistKnittingState(true);
+        engine3d?.setSantaHatVisible(false, false);
+        engine?.setSantaHatVisible(false);
+      }
+      // Only invalidate cached binary assets when a skin's importedAt changed or newly gained open-character assets
+      for (const s of wardrobeState.importedSkins || []) {
+        const prevTs = wardrobeSkinTimestamps.get(s.id);
+        const cached = wardrobeAssetsCache.get(s.id);
+        const missingNewAssets = Boolean(
+          cached &&
+            ((s.hasSprite2D && !cached.sprite2d) ||
+              (s.hasProcedural3D && !cached.procedural3d) ||
+              (s.hasGlb3D && !cached.glb3d)),
+        );
+        if ((prevTs !== undefined && prevTs !== s.importedAt) || missingNewAssets) {
+          wardrobeAssetsCache.delete(s.id);
+        }
+        wardrobeSkinTimestamps.set(s.id, s.importedAt);
+      }
+      ensureWardrobeAssetsLoaded();
+      syncMenuUI();
+      activateRenderEngine();
+      if (active3d && engine3d) syncEngine3DState();
+      else if (engine) syncEngine2DState();
+      engine?.resize();
     }
   });
 
@@ -3197,6 +4435,7 @@ async function bootstrap(): Promise<void> {
   let nativeDragActive = false;
   let cancelPendingTapVsDrag: (() => void) | null = null;
   let completePendingTapOnGlobalMouseUp: (() => void) | null = null;
+  let resolveLinuxMouseUp: (() => void) | null = null;
   let lastCatTapAt = 0;
   let lastAgentMouseInputAt = 0;
   let lastGlobalMouseMoveAt = 0;
@@ -3318,33 +4557,46 @@ async function bootstrap(): Promise<void> {
     }
   };
 
-  await listen<InputEvent>('kuro-input', (ev) => {
-    const p = ev.payload;
+  const recordFocusFishingInput = (opts: {
+    kind: 'key' | 'mouse';
+    vk?: number;
+    repeat?: boolean;
+  }): void => {
+    if (
+      fishingSnapshot.ruleMode !== 'focus' ||
+      !fishingSnapshot.typingCountEnabled ||
+      privacyActive
+    ) {
+      return;
+    }
+    const prevTotal = fishingSnapshot.typingTotalKeys;
+    const gainedCasts = recordTypingKeyOnSnapshot(fishingSnapshot, {
+      ...opts,
+      privacyActive,
+    });
+    if (fishingSnapshot.typingTotalKeys === prevTotal && gainedCasts === 0) return;
+    if (fishingController) {
+      fishingController.applySnapshotFromStore(fishingSnapshot);
+      if (gainedCasts > 0) {
+        fishingController.notifyEarnedCast(gainedCasts);
+      }
+    }
+    syncFishingSnapshotToBackend(gainedCasts > 0);
+  };
+
+  // Zero-clone macOS WKWebView eval dispatch bridge (#161): Rust hot paths call
+  // `window.__kuroDispatchInput(<json>)` directly to avoid `tao`'s `Proxy::clone` leak,
+  // while `listen('kuro-input')` remains active for Windows, Linux, and fallback paths.
+  const handleKuroInput = (p: InputEvent): void => {
+    if (!p) return;
     switch (p.kind) {
       case 'keyDown': {
         const isFocusedFishingControl =
           fishingSnapshot.active &&
           document.hasFocus() &&
           (p.vk === 27 || p.vk === 32 || p.vk === 38 || p.vk === 87);
-        if (
-          fishingSnapshot.typingCountEnabled &&
-          !p.repeat &&
-          !privacyActive &&
-          !isModifierVk(p.vk) &&
-          !isFocusedFishingControl
-        ) {
-          const gainedCasts = recordTypingKeyOnSnapshot(fishingSnapshot, {
-            vk: p.vk,
-            repeat: p.repeat,
-            privacyActive,
-          });
-          if (fishingController) {
-            fishingController.applySnapshotFromStore(fishingSnapshot);
-            if (gainedCasts > 0) {
-              fishingController.notifyEarnedCast(gainedCasts);
-            }
-          }
-          syncFishingSnapshotToBackend(gainedCasts > 0);
+        if (!p.repeat && !isModifierVk(p.vk) && !isFocusedFishingControl) {
+          recordFocusFishingInput({ kind: 'key', vk: p.vk, repeat: p.repeat });
         }
         if (fishingSnapshot.active) {
           break;
@@ -3422,7 +4674,12 @@ async function bootstrap(): Promise<void> {
         else engine?.onGlobalMouseMove(p.nx, p.ny);
         break;
       }
-      case 'mouseDown':
+      case 'mouseDown': {
+        const isFishingSelfClick =
+          fishingSnapshot.active && (document.hasFocus() || lastPointerClientX !== -1);
+        if (!isFishingSelfClick) {
+          recordFocusFishingInput({ kind: 'mouse' });
+        }
         if (fishingSnapshot.active) {
           break;
         }
@@ -3442,6 +4699,7 @@ async function bootstrap(): Promise<void> {
         if (active3d && engine3d) engine3d.onMouseDown(p.button, p.point);
         else engine?.onMouseDown(p.button, p.point);
         break;
+      }
       case 'mouseUp':
         if (p.button === 'left') {
           if (treatModeActive && treatPointerDown) {
@@ -3483,6 +4741,10 @@ async function bootstrap(): Promise<void> {
         else engine?.onPrivacyTyping();
         break;
     }
+  };
+  (window as KuroWindowDispatchBridge).__kuroDispatchInput = handleKuroInput;
+  await listen<InputEvent>('kuro-input', (ev) => {
+    handleKuroInput(ev.payload);
   });
 
   await listen<{ stageId: number }>('kuro-handover-stage-cancelled', (ev) => {
@@ -3498,6 +4760,10 @@ async function bootstrap(): Promise<void> {
     scheduleAgentBubbleLayout();
   });
 
+  await listen<BubbleHeadroomInsets | null>('kuro-bubble-headroom-sync', (ev) => {
+    applyBubbleHeadroomSync(ev.payload ?? null);
+  });
+
   await listen<boolean>('kuro-privacy', (ev) => {
     privacyActive = Boolean(ev.payload);
     if (privacyActive) {
@@ -3511,6 +4777,7 @@ async function bootstrap(): Promise<void> {
     engine?.setPrivacyMode(privacyActive);
     engine3d?.setPrivacyMode(privacyActive);
     agentCompanion.setPrivacyMode(privacyActive);
+    syncSantaHatBubbleUI();
   });
 
   const cleanupTransientPetOverlays = () => {
@@ -3641,64 +4908,16 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  try {
-    const [activeGame, activeGpuEco] = await Promise.all([
-      invoke<boolean>('get_game_active'),
-      invoke<boolean>('get_gpu_eco_active').catch(() => false),
-    ]);
-    gameActive = Boolean(activeGame);
-    gpuEcoActive = Boolean(activeGpuEco) || gameActive;
-    const wearNow = shouldWearHeadphonesNow();
-    engine?.setGameActive(gameActive || gpuEcoActive);
-    engine3d?.setGameActive(gameActive || gpuEcoActive);
-    engine?.setHeadphones(wearNow);
-    engine3d?.setHeadphones(wearNow);
-    scheduleAgentBubbleLayout();
-  } catch {
-    // non-Tauri or older backend
-  }
+  // Subscribe to ALL live activity listeners BEFORE pulling initial snapshots so a startup
+  // transition (e.g. CAD / game / GPU-eco / tablet / gamepad firing mid-boot) can never slip
+  // into the pull-before-subscribe gap, and live events can never be clobbered by stale snapshots.
+  let sawGameActiveEvent = false;
+  let sawTabletActiveEvent = false;
+  let sawGamepadEvent = false;
 
-  try {
-    tabletActive = await invoke<boolean>('get_tablet_active');
-    const useTablet = shouldUseTabletNow();
-    engine?.setTabletActive(useTablet);
-    engine3d?.setTabletActive(useTablet);
-  } catch {
-    // non-Tauri or older backend
-  }
-
-  await listen<{ active?: boolean; source?: string | null }>('kuro-tablet-active', (ev) => {
-    tabletActive = Boolean(ev.payload?.active);
-    const useTablet = shouldUseTabletNow();
-    engine?.setTabletActive(useTablet);
-    engine3d?.setTabletActive(useTablet);
-  });
-
-  try {
-    gamepadActive = await invoke<boolean>('get_gamepad_active');
-    const useGp = shouldUseGamepadNow();
-    engine?.setGamepadActive(useGp);
-    engine3d?.setGamepadActive(useGp);
-    const wearNow = shouldWearHeadphonesNow();
-    engine?.setHeadphones(wearNow);
-    engine3d?.setHeadphones(wearNow);
-    scheduleAgentBubbleLayout();
-  } catch {
-    // non-Tauri or older backend
-  }
-
-  await listen<{
-    active?: boolean;
-    lx: number;
-    ly: number;
-    rx: number;
-    ry: number;
-    lt: number;
-    rt: number;
-    buttons: number;
-  }>('kuro-gamepad', (ev) => {
-    const p = ev.payload;
+  const handleKuroGamepad = (p: GamepadPayload | null | undefined): void => {
     if (!p) return;
+    sawGamepadEvent = true;
     const prevActive = gamepadActive;
     gamepadActive = Boolean(p.active);
     if (gamepadActive !== prevActive) {
@@ -3708,40 +4927,93 @@ async function bootstrap(): Promise<void> {
       const wearNow = shouldWearHeadphonesNow();
       engine?.setHeadphones(wearNow);
       engine3d?.setHeadphones(wearNow);
+      scheduleAgentBubbleLayout();
     }
     if (shouldUseGamepadNow()) {
       agentCompanion.notifyRealUserInput();
       if (active3d && engine3d) engine3d.onGamepadState(p);
       else engine?.onGamepadState(p);
     }
-  });
+  };
+  (window as KuroWindowDispatchBridge).__kuroDispatchGamepad = handleKuroGamepad;
 
-  await listen<{ active?: boolean; gameName?: string | null; needsAdmin?: boolean; gpuEco?: boolean }>('kuro-game-active', (ev) => {
-    gameActive = Boolean(ev.payload?.active);
-    gpuEcoActive = Boolean(ev.payload?.gpuEco) || gameActive;
-    const wearNow = shouldWearHeadphonesNow();
-    engine?.setGameActive(gameActive || gpuEcoActive);
-    engine3d?.setGameActive(gameActive || gpuEcoActive);
-    engine?.setHeadphones(wearNow);
-    engine3d?.setHeadphones(wearNow);
-    scheduleAgentBubbleLayout();
+  await Promise.all([
+    listen<{ active?: boolean; gameName?: string | null; needsAdmin?: boolean; gpuEco?: boolean }>('kuro-game-active', (ev) => {
+      sawGameActiveEvent = true;
+      gameActive = Boolean(ev.payload?.active);
+      gpuEcoActive = Boolean(ev.payload?.gpuEco) || gameActive;
+      const wearNow = shouldWearHeadphonesNow();
+      engine?.setGameActive(gameActive || gpuEcoActive);
+      engine3d?.setGameActive(gameActive || gpuEcoActive);
+      engine?.setHeadphones(wearNow);
+      engine3d?.setHeadphones(wearNow);
+      scheduleAgentBubbleLayout();
 
-    if (
-      isWindowsPlatform() &&
-      gameActive &&
-      ev.payload?.needsAdmin &&
-      !updateBusy &&
-      !adminHintShownThisSession &&
-      !isAdminHintDismissed()
-    ) {
-      adminHintShownThisSession = true;
-      showUpdateToast(formatAdminGameToastText(), {
-        showAdmin: true,
-        autoHideMs: 14000,
-        kind: 'admin',
-      });
+      if (
+        isWindowsPlatform() &&
+        gameActive &&
+        ev.payload?.needsAdmin &&
+        !updateBusy &&
+        !adminHintShownThisSession &&
+        !isAdminHintDismissed()
+      ) {
+        adminHintShownThisSession = true;
+        showUpdateToast(formatAdminGameToastText(), {
+          showAdmin: true,
+          autoHideMs: 14000,
+          kind: 'admin',
+        });
+      }
+    }),
+    listen<{ active?: boolean; source?: string | null }>('kuro-tablet-active', (ev) => {
+      sawTabletActiveEvent = true;
+      tabletActive = Boolean(ev.payload?.active);
+      const useTablet = shouldUseTabletNow();
+      engine?.setTabletActive(useTablet);
+      engine3d?.setTabletActive(useTablet);
+    }),
+    listen<GamepadPayload>('kuro-gamepad', (ev) => {
+      handleKuroGamepad(ev.payload);
+    }),
+  ]);
+
+  try {
+    const [activeGame, activeGpuEco, activeTablet, activeGamepad] = await Promise.all([
+      invoke<boolean>('get_game_active').catch(() => false),
+      invoke<boolean>('get_gpu_eco_active').catch(() => false),
+      invoke<boolean>('get_tablet_active').catch(() => false),
+      invoke<boolean>('get_gamepad_active').catch(() => false),
+    ]);
+    let headphonesOrLayoutDirty = false;
+    if (!sawGameActiveEvent) {
+      gameActive = Boolean(activeGame);
+      gpuEcoActive = Boolean(activeGpuEco) || gameActive;
+      engine?.setGameActive(gameActive || gpuEcoActive);
+      engine3d?.setGameActive(gameActive || gpuEcoActive);
+      headphonesOrLayoutDirty = true;
     }
-  });
+    if (!sawTabletActiveEvent) {
+      tabletActive = Boolean(activeTablet);
+      const useTablet = shouldUseTabletNow();
+      engine?.setTabletActive(useTablet);
+      engine3d?.setTabletActive(useTablet);
+    }
+    if (!sawGamepadEvent) {
+      gamepadActive = Boolean(activeGamepad);
+      const useGp = shouldUseGamepadNow();
+      engine?.setGamepadActive(useGp);
+      engine3d?.setGamepadActive(useGp);
+      headphonesOrLayoutDirty = true;
+    }
+    if (headphonesOrLayoutDirty) {
+      const wearNow = shouldWearHeadphonesNow();
+      engine?.setHeadphones(wearNow);
+      engine3d?.setHeadphones(wearNow);
+      scheduleAgentBubbleLayout();
+    }
+  } catch {
+    // non-Tauri or older backend
+  }
 
   let lastPetHover = false;
   let lastBackendCursorAt = 0;
@@ -3749,9 +5021,9 @@ async function bootstrap(): Promise<void> {
   let prevOverCat = false;
   let prevAltOverride = false;
   let prevNearLocalGaze = false;
-  await listen<WindowCursorInfo>('kuro-cursor', (ev) => {
+  const handleKuroCursor = (c: WindowCursorInfo): void => {
+    if (!c) return;
     lastBackendCursorAt = performance.now();
-    const c = ev.payload;
     const nextAltOverride = Boolean(c.altOverride);
     const nextHoverFade = Boolean(c.hoverFade);
     const altChanged = nextAltOverride !== prevAltOverride;
@@ -3829,6 +5101,10 @@ async function bootstrap(): Promise<void> {
       canvas.classList.toggle('pet-hover', petHover);
       canvas3d.classList.toggle('pet-hover', petHover);
     }
+  };
+  (window as KuroWindowDispatchBridge).__kuroDispatchCursor = handleKuroCursor;
+  await listen<WindowCursorInfo>('kuro-cursor', (ev) => {
+    handleKuroCursor(ev.payload);
   });
 
   // Pure-Wayland / XWayland local pointer fallback: when backend global cursor polling
@@ -3923,7 +5199,6 @@ async function bootstrap(): Promise<void> {
   // Windows, macOS, and Linux X11 all use native 120Hz `start_pet_drag` (bypassing Aero Snap & KWin/DDE Quick-Tiling
   // / Multitasking View / 150px minimum-size move blocks), with automatic fallback to `startDragging()` on pure Wayland.
   const usesNativeDrag = isTauriRuntime;
-  let resolveLinuxMouseUp: (() => void) | null = null;
   const waitForFallbackMouseUp = (): Promise<void> =>
     new Promise((resolve) => {
       let done = false;
@@ -4134,7 +5409,7 @@ async function bootstrap(): Promise<void> {
         active3d && engine3d
           ? engine3d.hitTestCatZoneAtClientPoint(downX, downY)
           : engine?.hitTestCatZoneAtClientPoint(downX, downY) ?? null;
-      if (!hitTag && zone !== 'nose' && zone !== 'tail') {
+      if (!hitTag && !(settings.catBreed === 'naiwa' && zone !== null) && zone !== 'nose' && zone !== 'tail') {
         await runPetWindowDrag();
         return;
       }
@@ -4364,7 +5639,7 @@ async function bootstrap(): Promise<void> {
       nameTagDebounceTimer = null;
       if (!nameTagInputEl) return;
       const curId = (settings.catBreed || 'black').trim();
-      if (curId === 'dafeiyu') return;
+      if (isNonCatBreedId(curId)) return;
       const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
       const curEntry = resolveCatNameTagEntry(
         curId,
@@ -4463,7 +5738,7 @@ async function bootstrap(): Promise<void> {
         nameTagInputEl.value = '';
       }
       const curId = (settings.catBreed || 'black').trim();
-      if (curId === 'dafeiyu') return;
+      if (isNonCatBreedId(curId)) return;
       const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
       const curEntry = resolveCatNameTagEntry(
         curId,
@@ -4530,7 +5805,11 @@ async function bootstrap(): Promise<void> {
 
     const renderModeAttr = target.dataset.rendermode;
     if (renderModeAttr === '2d' || renderModeAttr === '3d') {
-      void applySettingsPatch({ renderMode: renderModeAttr });
+      const patch: Partial<AppSettings> = { renderMode: renderModeAttr };
+      if (renderModeAttr === '2d' && settings.catBreed === 'naiwa') {
+        patch.catBreed = 'black';
+      }
+      void applySettingsPatch(patch);
       return;
     }
 
@@ -4549,7 +5828,7 @@ async function bootstrap(): Promise<void> {
     const tagMatAttr = target.dataset.tagmat;
     if (isNameTagMaterial(tagMatAttr)) {
       const curId = (settings.catBreed || 'black').trim();
-      if (curId !== 'dafeiyu') {
+      if (!isNonCatBreedId(curId)) {
         const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
         const curEntry = resolveCatNameTagEntry(
           curId,
@@ -4798,6 +6077,20 @@ async function bootstrap(): Promise<void> {
             );
           }
         }
+        if (santaHatBubbleEl && !santaHatBubbleEl.classList.contains('hidden')) {
+          const r = santaHatBubbleEl.getBoundingClientRect();
+          if (r.width > 2 && r.height > 2) {
+            const top = Math.max(0, Math.floor(r.top * dpr));
+            const bot = Math.min(physH, Math.ceil(r.bottom * dpr));
+            rects.push(
+              Math.max(0, Math.floor(r.left * dpr)),
+              top,
+              Math.min(physW, Math.ceil(r.right * dpr)),
+              bot,
+              Math.round(14 * dpr),
+            );
+          }
+        }
         if (treatHudPillEl && !treatHudPillEl.classList.contains('hidden')) {
           const r = treatHudPillEl.getBoundingClientRect();
           if (r.width > 2 && r.height > 2) {
@@ -4837,6 +6130,10 @@ async function bootstrap(): Promise<void> {
       syncWin7OverlayFn = syncWin7Overlay;
 
       await listen<{ x: number; y: number }>('kuro-win7-contextmenu', (ev) => {
+        if (treatModeActive) {
+          cleanupTreatModeDesktop(true);
+          return;
+        }
         openContextMenu(ev.payload.x, ev.payload.y);
       });
       await listen('kuro-win7-close-menu', () => {
@@ -4894,6 +6191,36 @@ async function bootstrap(): Promise<void> {
           window.dispatchEvent(ptrEv);
         }
       });
+      await listen<{
+        kind: 'down' | 'move' | 'up' | 'cancel';
+        x: number;
+        y: number;
+      }>('kuro-win7-treat-pointer', (ev) => {
+        if (!treatModeActive) return;
+        const { kind, x, y } = ev.payload;
+        if (kind === 'down') {
+          closeContextMenu();
+          treatPointerDown = true;
+          lastTreatDomMoveAt = performance.now();
+          lastTreatClientX = x;
+          lastTreatClientY = y;
+          getActiveTreatEngine()?.setTreatPointer(x, y, true);
+        } else if (kind === 'move') {
+          lastTreatDomMoveAt = performance.now();
+          lastTreatClientX = x;
+          lastTreatClientY = y;
+          getActiveTreatEngine()?.setTreatPointer(x, y, treatPointerDown);
+        } else if (kind === 'up' || kind === 'cancel') {
+          if (!treatPointerDown) return;
+          treatPointerDown = false;
+          const cx = kind === 'up' ? x : lastTreatClientX;
+          const cy = kind === 'up' ? y : lastTreatClientY;
+          lastTreatDomMoveAt = performance.now();
+          lastTreatClientX = cx;
+          lastTreatClientY = cy;
+          getActiveTreatEngine()?.setTreatPointer(cx, cy, false);
+        }
+      });
 
       let win7CompositeCanvas: HTMLCanvasElement | null = null;
       let win7CompositeCtx: CanvasRenderingContext2D | null = null;
@@ -4913,8 +6240,9 @@ async function bootstrap(): Promise<void> {
             fishingHudCanvasEl.width > 0 &&
             fishingHudCanvasEl.height > 0,
         );
+        const needTreatHitBackdrop = treatModeActive;
         let sourceCtx: CanvasRenderingContext2D = petCtx;
-        if (hudVisible && fishingHudCanvasEl) {
+        if ((hudVisible && fishingHudCanvasEl) || needTreatHitBackdrop) {
           if (!win7CompositeCanvas) {
             win7CompositeCanvas = document.createElement('canvas');
             win7CompositeCtx = win7CompositeCanvas.getContext('2d', {
@@ -4927,8 +6255,17 @@ async function bootstrap(): Promise<void> {
               win7CompositeCanvas.height = h;
             }
             win7CompositeCtx.clearRect(0, 0, w, h);
+            if (needTreatHitBackdrop) {
+              // Win32 UpdateLayeredWindow passes clicks through alpha == 0 pixels.
+              // Keep a visually invisible alpha (~2/255) hit-catch layer during treat feeding
+              // so squeezing next to the cat's mouth always hits ulw_hwnd on Win7.
+              win7CompositeCtx.fillStyle = 'rgba(0, 0, 0, 0.008)';
+              win7CompositeCtx.fillRect(0, 0, w, h);
+            }
             win7CompositeCtx.drawImage(canvas, 0, 0, w, h);
-            win7CompositeCtx.drawImage(fishingHudCanvasEl, 0, 0, w, h);
+            if (hudVisible && fishingHudCanvasEl) {
+              win7CompositeCtx.drawImage(fishingHudCanvasEl, 0, 0, w, h);
+            }
             sourceCtx = win7CompositeCtx;
           }
         } else if (win7CompositeCanvas && (win7CompositeCanvas.width > 1 || win7CompositeCanvas.height > 1)) {
@@ -4968,7 +6305,7 @@ async function bootstrap(): Promise<void> {
 
       win7AfterRenderHook = presentWin7Frame;
       if (engine) {
-        engine.onAfterRender = presentWin7Frame;
+        attachEngine2DAfterRender(engine);
       }
       // Kick initial presentation immediately & keep overlay bounds in sync if toast/menu resizes
       setTimeout(presentWin7Frame, 30);

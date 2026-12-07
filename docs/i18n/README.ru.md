@@ -20,6 +20,7 @@
 
   <p>
     <a href="https://kurocat.org/ru/"><img src="https://img.shields.io/badge/Website-kurocat.org-d4f044?style=flat-square&logo=googlechrome&logoColor=111" alt="Official Website" /></a>
+    <a href="https://kurocat.org/skins/?lang=ru"><img src="https://img.shields.io/badge/Skin%20Plaza-kurocat.org%2Fskins-d4f044?style=flat-square&amp;labelColor=18181b" alt="Площадка скинов KuroCat" /></a>
     <a href="https://github.com/qianyiai/KuroCat/stargazers"><img src="https://img.shields.io/github/stars/qianyiai/KuroCat?style=flat-square&color=eab308" alt="GitHub Stars" /></a>
     <a href="https://github.com/qianyiai/KuroCat/releases/latest"><img src="https://img.shields.io/github/v/release/qianyiai/KuroCat?style=flat-square&color=38bdf8" alt="Latest Release" /></a>
     <a href="https://github.com/qianyiai/KuroCat/blob/main/LICENSE"><img src="https://img.shields.io/github/license/qianyiai/KuroCat?style=flat-square&color=22c55e" alt="MIT License" /></a>
@@ -28,6 +29,7 @@
 
   <p>
     <a href="https://kurocat.org/ru/"><strong>🌐 3D-демо</strong></a> &nbsp;·&nbsp;
+    <a href="https://kurocat.org/skins/?lang=ru"><strong>🎨 Площадка скинов</strong></a> &nbsp;·&nbsp;
     <a href="#download"><strong>📥 Скачать</strong></a> &nbsp;·&nbsp;
     <a href="https://kurocat.org/ru/vs/bongo-cat/"><strong>⚡ vs Bongo Cat</strong></a> &nbsp;·&nbsp;
     <a href="https://kurocat.org/ru/obs/"><strong>🎥 OBS</strong></a> &nbsp;·&nbsp;
@@ -49,6 +51,27 @@
   <a href="https://kurocat.org/media/wake-pet-9s-en.mp4">🐈‍⬛ MP4 9с со звуком</a> &nbsp;·&nbsp;
   <a href="https://kurocat.org/media/whale-douyin-14s-ru.mp4">🐳 BigFish 1080P 60fps</a> &nbsp;·&nbsp;
   <a href="https://kurocat.org/media/fishing-v519-18s-en.mp4">⛵ Рыбалка 1080P 60fps</a>
+</p>
+
+---
+
+<a id="skins"></a>
+
+## 🎨 Площадка скинов и персонажей сообщества (Бесплатно · Веб-студия · ИИ)
+
+<a href="https://kurocat.org/skins/?lang=ru" target="_blank" rel="noopener">
+  <img src="../skins-plaza-demo-en.webp" alt="Площадка скинов и персонажей KuroCat: бесплатные 3D/2D питомцы, аксессуары, веб-студия и публикация через ИИ" width="100%" />
+</a>
+
+- **Не только коты — бесплатные скины от сообщества**: **3D / 2D коты** и **открытые персонажи** (`sprite_2d` / `procedural_3d` / `glb_3d` — сиба-ину, мехи, аниме и др.) — скопируйте код `KC-` и мгновенно импортируйте в десктоп-приложение.
+- **Комбинируемые аксессуары (Голова / Лицо / Шея)**: Нимбы, шляпы, очки и банты с живой синхронизацией 3D-скелета и 2D-вектора, сохраняются отдельно для каждого скина.
+- **Онлайн-студия в браузере и публикация через ИИ**: Настраивайте окрас и аксессуары без установки или отправьте фото/идею в `Claude / Cursor / DeepSeek`, чтобы ИИ создал и опубликовал питомца.
+
+<p align="center">
+  <strong>🎨 <a href="https://kurocat.org/skins/?lang=ru">Открыть Площадку скинов KuroCat (kurocat.org/skins) →</a></strong> &nbsp;·&nbsp;
+  <a href="https://kurocat.org/skins/?tab=accessories&amp;lang=ru">🎩 Аксессуары</a> &nbsp;·&nbsp;
+  <a href="https://kurocat.org/skins/?tab=studio&amp;lang=ru">🖌️ Веб-студия</a> &nbsp;·&nbsp;
+  <a href="https://kurocat.org/skins/?tab=api&amp;lang=ru">✦ Создать через ИИ</a>
 </p>
 
 ---
@@ -157,20 +180,20 @@
 
 <a id="download"></a>
 
-## 📥 Быстрая Загрузка (`v5.1.9`)
+## 📥 Быстрая Загрузка (`v5.2.1`)
 
-> ✨ **Главное в v5.1.9**: 3D/2D-рыбалка на паруснике + лакомство с лобстером (скрытые секретные дропы) · Прозрачность при наведении (#211) · Экономия ОЗУ в 0 FPS на всех ОС (#161) · Исправления AutoCAD, Wayland и Karabiner · PR от [@dofy](https://github.com/dofy) (#204 #206) и [@CorN0r](https://github.com/CorN0r) (#202).
+> ✨ **Главное в v5.2.1**: Нативный рендеринг открытых персонажей Skins Plaza (`sprite_2d` / `procedural_3d` / `glb_3d`) на рабочем столе с офлайн-кешем, послойной реакцией на клавиши и автовосстановлением · Сворачиваемый прокручиваемый список «Локальные импорты» в контекстном меню · PR сообщества [#242](https://github.com/qianyiai/KuroCat/pull/242) (спасибо [@XunYeVicky](https://github.com/XunYeVicky)) привязка аксессуаров к скину и каскадная очистка · Полный паритет для Kylin V10 / LoongArch64, защита Win7 SP1 2D ULW, macOS, Linux и Android.
 
 | Платформа | Сборка | Размер | Скачать |
 | --- | --- | :---: | --- |
-| **🪟 Win 10/11** | Установщик x64 (65%/98/108/Mac) | 3.23&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-5.1.9-x64-setup.exe) · [**kurocat.org**](https://kurocat.org/ru/#download) |
-| **🍎 macOS 10.15+** | Universal DMG (M1–M4 и Intel) | 8.53&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-macos-universal.dmg) · [**kurocat.org**](https://kurocat.org/releases/v5.1.9/KuroCat-v5.1.9-macos-universal.dmg) |
-| **🐧 Linux x64** | Ubuntu 22.04+ / Debian 12+ | 3.76&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**.deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-linux-amd64.deb) · [**.AppImage**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-linux-amd64.AppImage) · [**kurocat.org**](https://kurocat.org/ru/#linux-download) |
-| **🐧 Linux ARM64** | ARM64 / Raspberry Pi | 3.78&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**.deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-linux-arm64.deb) · [**.AppImage**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-linux-arm64.AppImage) · [**kurocat.org**](https://kurocat.org/ru/#linux-download) |
-| **🐉 KylinOS V10** | GTK3 + WebKitGTK (GLIBC 2.31) | 2.24&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**x64 .deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-kylin-v10-amd64.deb) · [**ARM64 .deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-kylin-v10-arm64.deb) |
-| **🖥️ Win7 x64** | Портативная x64 (с WebView2) | 180.2&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-win7-x64-portable.zip) · [**kurocat.org**](https://kurocat.org/releases/v5.1.9/KuroCat-v5.1.9-win7-x64-portable.zip) |
-| **🖥️ Win7 x86** | Портативная x86 (с WebView2) | 160.3&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-win7-x86-portable.zip) · [**kurocat.org**](https://kurocat.org/releases/v5.1.9/KuroCat-v5.1.9-win7-x86-portable.zip) |
-| **📱 Android** | APK для Android | 6.40&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.1.9/KuroCat-v5.1.9-android.apk) · [**kurocat.org**](https://kurocat.org/releases/v5.1.9/KuroCat-v5.1.9-android.apk) |
+| **🪟 Win 10/11** | Установщик x64 (65%/98/108/Mac) | 4.15&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-5.2.1-x64-setup.exe) · [**kurocat.org**](https://kurocat.org/ru/#download) |
+| **🍎 macOS 10.15+** | Universal DMG (M1–M4 и Intel) | 10.42&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-v5.2.1-macos-universal.dmg) · [**kurocat.org**](https://kurocat.org/releases/v5.2.1/KuroCat-v5.2.1-macos-universal.dmg) |
+| **🐧 Linux x64** | Ubuntu 22.04+ / Debian 12+ | 4.70&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**.deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-v5.2.1-linux-amd64.deb) · [**.AppImage**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-v5.2.1-linux-amd64.AppImage) · [**kurocat.org**](https://kurocat.org/ru/#linux-download) |
+| **🐧 Linux ARM64** | ARM64 / Raspberry Pi | 4.72&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**.deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-v5.2.1-linux-arm64.deb) · [**.AppImage**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-v5.2.1-linux-arm64.AppImage) · [**kurocat.org**](https://kurocat.org/ru/#linux-download) |
+| **🐉 KylinOS V10** | GTK3 + WebKitGTK (GLIBC 2.31) | 3.08&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**x64 .deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-v5.2.1-kylin-v10-amd64.deb) · [**ARM64 .deb**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-v5.2.1-kylin-v10-arm64.deb) |
+| **🖥️ Win7 x64** | Портативная x64 (с WebView2) | 181.1&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-v5.2.1-win7-x64-portable.zip) · [**kurocat.org**](https://kurocat.org/releases/v5.2.1/KuroCat-v5.2.1-win7-x64-portable.zip) |
+| **🖥️ Win7 x86** | Портативная x86 (с WebView2) | 161.3&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-v5.2.1-win7-x86-portable.zip) · [**kurocat.org**](https://kurocat.org/releases/v5.2.1/KuroCat-v5.2.1-win7-x86-portable.zip) |
+| **📱 Android** | APK для Android | 7.18&nbsp;MB | [**☁️ Quark**](https://pan.quark.cn/s/673684ea4103) · [**GitHub**](https://github.com/qianyiai/KuroCat/releases/download/v5.2.1/KuroCat-v5.2.1-android.apk) · [**kurocat.org**](https://kurocat.org/releases/v5.2.1/KuroCat-v5.2.1-android.apk) |
 
 **🍺 Установка в 1 строку на macOS через Homebrew** (рекомендуется — автоматически снимает карантин без `xattr`):
 
@@ -217,6 +240,9 @@ irm https://kurocat.org/install.ps1 | iex
 
 - **Полноэкранные игры**: Держится поверх окон без перехвата фокуса в Win10/11 FSO и режиме «Окно без рамки» (включите **Пропускать клики**, удерживайте `Alt` для перемещения). Для игр от имени администратора нажмите ПКМ по трею → **Перезапустить от имени администратора**.
 - **Прозрачный источник браузера OBS**: ПКМ → **Копировать URL для OBS** (`http://127.0.0.1:27421/obs`) — нативный альфа-канал без хромакея, **режим «Только OBS»** и синхронная защита паролей.
+- **Стрим-компаньоны и решение проблемы чёрного экрана**: Поскольку KuroCat использует прозрачный рендеринг WebView2, **не захватывайте главное прозрачное окно через «Захват игры» или обычный «Захват окна»** (будет чёрный экран или чёрный фон). Если окно `KuroCat Live` чёрное, переключите метод захвата на **Windows 10 (WGC)**, не сворачивайте окно и используйте ту же видеокарту, что и WebView2. Если в приложении нет хромакея для окон (например, Douyin Live Companion), используйте **Виртуальную камеру OBS**:
+  1. **Сборка сцены в OBS (без хромакея, рекомендуется)**: Добавьте Захват игры + Браузер (`http://127.0.0.1:27421/obs`) в OBS → **Запустить виртуальную камеру** → выберите **OBS Virtual Camera** в качестве камеры;
+  2. **Только камера с зелёным фоном**: Добавьте Браузер (`http://127.0.0.1:27421/obs?bg=green`) в OBS → **Запустить виртуальную камеру** → включите хромакей на источнике камеры в стрим-приложении.
 - **Игры с ядерным античитом** (Valorant, Delta Force и др.): Перед запуском нажмите ПКМ по трею → **Приостановить и скрыть (Античит-режим)**, чтобы полностью выгрузить хуки.
 
 </details>
@@ -231,6 +257,18 @@ irm https://kurocat.org/install.ps1 | iex
 - Динамически загружает X11 `XRecord` (без root) с автоматическим откатом на `evdev` в Wayland.
 
 </details>
+
+---
+
+## ☕ Угостить автора кофе
+
+KuroCat полностью бесплатен и с открытым исходным кодом. Котик уже научился ходить под парусом и ловить рыбу прямо на рабочем столе, а автор всё ещё не поймал себе ужин — если кот скрасил ваш день, угостите автора чашечкой кофе ☕ Спасибо!
+
+<p>
+  <a href="https://buymeacoffee.com/qianyiaikurocat" target="_blank" rel="noopener"><img src="../support-kurocat.webp" width="168" height="168" alt="KuroCat держит маленькую миску с сияющими глазами" align="absmiddle" /></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://buymeacoffee.com/qianyiaikurocat" target="_blank" rel="noopener"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="48" align="absmiddle" /></a>
+</p>
 
 ---
 
@@ -270,7 +308,7 @@ npm run tauri:build
 Распространяется под [MIT License](../../LICENSE). Полностью бесплатно и с открытым исходным кодом — если KuroCat радует вас за работой или на стриме, поставьте ⭐ Star!
 
 - **🐳 BigFish** использует материалы MIT-проекта [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet) (основан на [QCYTSN/dsh-dafeiyu](https://github.com/QCYTSN/dsh-dafeiyu)); см. `src/assets/dafeiyu/LICENSE-MIT.txt`.
-- **Контрибьюторы**: Особая благодарность [@XYZliang](https://github.com/XYZliang), [@CandySunPlus](https://github.com/CandySunPlus) (#51), [@Jack-GPT](https://github.com/Jack-GPT) (#47, #64), [@Mangome](https://github.com/Mangome) (#67, #68), [@Zyred9](https://github.com/Zyred9) (#42, #48), [@bj-wangxiaoxiao](https://github.com/bj-wangxiaoxiao) (#65, #93), [@hacksmo](https://github.com/hacksmo) (#45), [@LiMuhua](https://github.com/LiMuhua) (#75), [@wte-81](https://github.com/wte-81) (#56, #83, #111), [@Perfect9s](https://github.com/Perfect9s) (#86, #180), [@oitsukiii](https://github.com/oitsukiii) (#123) и [@hsm-lv](https://github.com/hsm-lv) (#141).
+- **Контрибьюторы**: Особая благодарность [@XYZliang](https://github.com/XYZliang), [@CandySunPlus](https://github.com/CandySunPlus) (#51), [@Jack-GPT](https://github.com/Jack-GPT) (#47, #64), [@Mangome](https://github.com/Mangome) (#67, #68), [@Zyred9](https://github.com/Zyred9) (#42, #48), [@bj-wangxiaoxiao](https://github.com/bj-wangxiaoxiao) (#65, #93), [@hacksmo](https://github.com/hacksmo) (#45), [@LiMuhua](https://github.com/LiMuhua) (#75), [@wte-81](https://github.com/wte-81) (#56, #83, #111), [@Perfect9s](https://github.com/Perfect9s) (#86, #180), [@oitsukiii](https://github.com/oitsukiii) (#123), [@hsm-lv](https://github.com/hsm-lv) (#141), [@Fav](https://github.com/Fav) (#237) и [@XunYeVicky](https://github.com/XunYeVicky) (#242).
 
 ---
 
