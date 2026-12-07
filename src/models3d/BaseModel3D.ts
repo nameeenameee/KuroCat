@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import type { CatModel3DConfig } from '../catSkins';
+import type { Character3DAccessoryFit, Character3DFishingState } from '../customCharacterTypes';
+import {
+  createScopedAnimeLights,
+  tuneAnimeMaterials,
+  type ScopedAnimeLights,
+} from '../glbCharacter3d';
 import { Spring1D, clamp, mix } from '../keyboard3d';
 import type {
   CustomModelHitZone,
@@ -75,6 +82,7 @@ export abstract class BaseModel3D {
   protected loaded = false;
   protected loading = false;
   protected disposed = false;
+  private scopedLights: ScopedAnimeLights | null = null;
 
   protected readonly basePos = new THREE.Vector3(0.20, -1.12, 0.10);
   protected headLocalY = 2.02;
@@ -127,6 +135,11 @@ export abstract class BaseModel3D {
     return this.loaded && this.settleEnergy > 0.015;
   }
 
+  public setVisible(visible: boolean): void {
+    this.root.visible = visible;
+    this.scopedLights?.setEnabled(visible);
+  }
+
   private resolveBrowserModelUrl(): string {
     const encoded = encodeURIComponent(this.config.modelFile);
     if (typeof window !== 'undefined') {
@@ -144,6 +157,9 @@ export abstract class BaseModel3D {
     if (this.loading || this.loaded) return;
     this.loading = true;
     const loader = new GLTFLoader();
+    if (MeshoptDecoder) {
+      loader.setMeshoptDecoder(MeshoptDecoder);
+    }
 
     const onSuccess = (gltf: GLTF): void => {
       if (this.disposed) return;
@@ -154,24 +170,28 @@ export abstract class BaseModel3D {
       console.warn(`[KuroCat] Failed to load custom model "${this.config.modelFile}":`, err);
     };
 
+    const ready = MeshoptDecoder?.ready ? Promise.resolve(MeshoptDecoder.ready).catch(() => undefined) : Promise.resolve();
     const isTauriRuntime = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-    if (isTauriRuntime) {
-      import('@tauri-apps/api/core')
-        .then(({ invoke }) =>
-          invoke<ArrayBuffer>('read_custom_model', { fileName: this.config.modelFile }),
-        )
-        .then((buffer) => {
-          if (this.disposed) return;
-          loader.parse(buffer, '', onSuccess, onError);
-        })
-        .catch(() => {
-          if (this.disposed) return;
-          // Fall back to bundled public/models/<file> when not overridden in <appDataDir>/models/.
-          loader.load(this.resolveBrowserModelUrl(), onSuccess, undefined, onError);
-        });
-    } else {
-      loader.load(this.resolveBrowserModelUrl(), onSuccess, undefined, onError);
-    }
+    void ready.then(() => {
+      if (this.disposed) return;
+      if (isTauriRuntime) {
+        import('@tauri-apps/api/core')
+          .then(({ invoke }) =>
+            invoke<ArrayBuffer>('read_custom_model', { fileName: this.config.modelFile }),
+          )
+          .then((buffer) => {
+            if (this.disposed) return;
+            loader.parse(buffer, '', onSuccess, onError);
+          })
+          .catch(() => {
+            if (this.disposed) return;
+            // Fall back to bundled public/models/<file> when not overridden in <appDataDir>/models/.
+            loader.load(this.resolveBrowserModelUrl(), onSuccess, undefined, onError);
+          });
+      } else {
+        loader.load(this.resolveBrowserModelUrl(), onSuccess, undefined, onError);
+      }
+    });
   }
 
   private setupLoadedScene(scene: THREE.Group): void {
@@ -187,6 +207,25 @@ export abstract class BaseModel3D {
     });
     for (const obj of toRemove) {
       obj.parent?.remove(obj);
+    }
+
+    tuneAnimeMaterials(scene);
+    let hasLitStandardMat = false;
+    scene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const mat of mats) {
+          if ((mat as THREE.MeshStandardMaterial)?.isMeshStandardMaterial) {
+            hasLitStandardMat = true;
+            break;
+          }
+        }
+      }
+    });
+    if (hasLitStandardMat && !this.scopedLights) {
+      this.scopedLights = createScopedAnimeLights((this.config.targetHeight ?? 2.50) * 0.55);
+      this.scopedLights.setEnabled(this.root.visible);
+      this.root.add(this.scopedLights.group);
     }
 
     this.onPreSetupScene(scene);
@@ -594,10 +633,22 @@ export abstract class BaseModel3D {
   /** Optional key-up notification for models that maintain their own effector slots. */
   public onKeyUp(_keyId: string): void {}
 
+  /** Optional Wardrobe/Crown/SantaHat accessory mount points. */
+  public getAccessoryFit(): Character3DAccessoryFit | null {
+    return null;
+  }
+
+  /** Optional Desktop Sailboat Fishing pose driver; return true when handled. */
+  public updateFishingPose(_fishing: Character3DFishingState): boolean {
+    return false;
+  }
+
   public abstract hitTestRay(raycaster: THREE.Raycaster, isPeeking?: boolean): CustomModelHitZone;
 
   public dispose(): void {
     this.disposed = true;
+    this.scopedLights?.dispose();
+    this.scopedLights = null;
     this.modelHolder.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
         obj.geometry?.dispose();

@@ -839,7 +839,8 @@ interface KuroCat3DInternals {
   lastInput: number;
   elapsed: number;
   activeCustomAdapter?: Character3DAdapter | null;
-  currentSkin?: { id: string } | null;
+  customModel?: { updateFishingPose?(fishing: Character3DFishingState): boolean } | null;
+  currentSkin?: { id: string; model3d?: { modelFile?: string } } | null;
   attachLocal(local: THREE.Vector3, out: THREE.Vector3): THREE.Vector3;
   deformCatBody(): void;
   placeHeadAndCollar(): void;
@@ -3254,10 +3255,14 @@ export class DesktopFishingController {
     this.world3d.setRodAndLineVisible(false);
 
     // Restore KuroCatEngine3D desk, cat pose, eyes & camera framing verbatim
-    if (this.intern.activeCustomAdapter?.updateFishingPose) {
+    const customFishingTarget =
+      this.intern.currentSkin?.model3d?.modelFile && this.intern.customModel
+        ? this.intern.customModel
+        : this.intern.activeCustomAdapter;
+    if (customFishingTarget?.updateFishingPose) {
       this.fishingAdapterState.active = false;
       this.fishingAdapterState.privacyAmt = 0;
-      this.intern.activeCustomAdapter.updateFishingPose(this.fishingAdapterState);
+      customFishingTarget.updateFishingPose(this.fishingAdapterState);
     }
     this.intern.desk.deskGroup.visible = true;
     this.intern.desk.deskGroup.position.y = 0;
@@ -3719,7 +3724,11 @@ export class DesktopFishingController {
         .set(0, 0.64, 0.05)
         .applyMatrix4(this.intern.headMount.matrixWorld);
 
-      if (this.intern.activeCustomAdapter?.updateFishingPose) {
+      const customFishingTarget =
+        this.intern.currentSkin?.model3d?.modelFile && this.intern.customModel
+          ? this.intern.customModel
+          : this.intern.activeCustomAdapter;
+      if (customFishingTarget?.updateFishingPose) {
         const fs = this.fishingAdapterState;
         fs.active = true;
         fs.dt = safeDt;
@@ -3730,7 +3739,7 @@ export class DesktopFishingController {
         fs.rootRot.copy(this.intern.catRoot.rotation);
         fs.rootScale = this.intern.catRoot.scale.x;
         fs.privacyAmt = privacyActive ? 1 : 0;
-        this.intern.activeCustomAdapter.updateFishingPose(fs);
+        customFishingTarget.updateFishingPose(fs);
       }
 
       this.world3d.stepEnvironment(safeDt, this.waterPhase, this.caughtCount, this.bucketBounce);
@@ -4104,7 +4113,11 @@ export class DesktopFishingController {
       }
     }
 
-    if (this.intern.activeCustomAdapter?.updateFishingPose) {
+    const customFishingTarget =
+      this.intern.currentSkin?.model3d?.modelFile && this.intern.customModel
+        ? this.intern.customModel
+        : this.intern.activeCustomAdapter;
+    if (customFishingTarget?.updateFishingPose) {
       const fs = this.fishingAdapterState;
       fs.active = true;
       fs.dt = safeDt;
@@ -4126,7 +4139,7 @@ export class DesktopFishingController {
       fs.strugglePhase = this.strugglePhase;
       fs.reelSpinPhase = this.reelSpinPhase;
       fs.privacyAmt = 0;
-      this.intern.activeCustomAdapter.updateFishingPose(fs);
+      customFishingTarget.updateFishingPose(fs);
     }
 
     for (const arm of this.intern.arms) {

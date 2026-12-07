@@ -15,6 +15,7 @@ import {
   type EyeLook,
   type EyeRig,
 } from './rigUtils';
+import type { Character3DAccessoryFit, Character3DFishingState } from '../customCharacterTypes';
 import type {
   CustomModelDevice,
   CustomModelHitZone,
@@ -137,6 +138,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
 
   protected readonly irisMeshes: THREE.Mesh[] = [];
   protected readonly closedEyelids = new THREE.Group();
+  private accessoryFit: Character3DAccessoryFit | null = null;
 
   // Slightly under-damped head springs so quick turns overshoot & settle with weight
   protected readonly sHeadYaw = new Spring1D(0, 5.2, 0.66);
@@ -230,7 +232,182 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     this.eyeLookR = makeEyeLook(eyeRRaw, this.root, -1);
 
     this.setupIrisAndEyelids(scene, headRaw, eyeLRaw, eyeRRaw, map);
+    this.setupAccessoryMounts(headRaw, eyeLRaw, eyeRRaw, map);
     this.onSetupAppendages(scene);
+  }
+
+  private setupAccessoryMounts(
+    headRaw: THREE.Object3D | null,
+    eyeLRaw: THREE.Object3D | null,
+    eyeRRaw: THREE.Object3D | null,
+    map: HumanoidBoneMap,
+  ): void {
+    if (!headRaw) return;
+    headRaw.updateMatrixWorld(true);
+    const invHeadWorld = headRaw.matrixWorld.clone().invert();
+    const rootQuat = this.root.getWorldQuaternion(new THREE.Quaternion());
+    const headWorld = headRaw.getWorldPosition(new THREE.Vector3());
+
+    let eyeMidX = headWorld.x;
+    let eyeMidY = headWorld.y + 0.14;
+    let eyeFrontZ = headWorld.z + 0.18;
+    let eyeHalfX = 0.10;
+    if (eyeLRaw && eyeRRaw) {
+      const pL = eyeLRaw.getWorldPosition(new THREE.Vector3());
+      const pR = eyeRRaw.getWorldPosition(new THREE.Vector3());
+      eyeMidX = (pL.x + pR.x) * 0.5;
+      eyeMidY = (pL.y + pR.y) * 0.5;
+      eyeFrontZ = Math.max(pL.z, pR.z) + 0.04;
+      eyeHalfX = Math.max(0.05, Math.abs(pL.x - pR.x) * 0.5);
+    }
+
+    const headRadius = map.headHit?.radius ?? 0.30;
+    const crownSeatY = headWorld.y + (map.headHit?.offsetY ?? 0.20) + headRadius * 0.68;
+
+    const attachAligned = (
+      name: string,
+      wx: number,
+      wy: number,
+      wz: number,
+      scale: number,
+    ): THREE.Group => {
+      const mount = new THREE.Group();
+      mount.name = name;
+      const desiredWorld = new THREE.Matrix4().compose(
+        new THREE.Vector3(wx, wy, wz),
+        rootQuat,
+        new THREE.Vector3(scale, scale, scale),
+      );
+      const localInHead = new THREE.Matrix4().multiplyMatrices(invHeadWorld, desiredWorld);
+      localInHead.decompose(mount.position, mount.quaternion, mount.scale);
+      headRaw.add(mount);
+      return mount;
+    };
+
+    const hatScale = clamp(headRadius / 0.42, 0.48, 0.72);
+    const headTopMount = attachAligned(
+      'HumanoidHeadTopMount',
+      eyeMidX,
+      crownSeatY - 0.41 * hatScale,
+      headWorld.z,
+      hatScale,
+    );
+
+    const faceScale = clamp((eyeHalfX / 0.228) * 1.06, 0.50, 0.74);
+    const faceMount = attachAligned(
+      'HumanoidFaceMount',
+      eyeMidX,
+      eyeMidY - 0.105 * faceScale,
+      eyeFrontZ + 0.02 - 0.545 * faceScale,
+      faceScale,
+    );
+
+    this.accessoryFit = {
+      headTopMount,
+      faceMount,
+      allowedSlots: ['headTop', 'face'],
+    };
+  }
+
+  public override getAccessoryFit(): Character3DAccessoryFit | null {
+    return this.loaded ? this.accessoryFit : null;
+  }
+
+  public override updateFishingPose(fishing: Character3DFishingState): boolean {
+    if (!this.loaded) return false;
+    if (!fishing.active) {
+      this.root.position.copy(this.basePos);
+      this.root.rotation.set(0, 0, 0);
+      this.root.scale.setScalar(1);
+      this.root.updateMatrixWorld(true);
+      return true;
+    }
+
+    const dt = clamp(fishing.dt, 0.001, 0.05);
+    const t = fishing.elapsed;
+    const privacy = clamp(fishing.privacyAmt, 0, 1);
+
+    this.root.position.set(
+      this.basePos.x + (fishing.rootPos.x - 0.02),
+      this.basePos.y + fishing.rootPos.y + fishing.caughtHop * 0.20,
+      this.basePos.z + fishing.rootPos.z,
+    );
+    this.root.rotation.copy(fishing.rootRot);
+    this.root.scale.setScalar(fishing.rootScale);
+    this.root.updateMatrixWorld(true);
+
+    const leanF = clamp(fishing.leanZ * 0.45, -0.25, 0.28);
+    const leanS = clamp(fishing.leanX * 0.45, -0.25, 0.25);
+    applyBoneAngles(this.spineLow, leanF * 0.4, 0, -leanS * 0.35);
+    applyBoneAngles(this.spineMid, leanF * 0.6, 0, -leanS * 0.45);
+    applyBoneAngles(this.shoulderL, 0, 0, 0);
+    applyBoneAngles(this.shoulderR, 0, 0, 0);
+
+    const hopTuck = Math.max(0, fishing.caughtHop) * 0.35;
+    applyBoneAngles(this.thighL, hopTuck, 0, 0);
+    applyBoneAngles(this.thighR, hopTuck, 0, 0);
+    applyBoneAngles(this.shinL, -hopTuck * 1.2, 0, 0);
+    applyBoneAngles(this.shinR, -hopTuck * 1.2, 0, 0);
+
+    let lookX = 0;
+    let lookY = 0;
+    if (this.headBone) {
+      const headW = this.headBone.bone.getWorldPosition(TMP_V1);
+      const dx = fishing.lookTargetWorld.x - headW.x;
+      const dy = fishing.lookTargetWorld.y - headW.y;
+      const dz = Math.max(0.4, fishing.lookTargetWorld.z - headW.z);
+      lookX = clamp(Math.atan2(dx, dz) * 1.35, -1, 1);
+      lookY = clamp(Math.atan2(dy, dz) * 1.35, -1, 1);
+    }
+    const yaw = this.sHeadYaw.step(lookX * 0.28 * (1 - privacy), dt);
+    const pitch = this.sHeadPitch.step((-lookY * 0.20 - 0.06) * (1 - privacy) - privacy * 0.14, dt);
+    const roll = -lookX * 0.06 * (1 - privacy) + (fishing.phase === 'caught' ? Math.sin(t * 7.5) * 0.06 : 0);
+    applyBoneAngles(this.headBone, pitch, yaw, roll);
+    if (this.headBone) {
+      updateBoneMatrixWorldSelf(this.headBone.bone);
+      this.headBone.bone.getWorldPosition(TMP_V1);
+      this.root.worldToLocal(TMP_V1);
+      this.fxAnchor.position.set(TMP_V1.x, TMP_V1.y + 0.14, TMP_V1.z + 0.06);
+    }
+
+    const eyeRangeX = this.boneMapCache.eyeRange?.x ?? 0.024;
+    const eyeRangeY = this.boneMapCache.eyeRange?.y ?? 0.016;
+    const ex = clamp(this.sEyeX.step(clamp(lookX * 0.018 * (1 - privacy), -0.022, 0.022), dt), -eyeRangeX, eyeRangeX);
+    const ey = clamp(this.sEyeY.step(clamp(lookY * 0.014 * (1 - privacy), -0.015, 0.015), dt), -eyeRangeY, eyeRangeY);
+    const eyeScaleY = clamp(this.sEyeOpen.step(1 - privacy * 0.92, dt), 0.06, 1);
+    for (const m of this.irisMeshes) {
+      m.visible = eyeScaleY > 0.15;
+    }
+    this.closedEyelids.visible = eyeScaleY <= 0.15;
+    for (const [eye, look] of [
+      [this.eyeL, this.eyeLookL],
+      [this.eyeR, this.eyeLookR],
+    ] as const) {
+      if (!eye) continue;
+      eye.bone.position.copy(eye.restPos).addScaledVector(eye.axisRight, ex).addScaledVector(eye.axisUp, ey);
+      eye.bone.scale.set(1, eyeScaleY, 1);
+      if (look) {
+        applyBoneAngles(look.rig, 0, 0, 0);
+      }
+    }
+
+    // Screen-right arm (armL) -> rightHandWorld (rod grip); Screen-left arm (armR) -> leftHandWorld (reel crank)
+    for (const [arm, target, finger] of [
+      [this.armL, fishing.rightHandWorld, TMP_V3.set(-0.2, 0.15, 0.95).normalize()],
+      [this.armR, fishing.leftHandWorld, TMP_V4.set(0.25, 0.15, 0.95).normalize()],
+    ] as const) {
+      if (!arm) continue;
+      if (!arm.hasWrist) {
+        arm.wrist.x.copy(target);
+        arm.wrist.v.set(0, 0, 0);
+        arm.hasWrist = true;
+      }
+      const w = arm.wrist.step(target, dt);
+      const pole = TMP_POLE.set(arm.side * 0.65, -0.45, -0.55).normalize();
+      solveTwoBoneIK(arm, w, pole, finger, undefined);
+    }
+
+    return true;
   }
 
   protected setupIrisAndEyelids(
