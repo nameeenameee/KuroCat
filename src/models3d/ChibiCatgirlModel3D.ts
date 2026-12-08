@@ -276,7 +276,7 @@ export class ChibiCatgirlModel3D extends HumanoidModel3D {
     let hairRightTarget: THREE.Vector3 | null = null;
     let hairRightPress = false;
 
-    const disableHairTargets = privacy > 0.3 || peek > 0.08 || scruff > 0.15;
+    const disableHairTargets = privacy > 0.3 || peek > 0.08 || scruff > 0.15 || sleep > 0.15;
     if (!disableHairTargets) {
       if (s.device === 'gamepad') {
         const gp = s.desk.gamepadLimbTargets(this.gpL, this.gpR, this.gpTail);
@@ -307,6 +307,12 @@ export class ChibiCatgirlModel3D extends HumanoidModel3D {
       }
     }
 
+    const keyTopY = Math.max(s.restLeft.y, s.restRight.y);
+    const keyZ = (s.restLeft.z + s.restRight.z) * 0.5;
+    const hairSurfaceY = keyTopY + 0.042;
+    const hairSurfaceSlopeZ = -0.06;
+    const sleepRestAmt = sleep * (1 - peek) * (1 - scruff);
+
     for (const [chain, activeTarget, mode, pressed, phase] of [
       [
         this.hairChainL,
@@ -325,27 +331,46 @@ export class ChibiCatgirlModel3D extends HumanoidModel3D {
       } else {
         chain.bones[0].updateWorldMatrix(true, false);
         const rootW = chain.bones[0].getWorldPosition(TMP_V1);
-        const scruffTrailX = scruffSwing * 0.46 - dragVelX * 0.08;
-        const scruffTrailY = scruffBob * 0.22 + dragVelY * 0.05 + scruff * 0.08 + Math.abs(scruffSwing) * 0.06;
-        const drowsyDroopY = -drowsy * 0.08 - sleep * 0.18;
+        const drowsyDroopY = -drowsy * 0.08;
         const bounceLagY = -this.sHop.v * 0.03;
-        const hairSwayScale = 1 - sleep * 0.85;
-        const mixVal = (a: number, b: number, t: number) => a + (b - a) * t;
+        const hairSwayScale = 1 - sleep * 0.95;
         const joyWag = (happy * 0.045 + chin * 0.035) * Math.sin(elapsed * 2.4 + phase);
         const joyLift = happy * 0.04 + chin * 0.03 + boop * 0.07 + tailPoke * 0.09;
         const curiousSpread = curious * 0.05 - thinking * 0.04;
 
         goal.set(
-          rootW.x + chain.side * (mixVal(1.02, 0.85, sleep) + curiousSpread) + Math.sin(elapsed * 1.7 + phase) * 0.045 * hairSwayScale + joyWag + scruffTrailX,
+          rootW.x + chain.side * (1.02 + curiousSpread) + Math.sin(elapsed * 1.7 + phase) * 0.045 * hairSwayScale + joyWag,
           rootW.y +
             0.12 +
             joyLift +
             drowsyDroopY +
-            scruffTrailY +
             bounceLagY +
             Math.cos(elapsed * 2.2 + phase * 0.7) * 0.055 * (1 - sleep) * (1 - drowsy * 0.5),
-          rootW.z + mixVal(0.34, 0.86, sleep) + Math.sin(elapsed * 1.4 + phase * 1.3) * 0.035 * hairSwayScale,
+          rootW.z + 0.34 + Math.sin(elapsed * 1.4 + phase * 1.3) * 0.035 * hairSwayScale,
         );
+        if (scruff > 0.01) {
+          const scruffClamp = Math.min(1, scruff);
+          const trailX = Math.max(-0.78, Math.min(0.78, scruffSwing * 0.36 - dragVelX * 0.10));
+          const trailLiftY = Math.max(
+            -0.18,
+            Math.min(0.38, Math.abs(trailX) * 0.28 + scruffBob * 0.16 + dragVelY * 0.04),
+          );
+          goal.lerp(
+            TMP_V2.set(
+              rootW.x + chain.side * 0.36 + trailX,
+              rootW.y - 0.88 + trailLiftY,
+              rootW.z + 0.08 + Math.abs(trailX) * 0.06,
+            ),
+            scruffClamp,
+          );
+        }
+        if (sleepRestAmt > 0.001) {
+          const sleepSpreadX = Math.min(chain.totalLen * 0.44, 0.62);
+          const sleepTipX = rootW.x + chain.side * sleepSpreadX;
+          const sleepTipZ = Math.min(keyZ + 0.24, Math.max(keyZ + 0.14, rootW.z + 0.34));
+          const sleepTipY = hairSurfaceY + (sleepTipZ - keyZ) * hairSurfaceSlopeZ;
+          goal.lerp(TMP_V2.set(sleepTipX, sleepTipY, sleepTipZ), sleepRestAmt);
+        }
         if (peek > 0.01) {
           goal.lerp(
             TMP_V2.set(
@@ -379,10 +404,27 @@ export class ChibiCatgirlModel3D extends HumanoidModel3D {
         sleep > 0.01 ||
         drowsy > 0.01;
       if (forceActiveHair) {
-        solveBezierRibbon(chain, tipSmoothed, wrapAmt, strikeAmt, pressAmt, elapsed, phase);
-        if (!s.hairFlyIdle && idlePose > 0.001 && peek < 0.01 && scruff < 0.01) {
+        solveBezierRibbon(
+          chain,
+          tipSmoothed,
+          wrapAmt,
+          strikeAmt,
+          pressAmt,
+          elapsed,
+          phase,
+          sleepRestAmt > 0.001
+            ? {
+                amt: sleepRestAmt,
+                surfaceY: hairSurfaceY,
+                surfaceZ: keyZ,
+                surfaceSlopeZ: hairSurfaceSlopeZ,
+              }
+            : undefined,
+        );
+        const restBlend = idlePose * (1 - sleep);
+        if (!s.hairFlyIdle && restBlend > 0.001 && peek < 0.01 && scruff < 0.01) {
           for (let i = 0; i < chain.bones.length; i++) {
-            chain.bones[i].quaternion.slerp(chain.restQuats[i], idlePose);
+            chain.bones[i].quaternion.slerp(chain.restQuats[i], restBlend);
           }
         }
       } else {

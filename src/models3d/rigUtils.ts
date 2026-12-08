@@ -265,6 +265,17 @@ export function solveTwoBoneIK(
   }
 }
 
+export interface RibbonSleepRest {
+  /** Blend factor 0..1 for resting flat on the keyboard surface while sleeping. */
+  amt: number;
+  /** World-space Y of the keyboard keytop surface (at `surfaceZ`) plus hair half-thickness. */
+  surfaceY: number;
+  /** Reference world-space Z where `surfaceY` is measured. */
+  surfaceZ: number;
+  /** Keyboard forward tilt slope (dY/dZ, negative since front +Z is slightly lower). */
+  surfaceSlopeZ: number;
+}
+
 /**
  * Twist-free camera-facing 3D Bezier ribbon solver (zero bone scaling, single-pass 3D).
  */
@@ -276,6 +287,7 @@ export function solveBezierRibbon(
   pressAmt: number,
   elapsed: number,
   phase: number,
+  sleepRest?: RibbonSleepRest,
 ): void {
   const { bones, lens, totalLen, side } = chain;
   for (const b of bones) b.scale.set(1, 1, 1);
@@ -286,7 +298,11 @@ export function solveBezierRibbon(
   const C2 = TMP_BEZ_C2;
   const P3 = TMP_BEZ_P3;
 
-  const idleAmt = Math.max(0, 1 - Math.max(wrapAmt, strikeAmt));
+  const sleepAmt = sleepRest ? clamp(sleepRest.amt, 0, 1) : 0;
+  const planeYAt = (z: number): number =>
+    sleepRest ? sleepRest.surfaceY + (z - sleepRest.surfaceZ) * sleepRest.surfaceSlopeZ : -Infinity;
+
+  const idleAmt = Math.max(0, 1 - Math.max(wrapAmt, strikeAmt)) * (1 - sleepAmt);
   const swayX = Math.sin(elapsed * 2.1 + phase) * 0.035 * idleAmt;
   const swayY = Math.cos(elapsed * 2.7 + phase * 0.8) * 0.028 * idleAmt;
 
@@ -296,6 +312,10 @@ export function solveBezierRibbon(
       tipGoal.y + wrapAmt * (0.01 - pressAmt * 0.028) + strikeAmt * mix(0.035, 0.002, pressAmt),
       tipGoal.z + wrapAmt * 0.095,
     );
+    if (sleepAmt > 0.001) {
+      const minP3Y = planeYAt(P3.z);
+      if (P3.y < minP3Y) P3.y = mix(P3.y, minP3Y, sleepAmt);
+    }
 
     const activeAmt = Math.max(wrapAmt, strikeAmt);
     C1.set(
@@ -313,21 +333,57 @@ export function solveBezierRibbon(
     const c2LiftY = mix(idleC2Y, activeC2Y, activeAmt);
     const c2BackZ = mix(-0.08, -0.04, activeAmt);
     C2.set(tipGoal.x + c2OutX + swayX, tipGoal.y + c2LiftY + swayY, tipGoal.z + c2BackZ);
+
+    if (sleepAmt > 0.001) {
+      // Absorb excess hair length by letting the resting tip extend smoothly along the keyboard plane
+      // (monotonic P0 -> C1 -> C2 -> P3 with zero backward fold/kink at the tip).
+      P3.x += side * slack * 0.35 * sleepAmt;
+      P3.z += slack * 0.28 * sleepAmt;
+      const minP3Y = planeYAt(P3.z);
+      if (P3.y < minP3Y) P3.y = mix(P3.y, minP3Y, sleepAmt);
+
+      // Gravity drop straight down beside her head/arms onto the keyboard
+      const sleepC1Z = mix(P0.z, P3.z, 0.32);
+      const sleepC1FloorY = planeYAt(sleepC1Z);
+      const sleepC1Y = sleepC1FloorY;
+      const sleepC1X = P0.x + side * 0.05;
+      C1.set(
+        mix(C1.x, sleepC1X, sleepAmt),
+        mix(C1.y, sleepC1Y, sleepAmt),
+        mix(C1.z, sleepC1Z, sleepAmt),
+      );
+
+      // Smoothly sweep outward & forward across the keycaps strictly between C1 and P3
+      const sleepC2Z = mix(sleepC1Z, P3.z, 0.85);
+      const sleepC2Y = planeYAt(sleepC2Z);
+      const sleepC2X = mix(sleepC1X, P3.x, 0.55);
+      C2.set(
+        mix(C2.x, sleepC2X, sleepAmt),
+        mix(C2.y, sleepC2Y, sleepAmt),
+        mix(C2.z, sleepC2Z, sleepAmt),
+      );
+    }
   };
 
   const measureArc = (slack: number): number => {
     buildControls(slack);
     let acc = 0;
     for (let i = 0; i <= HAIR_SAMPLES; i++) {
-      evalCubicBezier(P0, C1, C2, P3, i / HAIR_SAMPLES, TMP_BEZ_PTS[i]);
-      if (i > 0) acc += TMP_BEZ_PTS[i].distanceTo(TMP_BEZ_PTS[i - 1]);
+      const pt = evalCubicBezier(P0, C1, C2, P3, i / HAIR_SAMPLES, TMP_BEZ_PTS[i]);
+      if (sleepAmt > 0.001) {
+        const floorY = planeYAt(pt.z);
+        if (pt.y < floorY) {
+          pt.y = mix(pt.y, floorY, sleepAmt);
+        }
+      }
+      if (i > 0) acc += pt.distanceTo(TMP_BEZ_PTS[i - 1]);
       TMP_BEZ_CUM[i] = acc;
     }
     return acc;
   };
 
   let lo = 0;
-  let hi = 1.3;
+  let hi = mix(1.3, 1.8, sleepAmt);
   if (measureArc(0) < totalLen) {
     for (let it = 0; it < 7; it++) {
       const mid = (lo + hi) * 0.5;
@@ -336,6 +392,16 @@ export function solveBezierRibbon(
     }
   }
   const curveLen = measureArc((lo + hi) * 0.5);
+
+  // Curve end tangent (fallback when a bone overshoots P3 on tight/fast curves)
+  const endTan = TMP_V7.copy(TMP_BEZ_PTS[HAIR_SAMPLES]).sub(TMP_BEZ_PTS[HAIR_SAMPLES - 1]);
+  if (endTan.lengthSq() < 1e-10) endTan.set(side * 0.4, -0.9, 0.1).normalize();
+  else endTan.normalize();
+
+  // Max bend per bone joint (~52°) so no segment/tip can ever snap backward or fold into a kink
+  const MAX_BEND_COS = 0.615;
+  const MAX_BEND_SIN = Math.sqrt(1 - MAX_BEND_COS * MAX_BEND_COS);
+  const prevYw = TMP_V6;
 
   let sAcc = 0;
   for (let i = 0; i < bones.length; i++) {
@@ -352,8 +418,32 @@ export function solveBezierRibbon(
     }
     const jStart = bones[i].getWorldPosition(TMP_V2);
     const Yw = TMP_V3.copy(targetPt).sub(jStart);
-    if (Yw.lengthSq() < 1e-10) Yw.set(0, -1, 0);
-    else Yw.normalize();
+    const distToTarget = Yw.length();
+    const pastCurveEnd = sAcc > curveLen - 1e-4;
+    if (distToTarget < 1e-5) {
+      Yw.copy(i > 0 ? prevYw : endTan);
+    } else {
+      Yw.multiplyScalar(1 / distToTarget);
+      // If the bone already overshot P3 (common when curveLen < totalLen on sharp/fast swings),
+      // continue smoothly along the curve end tangent instead of snapping backward toward P3.
+      if (pastCurveEnd && i > 0 && (distToTarget < lens[i] * 0.55 || Yw.dot(prevYw) < 0.25)) {
+        Yw.copy(endTan);
+      }
+    }
+
+    if (i > 0) {
+      const dot = Yw.dot(prevYw);
+      if (dot < MAX_BEND_COS) {
+        TMP_V8.copy(Yw).addScaledVector(prevYw, -dot);
+        if (TMP_V8.lengthSq() < 1e-8) {
+          Yw.copy(prevYw);
+        } else {
+          TMP_V8.normalize();
+          Yw.copy(prevYw).multiplyScalar(MAX_BEND_COS).addScaledVector(TMP_V8, MAX_BEND_SIN).normalize();
+        }
+      }
+    }
+    prevYw.copy(Yw);
 
     const Xw = TMP_V4.crossVectors(Yw, CAM_REF);
     if (Xw.lengthSq() < 1e-8) Xw.set(-1, 0, 0);

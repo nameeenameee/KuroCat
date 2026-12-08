@@ -63,8 +63,9 @@ const MINT_BONE_MAP: HumanoidBoneMap = {
   shinR: 'Bip001-R-Calf',
   irisBonePattern: /^Bon_eyeball_[LR]/i,
   irisMeshPattern: /mint_(eyes|gaoguang)/i,
-  eyelidScale: 0.64,
-  eyelidForwardOffset: 0.022,
+  eyelidScale: 0.48,
+  eyelidForwardOffset: 0.042,
+  eyelidYaw: 0.18,
   eyeRange: { x: 0.010, y: 0.007 },
   headHit: { offsetY: 0.16, radius: 0.30 },
 };

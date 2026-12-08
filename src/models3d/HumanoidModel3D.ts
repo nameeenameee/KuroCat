@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { Spring1D, Spring3D, clamp, mix } from '../keyboard3d';
 import { BaseModel3D, type BaseFrameContext } from './BaseModel3D';
+import { buildProceduralBlinkRig, type ProceduralBlinkRig } from './proceduralBlink';
 import {
   applyBoneAngles,
   findBoneByPrefix,
@@ -59,6 +60,9 @@ export interface HumanoidBoneMap {
   irisMeshPattern?: RegExp;
   eyelidScale?: number;
   eyelidForwardOffset?: number;
+  eyelidYaw?: number;
+  eyelidSkinColor?: number;
+  eyelidLashColor?: number;
   eyeRange?: { x: number; y: number };
   headHit?: { offsetY: number; radius: number };
 }
@@ -106,6 +110,46 @@ const TMP_V4 = new THREE.Vector3();
 const TMP_V5 = new THREE.Vector3();
 const TMP_POLE = new THREE.Vector3();
 
+interface EyeLidRig {
+  root: THREE.Group;
+  upperPivot: THREE.Group;
+  lowerPivot: THREE.Group;
+  closedLash: THREE.Mesh;
+  happyLash: THREE.Mesh;
+  topY: number;
+  botY: number;
+}
+
+function makeCurvedEyelidCover(
+  rx: number,
+  topY: number,
+  botY: number,
+  fromBottom: boolean,
+  curveX: number,
+  curveY: number,
+  material: THREE.Material,
+): THREE.Mesh {
+  const height = topY - botY;
+  const geom = new THREE.PlaneGeometry(rx * 2, height, 12, 8);
+  const pos = geom.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const ny = y / (height * 0.5);
+    const widthTaper = Math.sqrt(Math.max(0.70, 1 - ny * ny * 0.18));
+    const px = x * widthTaper;
+    const py = fromBottom ? y + height * 0.5 : y - height * 0.5;
+    const ey = fromBottom ? botY + py : topY + py;
+    const pz = -(px * px * curveX + ey * ey * curveY);
+    pos.setXYZ(i, px, py, pz);
+  }
+  pos.needsUpdate = true;
+  geom.computeVertexNormals();
+  const mesh = new THREE.Mesh(geom, material);
+  mesh.frustumCulled = false;
+  return mesh;
+}
+
 /**
  * Shared humanoid rig layer extending `BaseModel3D`.
  *
@@ -137,8 +181,9 @@ export abstract class HumanoidModel3D extends BaseModel3D {
   protected eyeLookR: EyeLook | null = null;
 
   protected readonly irisMeshes: THREE.Mesh[] = [];
-  protected readonly closedEyelids = new THREE.Group();
-  protected readonly happyEyelids = new THREE.Group();
+  protected proceduralBlink: ProceduralBlinkRig | null = null;
+  protected readonly eyelidGroup = new THREE.Group();
+  protected readonly eyeLidRigs: EyeLidRig[] = [];
   private accessoryFit: Character3DAccessoryFit | null = null;
 
   // Slightly under-damped head springs so quick turns overshoot & settle with weight
@@ -149,8 +194,12 @@ export abstract class HumanoidModel3D extends BaseModel3D {
   protected readonly sLegSwing = new Spring1D(0, 1.8, 0.22);
   protected readonly sFlail = new Spring1D(0, 2.6, 0.62);
   protected readonly sCrossArms = new Spring1D(0, 4.6, 0.68);
-  protected readonly sEyeOpen = new Spring1D(1, 13, 0.78);
+  protected readonly sEyeOpen = new Spring1D(1, 13, 0.84);
+  protected readonly sHappyEye = new Spring1D(0, 11, 0.84);
   protected readonly sWave = new Spring1D(0, 3.0, 0.72);
+  private nextBlinkAt = -1;
+  private blinkStartAt = -100;
+  private blinkDuration = 0.16;
 
   /**
    * Set to `'idle-only'` for characters that do not type with their own hands
@@ -377,18 +426,15 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     const eyeRangeY = this.boneMapCache.eyeRange?.y ?? 0.016;
     const ex = clamp(this.sEyeX.step(clamp(lookX * 0.018 * (1 - privacy), -0.022, 0.022), dt), -eyeRangeX, eyeRangeX);
     const ey = clamp(this.sEyeY.step(clamp(lookY * 0.014 * (1 - privacy), -0.015, 0.015), dt), -eyeRangeY, eyeRangeY);
-    const eyeScaleY = clamp(this.sEyeOpen.step(1 - privacy * 0.92, dt), 0.06, 1);
-    for (const m of this.irisMeshes) {
-      m.visible = eyeScaleY > 0.15;
-    }
-    this.closedEyelids.visible = eyeScaleY <= 0.15;
+    const eyeScaleY = clamp(this.sEyeOpen.step(1 - privacy * 0.96, dt), 0, 1);
+    this.applyEyelidState(1 - eyeScaleY, 0, false);
     for (const [eye, look] of [
       [this.eyeL, this.eyeLookL],
       [this.eyeR, this.eyeLookR],
     ] as const) {
       if (!eye) continue;
       eye.bone.position.copy(eye.restPos).addScaledVector(eye.axisRight, ex).addScaledVector(eye.axisUp, ey);
-      eye.bone.scale.set(1, eyeScaleY, 1);
+      eye.bone.scale.set(1, 1, 1);
       if (look) {
         applyBoneAngles(look.rig, 0, 0, 0);
       }
@@ -448,59 +494,146 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       }
     });
 
+    this.proceduralBlink = buildProceduralBlinkRig(scene, this.root, eyeLRaw, eyeRRaw, this.irisMeshes);
+    if (this.proceduralBlink) {
+      return;
+    }
+
     if (headRaw && (eyeLRaw || eyeRRaw)) {
-      const lidMat = new THREE.MeshBasicMaterial({ color: 0x4a2626 });
-      const skinCoverMat = new THREE.MeshBasicMaterial({ color: 0xfbe9df });
+      const lidMat = new THREE.MeshBasicMaterial({
+        color: map.eyelidLashColor ?? 0x4a2626,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      const skinCoverMat = new THREE.MeshBasicMaterial({
+        color: map.eyelidSkinColor ?? 0xfbe9df,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      });
       const rootQ = this.root.getWorldQuaternion(new THREE.Quaternion());
       const lidScale = map.eyelidScale ?? 1;
-      const fwdDist = map.eyelidForwardOffset ?? 0.036;
+      const fwdDist = map.eyelidForwardOffset ?? 0.084;
+      const eyelidYaw = map.eyelidYaw ?? 0.36;
       const fwdOffset = new THREE.Vector3(0, 0, fwdDist).applyQuaternion(rootQ);
-      for (const eyeRaw of [eyeLRaw, eyeRRaw]) {
+
+      const topY = 0.082;
+      const botY = -0.074;
+      const rx = 0.104;
+      const curveX = 1.6;
+      const curveY = 0.35;
+
+      const eyeEntries: Array<[THREE.Object3D | null, 1 | -1]> = [
+        [eyeLRaw, 1],
+        [eyeRRaw, -1],
+      ];
+      for (const [eyeRaw, side] of eyeEntries) {
         if (!eyeRaw) continue;
         const eyePair = new THREE.Group();
-        const cover = new THREE.Mesh(new THREE.CircleGeometry(0.064, 24), skinCoverMat);
-        cover.scale.set(1.16, 0.56, 1);
-        cover.position.set(0, 0.024, 0);
-        eyePair.add(cover);
 
-        const curve = new THREE.QuadraticBezierCurve3(
-          new THREE.Vector3(-0.068, 0.014, 0),
-          new THREE.Vector3(0, -0.022, 0.010),
-          new THREE.Vector3(0.068, 0.014, 0),
+        const upperPivot = new THREE.Group();
+        upperPivot.position.set(side * 0.012, topY, 0);
+        upperPivot.add(makeCurvedEyelidCover(rx, topY, botY, false, curveX, curveY, skinCoverMat));
+        eyePair.add(upperPivot);
+
+        const lowerPivot = new THREE.Group();
+        lowerPivot.position.set(side * 0.012, botY, 0);
+        lowerPivot.add(makeCurvedEyelidCover(rx, topY, botY, true, curveX, curveY, skinCoverMat));
+        lowerPivot.visible = false;
+        eyePair.add(lowerPivot);
+
+        const closedCurve = new THREE.QuadraticBezierCurve3(
+          new THREE.Vector3(-0.068, 0.016, -0.008),
+          new THREE.Vector3(0, -0.020, 0.006),
+          new THREE.Vector3(0.068, 0.016, -0.008),
         );
-        const lidMesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 14, 0.010, 6, false), lidMat);
-        lidMesh.position.set(0, 0, 0.006);
-        eyePair.add(lidMesh);
+        const closedLash = new THREE.Mesh(new THREE.TubeGeometry(closedCurve, 14, 0.0095, 6, false), lidMat);
+        closedLash.position.set(0, -0.012, 0.005);
+        closedLash.frustumCulled = false;
+        eyePair.add(closedLash);
+
+        const happyCurve = new THREE.QuadraticBezierCurve3(
+          new THREE.Vector3(-0.064, -0.010, -0.008),
+          new THREE.Vector3(0, 0.030, 0.006),
+          new THREE.Vector3(0.064, -0.010, -0.008),
+        );
+        const happyLash = new THREE.Mesh(new THREE.TubeGeometry(happyCurve, 14, 0.0105, 6, false), lidMat);
+        happyLash.position.set(0, 0.002, 0.005);
+        happyLash.frustumCulled = false;
+        happyLash.visible = false;
+        eyePair.add(happyLash);
 
         const eyeWorld = eyeRaw.getWorldPosition(new THREE.Vector3()).add(fwdOffset);
         eyePair.position.copy(eyeWorld);
-        eyePair.quaternion.copy(rootQ);
+        const yawQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), side * eyelidYaw);
+        eyePair.quaternion.copy(rootQ).multiply(yawQ);
         eyePair.scale.setScalar(lidScale);
-        this.closedEyelids.add(eyePair);
-
-        // Happy curved-upward smiling eyelids (^ ^) for chin scratch, happy, pet, boop
-        const happyPair = new THREE.Group();
-        const happyCover = new THREE.Mesh(new THREE.CircleGeometry(0.068, 24), skinCoverMat);
-        happyCover.scale.set(1.22, 0.72, 1);
-        happyCover.position.set(0, 0.012, 0);
-        happyPair.add(happyCover);
-        const happyCurve = new THREE.QuadraticBezierCurve3(
-          new THREE.Vector3(-0.064, -0.008, 0),
-          new THREE.Vector3(0, 0.032, 0.010),
-          new THREE.Vector3(0.064, -0.008, 0),
-        );
-        const happyMesh = new THREE.Mesh(new THREE.TubeGeometry(happyCurve, 14, 0.011, 6, false), lidMat);
-        happyMesh.position.set(0, 0, 0.006);
-        happyPair.add(happyMesh);
-        happyPair.position.copy(eyeWorld);
-        happyPair.quaternion.copy(rootQ);
-        happyPair.scale.setScalar(lidScale);
-        this.happyEyelids.add(happyPair);
+        this.eyelidGroup.add(eyePair);
+        this.eyeLidRigs.push({
+          root: eyePair,
+          upperPivot,
+          lowerPivot,
+          closedLash,
+          happyLash,
+          topY,
+          botY,
+        });
       }
-      headRaw.attach(this.closedEyelids);
-      this.closedEyelids.visible = false;
-      headRaw.attach(this.happyEyelids);
-      this.happyEyelids.visible = false;
+      headRaw.attach(this.eyelidGroup);
+      this.eyelidGroup.visible = false;
+    }
+  }
+
+  protected applyEyelidState(closeAmt: number, happyAmt: number, forceSleepStyle: boolean): void {
+    const close = clamp(closeAmt, 0, 1);
+    if (this.proceduralBlink) {
+      const happyBlend = forceSleepStyle ? 0 : clamp(happyAmt, 0, 1);
+      this.proceduralBlink.setWeights(close * (1 - happyBlend), close * happyBlend);
+      const hideIris = close > 0.86;
+      for (const m of this.irisMeshes) {
+        m.visible = !hideIris;
+      }
+      return;
+    }
+
+    const useHappy = !forceSleepStyle && happyAmt > 0.25;
+    const visible = close > 0.015;
+    this.eyelidGroup.visible = visible;
+    const hideIris = close > 0.88;
+    for (const m of this.irisMeshes) {
+      m.visible = !hideIris;
+    }
+    if (!visible) return;
+
+    for (const rig of this.eyeLidRigs) {
+      if (useHappy) {
+        // Upper and lower curved lids meet seamlessly in the middle for smiling (^ ^) eyes
+        const halfClose = clamp(close * 0.56, 0.02, 0.58);
+        rig.upperPivot.visible = true;
+        rig.upperPivot.scale.y = halfClose;
+        rig.lowerPivot.visible = true;
+        rig.lowerPivot.scale.y = halfClose;
+        rig.closedLash.visible = false;
+        rig.happyLash.visible = close > 0.22;
+        const lashT = clamp((close - 0.22) / 0.78, 0, 1);
+        rig.happyLash.scale.set(mix(0.84, 1.0, lashT), mix(0.25, 1.0, lashT), 1);
+        rig.happyLash.position.y = mix(-0.012, 0.004, lashT);
+      } else {
+        // Upper eyelid curtain descends smoothly from topY to botY, covering 100% of sclera
+        rig.upperPivot.visible = true;
+        rig.upperPivot.scale.y = clamp(close, 0.02, 1.0);
+        rig.lowerPivot.visible = false;
+        rig.closedLash.visible = true;
+        rig.happyLash.visible = false;
+        const curveT = clamp((close - 0.15) / 0.85, 0, 1);
+        const lashScaleY = mix(0.22, 1.0, curveT);
+        const lidBottomY = rig.topY - (rig.topY - rig.botY) * close;
+        const lashCenterY = Math.max(lidBottomY + 0.004, -0.022);
+        rig.closedLash.position.y = lashCenterY + 0.020 * lashScaleY;
+        rig.closedLash.scale.set(mix(0.92, 1.0, curveT), lashScaleY, 1);
+      }
     }
   }
 
@@ -814,15 +947,60 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     const headPitch = this.sHeadPitch.step(goalPitch, dt);
     applyBoneAngles(this.headBone, headPitch, headYaw, goalRoll);
 
-    this.sEyeOpen.step(1, dt);
-    const eyesSleepClosed = sleep > 0.45 || privacy > 0.45 || dozeLid > 0.65;
-    const eyesHappySquint =
-      !eyesSleepClosed &&
-      (chin > 0.35 || happy > 0.40 || boop > 0.35 || s.petEnergy > 0.55 || groom > 0.45 || knead > 0.45);
-    const eyesAnyClosed = eyesSleepClosed || eyesHappySquint;
-    for (const m of this.irisMeshes) m.visible = !eyesAnyClosed;
-    this.closedEyelids.visible = eyesSleepClosed;
-    this.happyEyelids.visible = eyesHappySquint;
+    // Natural periodic blink when awake
+    const canBlink = sleep < 0.2 && privacy < 0.2 && dozeLid < 0.2 && scruff < 0.2;
+    if (canBlink) {
+      if (this.nextBlinkAt < 0) {
+        this.nextBlinkAt = elapsed + 2.4 + Math.random() * 3.0;
+      } else if (elapsed >= this.nextBlinkAt) {
+        this.blinkStartAt = elapsed;
+        this.blinkDuration = 0.15 + Math.random() * 0.04;
+        const doubleBlink = Math.random() < 0.18;
+        this.nextBlinkAt = elapsed + (doubleBlink ? 0.30 : 3.2 + Math.random() * 4.2);
+      }
+    } else {
+      this.nextBlinkAt = -1;
+    }
+    let blinkClose = 0;
+    const blinkAge = elapsed - this.blinkStartAt;
+    if (blinkAge >= 0 && blinkAge < this.blinkDuration) {
+      const u = blinkAge / this.blinkDuration;
+      blinkClose = u < 0.38 ? u / 0.38 : u < 0.56 ? 1 : (1 - u) / 0.44;
+    }
+
+    const sleepCloseTarget = clamp(
+      Math.max(
+        clamp((sleep - 0.08) / 0.55, 0, 1),
+        clamp((privacy - 0.08) / 0.55, 0, 1),
+        dozeLid,
+        drowsy * 0.30,
+        clamp((yawn - 0.08) / 0.48, 0, 1),
+        blinkClose,
+      ),
+      0,
+      1,
+    );
+    const happySquintRaw = clamp(
+      Math.max(
+        clamp((chin - 0.15) / 0.45, 0, 1),
+        clamp((happy - 0.20) / 0.45, 0, 1),
+        clamp((boop - 0.15) / 0.45, 0, 1),
+        clamp((s.petEnergy - 0.35) / 0.35, 0, 1),
+        clamp((groom - 0.20) / 0.45, 0, 1),
+        clamp((knead - 0.20) / 0.45, 0, 1),
+      ),
+      0,
+      1,
+    );
+    const forceSleepStyle = sleep > 0.35 || privacy > 0.35 || dozeLid > 0.45 || drowsy > 0.35 || yawn > 0.35;
+    const happyAmt = clamp(this.sHappyEye.step(forceSleepStyle ? 0 : happySquintRaw, dt), 0, 1);
+
+    const targetClose = Math.max(sleepCloseTarget, happyAmt);
+    const isBlinking = blinkClose > 0.01 && sleep < 0.2 && privacy < 0.2 && dozeLid < 0.2;
+    this.sEyeOpen.hz = isBlinking ? 24 : sleep > 0.2 || drowsy > 0.2 || dozeLid > 0.2 ? 8.5 : 13;
+    this.sEyeOpen.damping = isBlinking ? 0.90 : 0.85;
+    const eyeOpen = clamp(this.sEyeOpen.step(1 - targetClose, dt), 0, 1);
+    this.applyEyelidState(1 - eyeOpen, happyAmt, forceSleepStyle);
 
     const scruffEyeX = scruff > 0.15 ? (Math.cos(elapsed * 8.5) * 0.008 + scruffSwing * 0.006) * scruff : 0;
     const scruffEyeY = scruff > 0.15 ? (Math.sin(elapsed * 8.5) * 0.006 + scruffBob * 0.004) * scruff : 0;
@@ -1090,6 +1268,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       Math.abs(this.sFlail.v) +
       Math.abs(this.sCrossArms.v) +
       Math.abs(this.sEyeOpen.v) +
+      Math.abs(this.sHappyEye.v) +
       Math.abs(this.sWave.v) +
       Math.abs(this.sEyeX.v) * 0.1 +
       wv +
