@@ -5,6 +5,7 @@ import type { CatSkinConfig } from './catSkins';
 import {
   AccessoryStage3D,
   createAccessory3DPreviewMesh,
+  createCommunityAccessory3DPreviewMesh,
   disposeObject3D,
   drawAccessories2D,
 } from './wardrobeAccessories';
@@ -18,6 +19,7 @@ import {
   cloneWardrobeData,
   createEmptyLoadout,
   type AccessoryLoadout,
+  type AccessoryPackageSpec,
   type AccessoryTabSlot,
   type CustomCatParts2D,
   type Sprite2DSpec,
@@ -29,6 +31,7 @@ export interface Acc3DThumbSpec {
   id: string;
   color?: string | null;
   accent?: string | null;
+  communitySpec?: AccessoryPackageSpec | null;
 }
 
 const ACC_PREVIEW_POSE: Record<string, { rx: number; ry: number; rz?: number; fill?: number }> = {
@@ -208,12 +211,15 @@ export async function renderCustomImageToThumbWebp(dataUrl: string, size = 128):
   });
 }
 
+let webgl3dFailed = false;
+
 function ensure3DEngine(): {
   canvas: HTMLCanvasElement;
   engine: KuroCatEngine3D;
   acc: AccessoryStage3D;
   parts: CustomParts3DStage;
-} {
+} | null {
+  if (webgl3dFailed) return null;
   if (!eng3d || !acc3d || !parts3d || !offCanvas3d) {
     offWrap3d = document.createElement('div');
     offWrap3d.setAttribute('aria-hidden', 'true');
@@ -224,11 +230,22 @@ function ensure3DEngine(): {
     offWrap3d.appendChild(offCanvas3d);
     document.body.appendChild(offWrap3d);
 
-    eng3d = new KuroCatEngine3D(offCanvas3d, { embedded: true });
-    eng3d.showKeyBubbles = false;
-    acc3d = new AccessoryStage3D(eng3d);
-    parts3d = new CustomParts3DStage(eng3d);
-    lastHeadset3d = false;
+    try {
+      eng3d = new KuroCatEngine3D(offCanvas3d, { embedded: true });
+      eng3d.showKeyBubbles = false;
+      acc3d = new AccessoryStage3D(eng3d);
+      parts3d = new CustomParts3DStage(eng3d);
+      lastHeadset3d = false;
+    } catch {
+      webgl3dFailed = true;
+      offWrap3d.remove();
+      offWrap3d = null;
+      offCanvas3d = null;
+      eng3d = null;
+      acc3d = null;
+      parts3d = null;
+      return null;
+    }
   }
   return { canvas: offCanvas3d, engine: eng3d, acc: acc3d, parts: parts3d };
 }
@@ -315,12 +332,15 @@ function renderAcc3DShot(canvas: HTMLCanvasElement, engine: KuroCatEngine3D, spe
   engine.stop();
   engine.resize();
 
-  const mesh = createAccessory3DPreviewMesh(
-    spec.slot,
-    spec.id,
-    spec.color || undefined,
-    spec.accent || undefined,
-  );
+  const mesh =
+    spec.communitySpec && spec.communitySpec.mode === 'procedural_3d'
+      ? createCommunityAccessory3DPreviewMesh(spec.communitySpec)
+      : createAccessory3DPreviewMesh(
+          spec.slot,
+          spec.id,
+          spec.color || undefined,
+          spec.accent || undefined,
+        );
   mesh.updateMatrixWorld(true);
   const rawBox = new THREE.Box3().setFromObject(mesh);
   if (rawBox.isEmpty()) {
@@ -392,10 +412,16 @@ async function processQueue(): Promise<void> {
       let dataUrl: string | null = null;
       try {
         if (job.kind === 'acc3d') {
-          const { canvas, engine } = ensure3DEngine();
-          dataUrl = renderAcc3DShot(canvas, engine, job.spec);
+          const ctx3d = ensure3DEngine();
+          if (ctx3d) {
+            dataUrl = renderAcc3DShot(ctx3d.canvas, ctx3d.engine, job.spec);
+          }
         } else if (job.kind === 'cat3d') {
-          const { canvas, engine, acc, parts } = ensure3DEngine();
+          const ctx3d = ensure3DEngine();
+          if (!ctx3d) {
+            dataUrl = null;
+          } else {
+          const { canvas, engine, acc, parts } = ctx3d;
           const nextHeadset = Boolean(job.loadout.headset);
           const headsetChanged = nextHeadset !== lastHeadset3d;
           const hasParts3d = hasAnyCustomParts3D(job.customParts3D);
@@ -434,6 +460,7 @@ async function processQueue(): Promise<void> {
           dataUrl = cropCanvasToThumbWebp(canvas, 160, 0.07);
           engine.setPlazaCustomCharacter(null);
           engine.stop();
+          }
         } else if (job.kind === 'cat2d') {
           const { canvas, engine } = ensure2DEngine();
           const urlsToPreload: string[] = [];
@@ -451,6 +478,14 @@ async function processQueue(): Promise<void> {
           if (job.loadout.customSlotAccessories) {
             for (const a of Object.values(job.loadout.customSlotAccessories)) {
               if (a?.dataUrl) urlsToPreload.push(a.dataUrl);
+            }
+          }
+          if (job.loadout.communitySlotAccessories) {
+            for (const item of Object.values(job.loadout.communitySlotAccessories)) {
+              if (item?.spec?.mode === 'sticker_2d') {
+                const src = item.spec.sticker?.dataUrl || item.spec.sticker?.url;
+                if (src) urlsToPreload.push(src);
+              }
             }
           }
           if (job.loadout.customSticker?.dataUrl) {

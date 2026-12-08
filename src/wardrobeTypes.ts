@@ -11,6 +11,7 @@ export type Sprite2DLayerKey =
   | 'rightPaw'
   | 'leftPawDown'
   | 'rightPawDown'
+  | 'leftPawMouse'
   | 'blink'
   | 'happy'
   | 'sleep'
@@ -33,11 +34,49 @@ export interface Sprite2DLayerRef {
   tapDeg?: number;
 }
 
+export interface Sprite2DMouseSpec {
+  /** Optional extra horizontal reach offset (in half-boxSize units, [-0.6, 0.6]) when gripping mouse. */
+  reachX?: number;
+  /** Optional extra vertical reach offset (in half-boxSize units, [-0.4, 0.4]) when gripping mouse. */
+  reachY?: number;
+  /** Share of horizontal mouse reach carried by body shift [0, 0.65] (default 0.36). */
+  bodyShiftRatio?: number;
+  /** Extra rotation degrees applied to leftPaw when gripping mouse without a custom leftPawMouse layer (default 14). */
+  tiltDeg?: number;
+}
+
+export type PeripheralKeyboardTheme = 'default' | 'foundation_rgb';
+export type PeripheralMouseTheme = 'default' | 'milktea_rgb';
+
+export interface Sprite2DPeripheralTheme {
+  keyboard?: PeripheralKeyboardTheme;
+  mouse?: PeripheralMouseTheme;
+  /** Optional custom center emblem image (data:image/... URL) rendered on themed mice such as milktea_rgb. */
+  mouseBadgeDataUrl?: string;
+}
+
+export interface Sprite2DAnimeChibiSpec {
+  /** Render via the full anime chibi Live2D / curved-sleeve / sailboat-fishing 2D renderer. */
+  enabled: true;
+  sleevePalette?: {
+    top?: string;
+    mid?: string;
+    bright?: string;
+    cuff?: string;
+    rib?: string;
+    outline?: string;
+    skin?: string;
+  };
+}
+
 export interface Sprite2DSpec {
   showKuroKeyboard?: boolean;
   canvasWidth?: number;
   canvasHeight?: number;
   breathAmp?: number;
+  mouse?: Sprite2DMouseSpec;
+  animeChibi?: Sprite2DAnimeChibiSpec;
+  peripheralTheme?: Sprite2DPeripheralTheme;
   layers: Partial<Record<Sprite2DLayerKey, Sprite2DLayerRef>>;
 }
 
@@ -104,6 +143,64 @@ export interface CustomStickerConfig {
   rotationDeg: number;
 }
 
+export type AccessorySubmissionMode = 'procedural_3d' | 'sticker_2d' | 'glb_3d';
+export type AccessoryAnimKind = 'none' | 'float' | 'sway' | 'spin';
+
+export interface AccessoryPrimitive {
+  shape: ProceduralShape;
+  pos: [number, number, number];
+  rot?: [number, number, number];
+  scale: [number, number, number];
+  color: string;
+  emissive?: string;
+  roughness?: number;
+}
+
+export interface AccessoryPackageSpec {
+  slot: AccessorySlot;
+  mode: AccessorySubmissionMode;
+  anim?: AccessoryAnimKind;
+  defaultColor?: string;
+  defaultAccent?: string;
+  transform?: AccessoryTransform;
+  procedural3d?: {
+    primitives: AccessoryPrimitive[];
+  };
+  sticker?: {
+    assetId?: string;
+    url?: string;
+    dataUrl?: string;
+    scale?: number;
+    offsetX?: number;
+    offsetY?: number;
+  };
+  glb?: {
+    assetId?: string;
+    url?: string;
+    dataUrl?: string;
+    scale?: number;
+    offsetX?: number;
+    offsetY?: number;
+    offsetZ?: number;
+    facingYaw?: number;
+  };
+}
+
+export interface CommunitySlotMeta {
+  id: string;
+  slot: AccessorySlot;
+  name: string;
+  mode: AccessorySubmissionMode;
+  shortCode?: string;
+}
+
+export interface CommunitySlotAccessory {
+  id: string;
+  shortCode?: string;
+  name: string;
+  spec: AccessoryPackageSpec;
+}
+
 export interface AccessoryLoadout {
   headTop: string | null;
   headTopColor?: string;
@@ -117,6 +214,8 @@ export interface AccessoryLoadout {
   transforms?: Partial<Record<AccessoryTabSlot, AccessoryTransform>>;
   customSlotAccessories?: Partial<Record<AccessoryTabSlot, CustomSlotAccessory | null>>;
   customSlotMeta?: Partial<Record<AccessoryTabSlot, { id: string; slot: AccessoryTabSlot; name: string }>>;
+  communitySlotAccessories?: Partial<Record<AccessorySlot, CommunitySlotAccessory | null>>;
+  communitySlotMeta?: Partial<Record<AccessorySlot, CommunitySlotMeta>>;
 }
 
 export interface AccessoryCatalogItem {
@@ -177,6 +276,12 @@ export interface PlazaAdoptPackage {
   sprite2d?: Sprite2DSpec;
   procedural3d?: Procedural3DSpec;
   glb3d?: Glb3DSpec;
+  /** Pin this imported skin to slot #1 ahead of built-in characters in the menu and tray. */
+  pinnedFirst?: boolean;
+  /** Optional one-shot hints applied when auto-imported from a local drop-in pack. */
+  activateOnImport?: boolean;
+  preferredKeyboardLayout?: '65' | '98' | '108' | 'macbook';
+  preferredKeyboardOrientation?: 'cat' | 'viewer';
   updatedAt?: string;
 }
 
@@ -196,6 +301,7 @@ export interface WardrobeImportedSkin {
   hasSprite2D?: boolean;
   hasProcedural3D?: boolean;
   hasGlb3D?: boolean;
+  pinnedFirst?: boolean;
   importedAt: number;
 }
 
@@ -206,6 +312,9 @@ export interface WardrobeImportedAccessory {
   slot: AccessoryTabSlot;
   accessoryId: string;
   name: string;
+  shortCode?: string | null;
+  communityMode?: AccessorySubmissionMode | null;
+  hasCommunitySpec?: boolean;
   color?: string | null;
   accent?: string | null;
   transform?: AccessoryTransform | null;

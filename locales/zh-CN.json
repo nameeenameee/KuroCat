@@ -291,7 +291,8 @@
     "inline_acc_empty": "支持从网页工坊导入帽子/眼镜/领结自由叠戴",
     "inline_noncat_gear_note": "当前角色暂不支持猫咪专属项圈与饰品",
     "section_gear_acc": "装扮与饰品",
-    "section_display_size": "画面与尺寸"
+    "section_display_size": "画面与尺寸",
+    "update_changelog_title": "查看 v{ver} 更新内容"
   },
   "privacy": {
     "keys_hidden": "🔒 密码输入中 · 已隐藏按键",
@@ -327,7 +328,11 @@
     "treat_hint_track": "移到嘴边按住左键挤肉泥 · 右键/Esc 收起",
     "treat_hint_licking": "抱爪舔舔中 {pct}% 😋",
     "treat_hint_impatient": "💢 快挤呀！按住左键",
-    "treat_hint_afterglow": "✨ 吃光光！超满足 💛"
+    "treat_hint_afterglow": "✨ 吃光光！超满足 💛",
+    "btn_changelog": "更新内容 ↗",
+    "changelog_title": "查看完整更新日志",
+    "btn_details": "详情",
+    "btn_details_collapse": "收起"
   },
   "tray": {
     "tooltip": "KuroCat",
@@ -511,5 +516,8 @@
   "knitting": {
     "unlock_bubble": "趁主人你休息，我亲手织了一顶圣诞帽！",
     "close_title": "关闭提示"
+  },
+  "agent": {
+    "cache_hit": "缓存"
   }
 }

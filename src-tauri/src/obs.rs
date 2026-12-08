@@ -14,7 +14,7 @@ use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Listener, Manager};
 
 const SSE_CLIENT_QUEUE_CAP: usize = 256;
 const MAX_OBS_CONNS: usize = 32;
@@ -23,7 +23,7 @@ const MAX_OBS_HEADER_COUNT: usize = 64;
 const MAX_OBS_LINE_BYTES: usize = 8 * 1024;
 const LOCAL_WHALE_ASSET: &str = "models/blue-fat-fish.glb";
 const MAX_WHALE_BYTES: u64 = 24 * 1024 * 1024;
-const OBS_HTML_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const OBS_HTML_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 static ACTIVE_OBS_CONNS: AtomicUsize = AtomicUsize::new(0);
 
@@ -152,6 +152,15 @@ static OBS_PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OBS_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OBS_TABLET_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OBS_GAMEPAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static OBS_WARDROBE_LISTENER_ATTACHED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_wardrobe_event_bridge(app: &AppHandle) {
+    if !OBS_WARDROBE_LISTENER_ATTACHED.swap(true, Ordering::AcqRel) {
+        app.listen("kuro-wardrobe", |ev| {
+            broadcast_raw("wardrobe", ev.payload());
+        });
+    }
+}
 
 fn control_slot() -> &'static Mutex<Option<ObsServerControl>> {
     OBS_CONTROL.get_or_init(|| Mutex::new(None))
@@ -236,7 +245,9 @@ fn format_sse_frame(event_name: &str, json_data: &str) -> String {
 }
 
 fn build_state_snapshot_json(app: &AppHandle) -> String {
-    let settings = app.state::<AppState>().settings.lock().unwrap().clone();
+    let state = app.state::<AppState>();
+    let settings = state.settings.lock().unwrap().clone();
+    let wardrobe = state.wardrobe.lock().unwrap().clone();
     let cats = all_cats();
     let privacy = OBS_PRIVACY_ACTIVE.load(Ordering::Relaxed);
     let game_active = OBS_GAME_ACTIVE.load(Ordering::Relaxed);
@@ -245,6 +256,7 @@ fn build_state_snapshot_json(app: &AppHandle) -> String {
     let resolved_locale = crate::i18n::effective_locale(&settings.language);
     serde_json::to_string(&json!({
         "settings": settings,
+        "wardrobe": wardrobe,
         "resolvedLocale": resolved_locale,
         "cats": cats,
         "privacy": privacy,
@@ -272,6 +284,7 @@ fn stop_locked(slot: &mut Option<ObsServerControl>) {
 
 /// Starts, stops, or restarts the local OBS Browser Source server to match `enabled` & `port`.
 pub fn sync_obs_server(app: &AppHandle, enabled: bool, port: u16) {
+    ensure_wardrobe_event_bridge(app);
     let actual_port = if port == 0 { 27421 } else { port };
     let mut slot = control_slot().lock().unwrap();
 
@@ -460,10 +473,53 @@ fn write_response(
     );
 }
 
+/// Strictly validates a wardrobe skin or community accessory ID in an OBS route segment.
+/// Allows plain `[A-Za-z0-9_-]` IDs and `"community:<id>"` (including URL-encoded `%3A`/`%3a`),
+/// while rejecting traversal, separators, arbitrary percent-encoding, Windows drive prefixes,
+/// null bytes, control chars, or oversized IDs before forwarding to `wardrobe::load_*`.
+fn sanitize_obs_wardrobe_id(raw_segment: &str) -> Option<String> {
+    let trimmed = raw_segment.trim();
+    if trimmed.is_empty() || trimmed.len() > 112 {
+        return None;
+    }
+    let decoded = trimmed.replace("%3A", ":").replace("%3a", ":");
+    if decoded.is_empty()
+        || decoded.len() > 96
+        || decoded.contains("..")
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('%')
+        || decoded.contains('\0')
+    {
+        return None;
+    }
+    let body = if let Some(rest) = decoded
+        .strip_prefix("community:")
+        .or_else(|| decoded.strip_prefix("COMMUNITY:"))
+    {
+        rest
+    } else {
+        if decoded.contains(':') {
+            return None;
+        }
+        decoded.as_str()
+    };
+    if body.is_empty()
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ObsRouteDecision {
     WhaleModel { is_head: bool },
     CustomModel { file_name: String, is_head: bool },
+    WardrobeAccessory { id: String, is_head: bool },
+    WardrobeSkinAssets { id: String, is_head: bool },
     Events { is_head: bool },
     State { is_head: bool },
     Asset { rel: String, is_head: bool },
@@ -614,6 +670,54 @@ fn parse_and_authorize_obs_request(
         return None;
     }
 
+    if let Some(raw_id) = clean_route.strip_prefix("/obs/wardrobe-accessory/") {
+        if !has_valid_obs_token(raw_path, header_token.as_deref(), session_token) {
+            write_response(
+                stream,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                "no-store",
+                b"Forbidden",
+            );
+            return None;
+        }
+        let Some(id) = sanitize_obs_wardrobe_id(raw_id) else {
+            write_response(
+                stream,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                "no-store",
+                b"Invalid accessory ID",
+            );
+            return None;
+        };
+        return Some(ObsRouteDecision::WardrobeAccessory { id, is_head });
+    }
+
+    if let Some(raw_id) = clean_route.strip_prefix("/obs/wardrobe-skin-assets/") {
+        if !has_valid_obs_token(raw_path, header_token.as_deref(), session_token) {
+            write_response(
+                stream,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                "no-store",
+                b"Forbidden",
+            );
+            return None;
+        }
+        let Some(id) = sanitize_obs_wardrobe_id(raw_id) else {
+            write_response(
+                stream,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                "no-store",
+                b"Invalid skin ID",
+            );
+            return None;
+        };
+        return Some(ObsRouteDecision::WardrobeSkinAssets { id, is_head });
+    }
+
     if clean_route == "/obs/events" {
         if !has_valid_obs_token(raw_path, header_token.as_deref(), session_token) {
             write_response(
@@ -700,6 +804,42 @@ fn handle_connection(
                 "",
                 body.len(),
                 if is_head { b"" } else { body },
+            );
+        }
+        ObsRouteDecision::WardrobeAccessory { id, is_head } => {
+            let spec = crate::wardrobe::load_accessory_spec(&id);
+            if spec.is_null() {
+                write_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    "no-store",
+                    b"Not Found",
+                );
+            } else {
+                let body = serde_json::to_string(&spec).unwrap_or_else(|_| "null".to_string());
+                write_response_with_headers(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    "no-store",
+                    "",
+                    body.len(),
+                    if is_head { b"" } else { body.as_bytes() },
+                );
+            }
+        }
+        ObsRouteDecision::WardrobeSkinAssets { id, is_head } => {
+            let assets = crate::wardrobe::load_skin_assets(&id);
+            let body = serde_json::to_string(&assets).unwrap_or_else(|_| "{}".to_string());
+            write_response_with_headers(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                "no-store",
+                "",
+                body.len(),
+                if is_head { b"" } else { body.as_bytes() },
             );
         }
         ObsRouteDecision::Events { is_head } => {
@@ -951,6 +1091,66 @@ mod tests {
             "GET /obs/events?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
         ));
         assert_eq!(d7, Some(ObsRouteDecision::Events { is_head: false }));
+
+        // 8) Community accessory & skin assets endpoints require session token and block traversal
+        let (d8, r8) = probe(&format!(
+            "GET /obs/wardrobe-accessory/community%3Aacc-9kp5y2 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+        ));
+        assert_eq!(d8, None);
+        assert!(r8.starts_with("HTTP/1.1 403 Forbidden"), "got: {r8}");
+
+        let (d9, _) = probe(&format!(
+            "GET /obs/wardrobe-accessory/community%3Aacc-9kp5y2 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kuro-Obs-Token: {token}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+        ));
+        assert_eq!(
+            d9,
+            Some(ObsRouteDecision::WardrobeAccessory {
+                id: "community:acc-9kp5y2".to_string(),
+                is_head: false,
+            })
+        );
+
+        let (d10, r10) = probe(&format!(
+            "GET /obs/wardrobe-accessory/..%2Fsecret HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kuro-Obs-Token: {token}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+        ));
+        assert_eq!(d10, None);
+        assert!(r10.starts_with("HTTP/1.1 400 Bad Request"), "got: {r10}");
+
+        let (d11, _) = probe(&format!(
+            "GET /obs/wardrobe-skin-assets/plaza-fox-3d HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Kuro-Obs-Token: {token}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+        ));
+        assert_eq!(
+            d11,
+            Some(ObsRouteDecision::WardrobeSkinAssets {
+                id: "plaza-fox-3d".to_string(),
+                is_head: false,
+            })
+        );
+    }
+
+    #[test]
+    fn sanitizes_obs_wardrobe_ids_and_blocks_traversal() {
+        assert_eq!(
+            sanitize_obs_wardrobe_id("community:acc-9kp5y2"),
+            Some("community:acc-9kp5y2".to_string())
+        );
+        assert_eq!(
+            sanitize_obs_wardrobe_id("community%3Aacc-9kp5y2"),
+            Some("community:acc-9kp5y2".to_string())
+        );
+        assert_eq!(
+            sanitize_obs_wardrobe_id("plaza-fox_01-3d"),
+            Some("plaza-fox_01-3d".to_string())
+        );
+        assert_eq!(sanitize_obs_wardrobe_id(""), None);
+        assert_eq!(sanitize_obs_wardrobe_id("community:"), None);
+        assert_eq!(sanitize_obs_wardrobe_id("../wardrobe"), None);
+        assert_eq!(sanitize_obs_wardrobe_id("..%2Fwardrobe"), None);
+        assert_eq!(sanitize_obs_wardrobe_id("community:../evil"), None);
+        assert_eq!(sanitize_obs_wardrobe_id("C:Windows"), None);
+        assert_eq!(sanitize_obs_wardrobe_id("foo/bar"), None);
+        assert_eq!(sanitize_obs_wardrobe_id("foo\\bar"), None);
+        assert_eq!(sanitize_obs_wardrobe_id(&"a".repeat(97)), None);
     }
 
     #[test]

@@ -291,7 +291,8 @@
     "inline_acc_empty": "支援從網頁工坊匯入帽子/眼鏡/領結自由疊戴",
     "inline_noncat_gear_note": "目前角色暫不支援貓咪專屬項圈與飾品",
     "section_gear_acc": "裝扮與飾品",
-    "section_display_size": "畫面與尺寸"
+    "section_display_size": "畫面與尺寸",
+    "update_changelog_title": "檢視 v{ver} 更新內容"
   },
   "privacy": {
     "keys_hidden": "🔒 密碼輸入中 · 已隱藏按鍵",
@@ -327,7 +328,11 @@
     "treat_hint_track": "移到嘴邊按住左鍵擠肉泥 · 右鍵/Esc 收起",
     "treat_hint_licking": "抱爪舔舔中 {pct}% 😋",
     "treat_hint_impatient": "💢 快擠呀！按住左鍵",
-    "treat_hint_afterglow": "✨ 吃光光！超滿足 💛"
+    "treat_hint_afterglow": "✨ 吃光光！超滿足 💛",
+    "btn_changelog": "更新內容 ↗",
+    "changelog_title": "檢視完整更新日誌",
+    "btn_details": "詳情",
+    "btn_details_collapse": "收起"
   },
   "tray": {
     "tooltip": "KuroCat",
@@ -511,5 +516,8 @@
   "knitting": {
     "unlock_bubble": "趁主人你休息，我親手織了一頂聖誕帽！",
     "close_title": "關閉提示"
+  },
+  "agent": {
+    "cache_hit": "快取"
   }
 }

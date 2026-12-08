@@ -80,10 +80,26 @@ pub fn build_tray_items(s: &AppSettings, paused: bool) -> Vec<TrayItemSpec> {
     // Breeds submenu
     items.push(TrayItemSpec::submenu_start(t(lang, "tray.breed_menu")));
     let hide_naiwa = s.render_mode == "2d";
+    let pinned_first_ids: std::collections::HashSet<String> = crate::wardrobe::load_wardrobe_state()
+        .imported_skins
+        .into_iter()
+        .filter(|skin| skin.pinned_first)
+        .map(|skin| skin.id)
+        .collect();
+    let mut pinned: Vec<CatSkinConfig> = Vec::new();
+    let mut rest: Vec<CatSkinConfig> = Vec::new();
     for cat in all_cats() {
         if hide_naiwa && cat.id == "naiwa" {
             continue;
         }
+        if pinned_first_ids.contains(&cat.id) {
+            pinned.push(cat);
+        } else {
+            rest.push(cat);
+        }
+    }
+    pinned.extend(rest);
+    for cat in pinned {
         items.push(TrayItemSpec::check(
             format!("breed:{}", cat.id),
             format_tray_breed_label(lang, &cat),

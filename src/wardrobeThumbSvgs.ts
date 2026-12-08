@@ -101,6 +101,9 @@ export function renderPlazaAccessorySvg(
     case 'headset':
       return renderBuiltInHeadsetSvg('on');
     default:
+      if (id.startsWith('community:')) {
+        return `<svg viewBox="0 0 100 100"><path d="M18 68 L24 34 L40 50 L50 24 L60 50 L76 34 L82 68 Z" fill="${a}" stroke="${c}" stroke-width="4" stroke-linejoin="round"/><rect x="20" y="66" width="60" height="10" rx="4" fill="${c}"/><circle cx="50" cy="22" r="5" fill="#fff6c2"/></svg>`;
+      }
       return `<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="24" fill="${c}" stroke="${a}" stroke-width="4"/></svg>`;
   }
 }

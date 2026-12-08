@@ -74,6 +74,8 @@ pub struct WardrobeImportedSkin {
     #[serde(default, rename = "hasGlb3D", alias = "hasGlb3d")]
     pub has_glb_3d: bool,
     #[serde(default)]
+    pub pinned_first: bool,
+    #[serde(default)]
     pub imported_at: u64,
 }
 
@@ -88,9 +90,15 @@ pub struct WardrobeImportedAccessory {
     pub dimension: Option<String>,
     /// "headTop" | "face" | "neck" | "headset"
     pub slot: String,
-    /// Built-in plaza accessory ID (e.g. "witch-hat") or "custom"
+    /// Built-in plaza accessory ID (e.g. "witch-hat"), "custom", or "community:<id>"
     pub accessory_id: String,
     pub name: String,
+    #[serde(default)]
+    pub short_code: Option<String>,
+    #[serde(default)]
+    pub community_mode: Option<String>,
+    #[serde(default)]
+    pub has_community_spec: bool,
     #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
@@ -148,13 +156,26 @@ pub fn wardrobe_skins_dir() -> PathBuf {
     config::app_data_dir().join("wardrobe-skins")
 }
 
+pub fn wardrobe_accessories_dir() -> PathBuf {
+    config::app_data_dir().join("wardrobe-accessories")
+}
+
 pub fn wardrobe_thumbs_dir() -> PathBuf {
     config::app_data_dir().join("wardrobe-thumbs")
+}
+
+pub fn dropin_packs_dir() -> PathBuf {
+    config::app_data_dir().join("dropin-packs")
 }
 
 pub fn skin_assets_path(id: &str) -> PathBuf {
     let clean = cats::sanitize_cat_id(id);
     wardrobe_skins_dir().join(format!("{clean}.json"))
+}
+
+pub fn accessory_spec_path(id: &str) -> PathBuf {
+    let clean = cats::sanitize_cat_id(id);
+    wardrobe_accessories_dir().join(format!("{clean}.json"))
 }
 
 pub fn sanitize_thumb_key(key: &str) -> String {
@@ -346,6 +367,13 @@ pub fn loadout_has_custom_slot_meta(raw: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+pub fn loadout_has_community_slot_meta(raw: &serde_json::Value) -> bool {
+    raw.get("communitySlotMeta")
+        .and_then(|v| v.as_object())
+        .map(|m| !m.is_empty())
+        .unwrap_or(false)
+}
+
 pub fn loadout_has_any_accessory(raw: &serde_json::Value) -> bool {
     let Some(obj) = raw.as_object() else {
         return false;
@@ -357,7 +385,10 @@ pub fn loadout_has_any_accessory(raw: &serde_json::Value) -> bool {
             .unwrap_or(false)
     });
     let has_headset = obj.get("headset").and_then(|v| v.as_bool()).unwrap_or(false);
-    has_slot || has_headset || loadout_has_custom_slot_meta(raw)
+    has_slot
+        || has_headset
+        || loadout_has_custom_slot_meta(raw)
+        || loadout_has_community_slot_meta(raw)
 }
 
 fn remove_slot_transform(obj: &mut serde_json::Map<String, serde_json::Value>, slot: &str) {
@@ -441,6 +472,61 @@ fn strip_custom_accessory_from_loadout(
     removed
 }
 
+fn strip_community_accessory_from_loadout(
+    loadout: &mut serde_json::Value,
+    slot: &str,
+    accessory_id: Option<&str>,
+    match_any_in_slot: bool,
+) -> bool {
+    let Some(obj) = loadout.as_object_mut() else {
+        return false;
+    };
+    let (removed, meta_empty) =
+        if let Some(meta) = obj.get_mut("communitySlotMeta").and_then(|v| v.as_object_mut()) {
+            let should_remove = meta
+                .get(slot)
+                .map(|val| {
+                    match_any_in_slot
+                        || accessory_id
+                            .map(|aid| val.get("id").and_then(|v| v.as_str()) == Some(aid))
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if should_remove {
+                meta.remove(slot);
+                (true, meta.is_empty())
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+    if removed {
+        if meta_empty {
+            obj.remove("communitySlotMeta");
+        }
+        remove_slot_transform(obj, slot);
+    }
+    removed
+}
+
+fn has_imported_community_accessory(
+    list: &[WardrobeImportedAccessory],
+    dim: Option<&str>,
+    slot: &str,
+    meta_id: Option<&str>,
+) -> bool {
+    let Some(mid) = meta_id.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    list.iter().any(|a| {
+        a.has_community_spec
+            && dim.map(|d| acc_dim_str(a) == d).unwrap_or(true)
+            && a.slot == slot
+            && (a.accessory_id == mid || a.id == mid)
+    })
+}
+
 fn has_imported_builtin_accessory(
     list: &[WardrobeImportedAccessory],
     dim: Option<&str>,
@@ -449,6 +535,7 @@ fn has_imported_builtin_accessory(
 ) -> bool {
     list.iter().any(|a| {
         !a.has_custom_image
+            && !a.has_community_spec
             && dim.map(|d| acc_dim_str(a) == d).unwrap_or(true)
             && a.slot == slot
             && a.accessory_id == acc_id
@@ -560,6 +647,29 @@ pub fn reconcile_dangling_accessories(state: &mut WardrobeState) -> Vec<String> 
             }
         }
 
+        let community_entries: Vec<(String, Option<String>)> = skin
+            .accessories
+            .get("communitySlotMeta")
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .map(|(slot, v)| {
+                        (
+                            slot.clone(),
+                            v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (slot, meta_id) in community_entries {
+            if !has_imported_community_accessory(&accs, Some(dim), &slot, meta_id.as_deref()) {
+                if strip_community_accessory_from_loadout(&mut skin.accessories, &slot, None, true) {
+                    changed = true;
+                }
+            }
+        }
+
         if changed {
             changed_skin_ids.push(skin.id.clone());
         }
@@ -606,6 +716,25 @@ pub fn reconcile_dangling_accessories(state: &mut WardrobeState) -> Vec<String> 
                 owner_id.as_deref(),
             ) {
                 strip_custom_accessory_from_loadout(loadout, &slot, None, None, true);
+            }
+        }
+        let community_entries: Vec<(String, Option<String>)> = loadout
+            .get("communitySlotMeta")
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .map(|(slot, v)| {
+                        (
+                            slot.clone(),
+                            v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (slot, meta_id) in community_entries {
+            if !has_imported_community_accessory(&accs, dim, &slot, meta_id.as_deref()) {
+                strip_community_accessory_from_loadout(loadout, &slot, None, true);
             }
         }
         if !loadout_has_custom_slot_meta(loadout) {
@@ -660,6 +789,26 @@ pub fn reconcile_dangling_accessories(state: &mut WardrobeState) -> Vec<String> 
             active_owner.as_deref(),
         ) {
             strip_custom_accessory_from_loadout(&mut state.active_accessories, &slot, None, None, true);
+        }
+    }
+    let active_community_entries: Vec<(String, Option<String>)> = state
+        .active_accessories
+        .get("communitySlotMeta")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .map(|(slot, v)| {
+                    (
+                        slot.clone(),
+                        v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (slot, meta_id) in active_community_entries {
+        if !has_imported_community_accessory(&accs, None, &slot, meta_id.as_deref()) {
+            strip_community_accessory_from_loadout(&mut state.active_accessories, &slot, None, true);
         }
     }
 
@@ -857,7 +1006,9 @@ fn dedup_imported_accessories(list: &mut Vec<WardrobeImportedAccessory>) {
     let mut seen_keys = std::collections::HashSet::<String>::new();
     list.retain(|item| {
         let dim = acc_dim_str(item);
-        let key = if item.has_custom_image {
+        let key = if item.has_community_spec {
+            format!("community:{dim}:{}:{}", item.slot, item.accessory_id)
+        } else if item.has_custom_image {
             if let Some(h) = item.image_hash.as_deref().filter(|s| !s.is_empty()) {
                 format!("custom:{dim}:{}:{h}", item.slot)
             } else {
@@ -911,6 +1062,34 @@ pub fn load_skin_assets(id: &str) -> serde_json::Value {
 
 pub fn delete_skin_assets(id: &str) {
     let _ = fs::remove_file(skin_assets_path(id));
+}
+
+pub fn save_accessory_spec(id: &str, spec: &serde_json::Value) -> Result<(), String> {
+    let dir = wardrobe_accessories_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create wardrobe-accessories dir: {e}"))?;
+    let path = accessory_spec_path(id);
+    let json = serde_json::to_string(spec)
+        .map_err(|e| format!("Failed to serialize accessory spec: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &json).map_err(|e| format!("Failed to write accessory spec tmp: {e}"))?;
+    if fs::rename(&tmp, &path).is_err() {
+        fs::write(&path, &json).map_err(|e| format!("Failed to write accessory spec: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+pub fn load_accessory_spec(id: &str) -> serde_json::Value {
+    let path = accessory_spec_path(id);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return serde_json::Value::Null;
+    };
+    serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null)
+}
+
+pub fn delete_accessory_spec(id: &str) {
+    let _ = fs::remove_file(accessory_spec_path(id));
 }
 
 fn known_accessory_label(id: &str) -> String {
@@ -984,6 +1163,43 @@ pub fn strip_heavy_accessory_fields(raw: &serde_json::Value) -> serde_json::Valu
             clean.insert(
                 "customSlotMeta".to_string(),
                 serde_json::Value::Object(existing_meta.clone()),
+            );
+        }
+    }
+    if let Some(existing_cmeta) = obj.get("communitySlotMeta").and_then(|v| v.as_object()) {
+        if !existing_cmeta.is_empty() {
+            clean.insert(
+                "communitySlotMeta".to_string(),
+                serde_json::Value::Object(existing_cmeta.clone()),
+            );
+        }
+    } else if let Some(cslots) = obj.get("communitySlotAccessories").and_then(|v| v.as_object()) {
+        let mut cmeta = serde_json::Map::new();
+        for (slot, val) in cslots {
+            if let Some(c_obj) = val.as_object() {
+                if let Some(cid) = c_obj.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let mode = c_obj
+                        .get("spec")
+                        .and_then(|s| s.get("mode"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("procedural_3d");
+                    let mut entry = serde_json::json!({
+                        "id": cid,
+                        "slot": slot,
+                        "name": c_obj.get("name").and_then(|v| v.as_str()).unwrap_or("社区饰品"),
+                        "mode": mode,
+                    });
+                    if let Some(sc) = c_obj.get("shortCode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        entry["shortCode"] = serde_json::Value::String(sc.to_string());
+                    }
+                    cmeta.insert(slot.clone(), entry);
+                }
+            }
+        }
+        if !cmeta.is_empty() {
+            clean.insert(
+                "communitySlotMeta".to_string(),
+                serde_json::Value::Object(cmeta),
             );
         }
     }
@@ -1230,6 +1446,10 @@ pub fn import_skin_package(
     }
 
     let now = now_unix_secs();
+    let pinned_first = obj
+        .get("pinnedFirst")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let entry = WardrobeImportedSkin {
         id: clean_id.clone(),
         short_code: short_code.clone(),
@@ -1260,6 +1480,7 @@ pub fn import_skin_package(
         has_sprite_2d,
         has_procedural_3d,
         has_glb_3d,
+        pinned_first,
         imported_at: now,
     };
 
@@ -1268,9 +1489,21 @@ pub fn import_skin_package(
         .iter()
         .position(|s| s.id == entry.id || s.short_code == entry.short_code)
     {
-        state.imported_skins[pos] = entry.clone();
-    } else {
+        if entry.pinned_first && pos != 0 {
+            state.imported_skins.remove(pos);
+            state.imported_skins.insert(0, entry.clone());
+        } else {
+            state.imported_skins[pos] = entry.clone();
+        }
+    } else if entry.pinned_first {
         state.imported_skins.insert(0, entry.clone());
+    } else {
+        let first_unpinned = state
+            .imported_skins
+            .iter()
+            .position(|s| !s.pinned_first)
+            .unwrap_or(state.imported_skins.len());
+        state.imported_skins.insert(first_unpinned, entry.clone());
     }
 
     // Extract any worn plaza accessories from this skin into `imported_accessories` (scoped to 2D/3D)
@@ -1288,6 +1521,93 @@ pub fn import_skin_package(
         skin: entry,
         wardrobe: state.clone(),
     })
+}
+
+/// Scans `%APPDATA%\kuro-cat-pet\dropin-packs\*.json` on startup, atomically imports any pending
+/// local skin packages via `import_skin_package`, optionally activates them on first import,
+/// and marks each file `.imported` so user preferences are never overridden on later launches.
+/// Returns `true` if `settings` was modified and should be persisted to disk.
+pub fn ingest_dropin_packs(
+    state: &mut WardrobeState,
+    settings: &mut config::AppSettings,
+) -> bool {
+    let dir = dropin_packs_dir();
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return false;
+    };
+    let mut files: Vec<PathBuf> = read_dir
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("json"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+
+    let mut settings_changed = false;
+    for path in files {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(obj) = payload.as_object() else {
+            continue;
+        };
+        if obj.get("kind").and_then(|v| v.as_str()) != Some("kurocat_skin_package") {
+            continue;
+        }
+        let activate_on_import = obj
+            .get("activateOnImport")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let pref_kb_layout = obj
+            .get("preferredKeyboardLayout")
+            .and_then(|v| v.as_str())
+            .map(config::normalize_keyboard_layout);
+        let pref_kb_orient = obj
+            .get("preferredKeyboardOrientation")
+            .and_then(|v| v.as_str())
+            .map(config::normalize_keyboard_orientation);
+
+        match import_skin_package(state, payload) {
+            Ok(imported) => {
+                if activate_on_import {
+                    settings.cat_breed = imported.skin.id.clone();
+                    if imported.skin.preferred_mode == "2d" || imported.skin.preferred_mode == "3d" {
+                        settings.render_mode = imported.skin.preferred_mode.clone();
+                    }
+                    if let Some(layout) = pref_kb_layout {
+                        settings.keyboard_layout = layout;
+                    }
+                    if let Some(orient) = pref_kb_orient {
+                        settings.keyboard_orientation = orient;
+                    }
+                    settings_changed = true;
+                }
+                let done_name = format!(
+                    "{}.imported",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("pack.json")
+                );
+                let done_path = dir.join(done_name);
+                let _ = fs::remove_file(&done_path);
+                if fs::rename(&path, &done_path).is_err() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            Err(err) => {
+                eprintln!("[KuroCat] dropin pack import skipped ({:?}): {}", path, err);
+            }
+        }
+    }
+    settings_changed
 }
 
 fn extract_accessories_into_wardrobe(
@@ -1341,6 +1661,9 @@ fn extract_accessories_into_wardrobe(
                 slot: slot.to_string(),
                 accessory_id: acc_id.to_string(),
                 name: known_accessory_label(acc_id),
+                short_code: None,
+                community_mode: None,
+                has_community_spec: false,
                 color,
                 accent,
                 transform,
@@ -1388,6 +1711,9 @@ fn extract_accessories_into_wardrobe(
                     slot: slot.clone(),
                     accessory_id: "custom".to_string(),
                     name,
+                    short_code: None,
+                    community_mode: None,
+                    has_community_spec: false,
                     color: None,
                     accent: None,
                     transform,
@@ -1529,15 +1855,22 @@ pub struct ImportAccessoryResult {
     pub wardrobe: WardrobeState,
 }
 
-/// Imports a standalone accessory from a `KCA-` / `KCA1-` code into `imported_accessories`
-/// (deduplicated per supported dimension) and optionally equips ONLY its slot onto the active cat
+/// Imports a standalone accessory from a `KCA-` / `KCA1-` code (built-in or community `procedural_3d`/`sticker_2d`/`glb_3d`)
+/// into `imported_accessories` (deduplicated per supported dimension) and optionally equips ONLY its slot onto the active cat
 /// without replacing the current cat skin or other accessory slots.
 pub fn import_single_accessory(
     state: &mut WardrobeState,
     payload: serde_json::Value,
     equip_immediately: bool,
 ) -> Result<ImportAccessoryResult, String> {
+    let community_spec_to_save = payload
+        .get("communitySpec")
+        .filter(|v| v.is_object())
+        .cloned();
     let res = import_single_accessory_in_memory(state, payload, equip_immediately)?;
+    if let Some(spec) = community_spec_to_save {
+        save_accessory_spec(&res.accessory.accessory_id, &spec)?;
+    }
     save_wardrobe_state(state)?;
     Ok(res)
 }
@@ -1561,8 +1894,24 @@ fn import_single_accessory_in_memory(
         .or_else(|| obj.get("id"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && s.len() <= 48)
+        .filter(|s| !s.is_empty() && s.len() <= 96)
         .ok_or_else(|| "饰品 ID 无效".to_string())?;
+
+    let community_spec = obj.get("communitySpec").filter(|v| v.is_object());
+    let has_community_spec = community_spec.is_some();
+    if has_community_spec && slot == "headset" {
+        return Err("社区饰品仅支持 headTop / face / neck 槽位".to_string());
+    }
+    let community_mode = community_spec
+        .and_then(|v| v.get("mode"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| matches!(s.as_str(), "procedural_3d" | "sticker_2d" | "glb_3d"));
+    let short_code = obj
+        .get("shortCode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
 
     let display_name = obj
         .get("name")
@@ -1598,7 +1947,11 @@ fn import_single_accessory_in_memory(
         })
         .unwrap_or_default();
     if dims.is_empty() {
-        dims = vec!["3d".to_string(), "2d".to_string()];
+        dims = if has_community_spec && community_mode.as_deref() != Some("sticker_2d") {
+            vec!["3d".to_string()]
+        } else {
+            vec!["3d".to_string(), "2d".to_string()]
+        };
     }
     dims.sort();
     dims.dedup();
@@ -1611,11 +1964,18 @@ fn import_single_accessory_in_memory(
     for dim in &dims {
         if let Some(existing) = state.imported_accessories.iter_mut().find(|a| {
             !a.has_custom_image
+                && a.has_community_spec == has_community_spec
                 && acc_dim_str(a) == dim.as_str()
                 && a.slot == slot
                 && a.accessory_id == accessory_id
         }) {
             existing.name = display_name.clone();
+            if short_code.is_some() {
+                existing.short_code = short_code.clone();
+            }
+            if community_mode.is_some() {
+                existing.community_mode = community_mode.clone();
+            }
             if color.is_some() {
                 existing.color = color.clone();
             }
@@ -1625,7 +1985,7 @@ fn import_single_accessory_in_memory(
             if transform.is_some() {
                 existing.transform = transform.clone();
             }
-            existing.imported_at = now;
+            existing.imported_at = existing.imported_at.saturating_add(1).max(now);
             if primary_entry.is_none() {
                 primary_entry = Some(existing.clone());
             }
@@ -1637,6 +1997,9 @@ fn import_single_accessory_in_memory(
                 slot: slot.to_string(),
                 accessory_id: accessory_id.to_string(),
                 name: display_name.clone(),
+                short_code: short_code.clone(),
+                community_mode: community_mode.clone(),
+                has_community_spec,
                 color: color.clone(),
                 accent: accent.clone(),
                 transform: transform.clone(),
@@ -1656,7 +2019,35 @@ fn import_single_accessory_in_memory(
             state.active_accessories = empty_accessories();
         }
         if let Some(active) = state.active_accessories.as_object_mut() {
-            if slot == "headset" {
+            if has_community_spec {
+                // Clear built-in & customSlotMeta on this slot and equip communitySlotMeta
+                active.insert(slot.to_string(), serde_json::Value::Null);
+                if slot == "headTop" {
+                    active.remove("headTopColor");
+                    active.remove("headTopAccent");
+                } else if slot == "neck" {
+                    active.remove("neckColor");
+                    active.remove("neckAccent");
+                }
+                if let Some(meta) = active.get_mut("customSlotMeta").and_then(|v| v.as_object_mut()) {
+                    meta.remove(slot);
+                }
+                let mut c_entry = serde_json::json!({
+                    "id": accessory_id,
+                    "slot": slot,
+                    "name": display_name,
+                    "mode": community_mode.as_deref().unwrap_or("procedural_3d"),
+                });
+                if let Some(sc) = &short_code {
+                    c_entry["shortCode"] = serde_json::Value::String(sc.clone());
+                }
+                let cmap = active
+                    .entry("communitySlotMeta".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(cobj) = cmap.as_object_mut() {
+                    cobj.insert(slot.to_string(), c_entry);
+                }
+            } else if slot == "headset" {
                 active.insert("headset".to_string(), serde_json::Value::Bool(true));
             } else {
                 active.insert(
@@ -1686,9 +2077,30 @@ fn import_single_accessory_in_memory(
                         active.remove("neckAccent");
                     }
                 }
+                let remove_cmeta = if let Some(cmeta) =
+                    active.get_mut("communitySlotMeta").and_then(|v| v.as_object_mut())
+                {
+                    cmeta.remove(slot);
+                    cmeta.is_empty()
+                } else {
+                    false
+                };
+                if remove_cmeta {
+                    active.remove("communitySlotMeta");
+                }
             }
-            if let Some(meta) = active.get_mut("customSlotMeta").and_then(|v| v.as_object_mut()) {
-                meta.remove(slot);
+            if !has_community_spec {
+                let remove_meta = if let Some(meta) =
+                    active.get_mut("customSlotMeta").and_then(|v| v.as_object_mut())
+                {
+                    meta.remove(slot);
+                    meta.is_empty()
+                } else {
+                    false
+                };
+                if remove_meta {
+                    active.remove("customSlotMeta");
+                }
             }
             if let Some(tf) = &transform {
                 let tmap = active
@@ -1697,6 +2109,8 @@ fn import_single_accessory_in_memory(
                 if let Some(tobj) = tmap.as_object_mut() {
                     tobj.insert(slot.to_string(), tf.clone());
                 }
+            } else {
+                remove_slot_transform(active, slot);
             }
         }
     }
@@ -1721,7 +2135,14 @@ pub fn delete_imported_accessory_in_memory(
 
     // 1) Unequip from active_accessories if currently worn
     let slot = target.slot.as_str();
-    if target.has_custom_image {
+    if target.has_community_spec {
+        strip_community_accessory_from_loadout(
+            &mut state.active_accessories,
+            slot,
+            Some(&target.accessory_id),
+            false,
+        );
+    } else if target.has_custom_image {
         let is_active_owner = target.source_skin_id.is_some()
             && state.active_asset_skin_id.as_deref() == target.source_skin_id.as_deref();
         strip_custom_accessory_from_loadout(
@@ -1742,7 +2163,14 @@ pub fn delete_imported_accessory_in_memory(
         if skin_dim_str(skin) != removed_dim {
             continue;
         }
-        let changed = if target.has_custom_image {
+        let changed = if target.has_community_spec {
+            strip_community_accessory_from_loadout(
+                &mut skin.accessories,
+                slot,
+                Some(&target.accessory_id),
+                false,
+            )
+        } else if target.has_custom_image {
             let is_owner = target.source_skin_id.as_deref() == Some(skin.id.as_str());
             strip_custom_accessory_from_loadout(
                 &mut skin.accessories,
@@ -1755,7 +2183,7 @@ pub fn delete_imported_accessory_in_memory(
             strip_builtin_accessory_from_loadout(&mut skin.accessories, slot, &target.accessory_id)
         };
         if changed {
-            if target.has_custom_image {
+            if target.has_custom_image || target.has_community_spec {
                 skin.imported_at = skin.imported_at.saturating_add(1).max(now);
             }
             affected_skin_ids.push(skin.id.clone());
@@ -1769,7 +2197,14 @@ pub fn delete_imported_accessory_in_memory(
         if !key.starts_with(&dim_prefix) {
             continue;
         }
-        if target.has_custom_image {
+        if target.has_community_spec {
+            strip_community_accessory_from_loadout(
+                loadout,
+                slot,
+                Some(&target.accessory_id),
+                false,
+            );
+        } else if target.has_custom_image {
             let is_owner = target.source_skin_id.is_some()
                 && state.skin_asset_owners.get(key).map(|s| s.as_str())
                     == target.source_skin_id.as_deref();
@@ -1804,7 +2239,15 @@ pub fn delete_imported_accessory(state: &mut WardrobeState, acc_entry_id: &str) 
         return Ok(false);
     };
 
-    if removed.has_custom_image {
+    if removed.has_community_spec {
+        let still_referenced = state.imported_accessories.iter().any(|a| {
+            a.has_community_spec && a.accessory_id == removed.accessory_id
+        });
+        if !still_referenced {
+            delete_accessory_spec(&removed.accessory_id);
+        }
+        delete_thumbs_with_prefix(&format!("acc-3d-{}", cats::sanitize_cat_id(&removed.accessory_id)));
+    } else if removed.has_custom_image {
         delete_thumb(&format!("acc-custom-{}", removed.id));
         if let Some(src_id) = removed.source_skin_id.as_deref() {
             remove_custom_slot_from_skin_assets_file(src_id, &removed.slot);
@@ -2010,6 +2453,7 @@ mod tests {
             has_sprite_2d: false,
             has_procedural_3d: false,
             has_glb_3d: false,
+            pinned_first: false,
             imported_at: 1000,
         }
     }
@@ -2151,6 +2595,9 @@ mod tests {
             slot: "headTop".to_string(),
             accessory_id: "custom".to_string(),
             name: "自制皇冠".to_string(),
+            short_code: None,
+            community_mode: None,
+            has_community_spec: false,
             color: None,
             accent: None,
             transform: None,
@@ -2234,5 +2681,104 @@ mod tests {
         let mode_naiwa = apply_skin_loadout_in_memory(&mut state, "naiwa", "2d", false);
         assert_eq!(mode_naiwa.as_deref(), Some("3d"));
         assert_eq!(state.active_accessories["headTop"], "witch-hat");
+    }
+
+    #[test]
+    fn import_and_delete_community_procedural_accessory_persists_meta_and_cleans_slots() {
+        let mut state = WardrobeState::default();
+        // Pre-equip a built-in hat and face glasses
+        state.active_accessories = serde_json::json!({
+            "headTop": "witch-hat",
+            "face": "pixel-shades",
+            "neck": null,
+            "headset": false
+        });
+        let crown_payload = serde_json::json!({
+            "slot": "headTop",
+            "accessoryId": "community:acc-9kp5y2",
+            "shortCode": "KCA-9KP5Y2",
+            "name": "黄金大皇冠",
+            "dimensions": ["3d"],
+            "communitySpec": {
+                "slot": "headTop",
+                "mode": "procedural_3d",
+                "anim": "float",
+                "procedural3d": {
+                    "primitives": [
+                        { "shape": "torus", "pos": [0, 0, 0], "scale": [0.3, 0.3, 0.3], "color": "#f5c842" }
+                    ]
+                }
+            }
+        });
+        let res = import_single_accessory_in_memory(&mut state, crown_payload, true)
+            .expect("community accessory import should succeed");
+        assert!(res.accessory.has_community_spec);
+        assert_eq!(res.accessory.short_code.as_deref(), Some("KCA-9KP5Y2"));
+        assert_eq!(res.accessory.community_mode.as_deref(), Some("procedural_3d"));
+        // Built-in headTop must be cleared, face must stay intact, communitySlotMeta.headTop set
+        assert!(state.active_accessories["headTop"].is_null());
+        assert_eq!(state.active_accessories["face"], "pixel-shades");
+        assert_eq!(
+            state.active_accessories["communitySlotMeta"]["headTop"]["id"],
+            "community:acc-9kp5y2"
+        );
+        assert!(loadout_has_community_slot_meta(&state.active_accessories));
+        assert!(loadout_has_any_accessory(&state.active_accessories));
+
+        // Persist to black cat & verify reconcile keeps valid communitySlotMeta
+        sync_adjusted_accessories(&mut state, "black", "3d", true);
+        let changed = reconcile_dangling_accessories(&mut state);
+        assert!(changed.is_empty());
+        assert_eq!(
+            state.active_accessories["communitySlotMeta"]["headTop"]["id"],
+            "community:acc-9kp5y2"
+        );
+
+        // strip_heavy_accessory_fields must strip communitySlotAccessories while keeping communitySlotMeta
+        let heavy = serde_json::json!({
+            "headTop": null,
+            "face": null,
+            "neck": null,
+            "headset": false,
+            "communitySlotMeta": state.active_accessories["communitySlotMeta"],
+            "communitySlotAccessories": {
+                "headTop": {
+                    "id": "community:acc-9kp5y2",
+                    "name": "黄金大皇冠",
+                    "spec": { "slot": "headTop", "mode": "procedural_3d", "procedural3d": { "primitives": [] } }
+                }
+            }
+        });
+        let stripped = strip_heavy_accessory_fields(&heavy);
+        assert!(stripped.get("communitySlotAccessories").is_none());
+        assert_eq!(
+            stripped["communitySlotMeta"]["headTop"]["id"],
+            "community:acc-9kp5y2"
+        );
+
+        // Deleting the imported accessory cleans active_accessories AND saved skin_accessories
+        let entry_id = res.accessory.id.clone();
+        let removed = delete_imported_accessory_in_memory(&mut state, &entry_id);
+        assert!(removed.is_some());
+        assert!(!loadout_has_community_slot_meta(&state.active_accessories));
+        assert!(!state.skin_accessories.contains_key("3d:black"));
+    }
+
+    #[test]
+    fn pinned_first_roundtrips_and_defaults_false_for_legacy_entries() {
+        let mut pinned = make_test_skin("vip-chibi-2d", "2d", empty_accessories());
+        pinned.pinned_first = true;
+        pinned.has_sprite_2d = true;
+        let json = serde_json::to_string(&pinned).expect("serialize pinned skin");
+        assert!(json.contains("\"pinnedFirst\":true"));
+        let parsed: WardrobeImportedSkin = serde_json::from_str(&json).expect("deserialize pinned skin");
+        assert!(parsed.pinned_first);
+        assert!(parsed.has_sprite_2d);
+
+        // Legacy entries without pinnedFirst must default cleanly to false
+        let legacy_json = json.replace(",\"pinnedFirst\":true", "");
+        let parsed_legacy: WardrobeImportedSkin =
+            serde_json::from_str(&legacy_json).expect("deserialize legacy skin");
+        assert!(!parsed_legacy.pinned_first);
     }
 }

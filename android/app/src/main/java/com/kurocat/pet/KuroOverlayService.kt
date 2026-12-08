@@ -518,6 +518,19 @@ class KuroOverlayService : Service(), KuroPetListener {
                 }
 
                 @JavascriptInterface
+                fun getFishingStateJson(): String =
+                    KuroPrefs.fishingStateToJson(
+                        KuroPrefs.getFishingState(this@KuroOverlayService),
+                        forceInactive = !overlayFishingActive
+                    ).toString()
+
+                @JavascriptInterface
+                fun getKnittingStateJson(): String =
+                    KuroPrefs.knittingStateToJson(
+                        KuroPrefs.getKnittingState(this@KuroOverlayService)
+                    ).toString()
+
+                @JavascriptInterface
                 fun onFishingStateChanged(json: String) {
                     post {
                         val st = KuroPrefs.mergeFishingStateFromJson(this@KuroOverlayService, json)

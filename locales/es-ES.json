@@ -291,7 +291,8 @@
     "inline_acc_empty": "Importa sombreros, gafas y lazos desde el estudio",
     "inline_noncat_gear_note": "Los accesorios de gato no aplican a este personaje",
     "section_gear_acc": "Accesorios",
-    "section_display_size": "Pantalla y tamaño"
+    "section_display_size": "Pantalla y tamaño",
+    "update_changelog_title": "Ver novedades de v{ver}"
   },
   "privacy": {
     "keys_hidden": "🔒 Contraseña · teclas ocultas",
@@ -327,7 +328,11 @@
     "treat_hint_track": "Mantén clic en su boca para exprimir · Clic der./Esc salir",
     "treat_hint_licking": "Lamiendo feliz {pct}% 😋",
     "treat_hint_impatient": "💢 ¡Exprime ya! Mantén clic izquierdo",
-    "treat_hint_afterglow": "✨ ¡Se lo acabó todo! Qué feliz 💛"
+    "treat_hint_afterglow": "✨ ¡Se lo acabó todo! Qué feliz 💛",
+    "btn_changelog": "Novedades ↗",
+    "changelog_title": "Ver notas de la versión",
+    "btn_details": "Detalles",
+    "btn_details_collapse": "Ocultar"
   },
   "tray": {
     "tooltip": "KuroCat",
@@ -511,5 +516,8 @@
   "knitting": {
     "unlock_bubble": "¡Mientras descansabas, tejí un gorro navideño yo mismo!",
     "close_title": "Cerrar"
+  },
+  "agent": {
+    "cache_hit": "caché"
   }
 }

@@ -696,6 +696,19 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
                     }
 
                     @JavascriptInterface
+                    fun getFishingStateJson(): String =
+                        KuroPrefs.fishingStateToJson(
+                            KuroPrefs.getFishingState(this@MainActivity),
+                            forceInactive = !previewFishingActive
+                        ).toString()
+
+                    @JavascriptInterface
+                    fun getKnittingStateJson(): String =
+                        KuroPrefs.knittingStateToJson(
+                            KuroPrefs.getKnittingState(this@MainActivity)
+                        ).toString()
+
+                    @JavascriptInterface
                     fun onFishingStateChanged(json: String) {
                         runOnUiThread {
                             val st = KuroPrefs.mergeFishingStateFromJson(this@MainActivity, json)

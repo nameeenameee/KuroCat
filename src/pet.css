@@ -16,13 +16,17 @@ body {
 }
 
 html.win7-ulw-mode .update-toast,
+html.win7-ulw-mode .agent-bubble,
 html.win7-ulw-mode .santa-hat-bubble,
 html.win7-ulw-mode .tail-picker-bar,
-html.win7-ulw-mode .treat-hud-pill {
+html.win7-ulw-mode .treat-hud-pill,
+html.win7-ulw-mode .kc-fish-topbar-inner,
+html.win7-ulw-mode .kc-crown-choice-inner {
   background: #14161c;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   box-shadow: none;
+  animation: none;
 }
 
 .pet-stage {
@@ -395,8 +399,9 @@ html.win7-ulw-mode .treat-hud-pill {
   left: 50%;
   transform: translateX(-50%);
   display: inline-flex;
-  align-items: center;
-  gap: 7px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
   max-width: calc(100vw - 20px);
   padding: 6px 8px 6px 11px;
   border-radius: 999px;
@@ -410,6 +415,95 @@ html.win7-ulw-mode .treat-hud-pill {
   line-height: 1.2;
   z-index: 9998;
   animation: toastPop 0.2s ease-out;
+}
+
+.update-toast.has-notes {
+  border-radius: 14px;
+  padding: 8px 10px;
+  width: max-content;
+  max-width: min(332px, calc(100vw - 16px));
+}
+
+.update-toast-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.update-toast.has-notes .update-toast-head {
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+.update-toast.has-notes .update-toast-text {
+  flex: 1 1 auto;
+}
+
+.update-toast-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.update-toast-drawer.hidden {
+  display: none;
+}
+
+.update-toast-notes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2.5px;
+  max-height: 156px;
+  overflow-y: auto;
+  font-size: 11px;
+  line-height: 1.36;
+  color: #d3d8e2;
+  font-weight: 400;
+}
+
+.update-toast-drawer-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+.update-toast-link {
+  border: none;
+  background: transparent;
+  color: #c8f538;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 2px;
+  cursor: pointer;
+  opacity: 0.9;
+  transition: opacity 0.12s ease;
+}
+
+.update-toast-link:hover {
+  opacity: 1;
+  text-decoration: underline;
+}
+
+.update-toast-notes li {
+  position: relative;
+  padding-left: 10px;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.update-toast-notes li::before {
+  content: '•';
+  position: absolute;
+  left: 0;
+  top: 0;
+  color: #c8f538;
+  font-weight: 700;
 }
 
 .update-toast.hidden {
@@ -484,9 +578,17 @@ html.win7-ulw-mode .treat-hud-pill {
     max-width: calc(100vw - 8px);
     padding: 4px 6px 4px 8px;
     border-radius: 14px;
+    font-size: 10px;
+  }
+
+  .update-toast-head {
     flex-wrap: wrap;
     justify-content: center;
-    font-size: 10px;
+    gap: 4px;
+  }
+
+  .update-toast-drawer {
+    max-width: 100%;
   }
 
   .update-toast-text {
@@ -612,6 +714,39 @@ html.win7-ulw-mode .treat-hud-pill {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.agent-bubble[data-has-meta='1'] {
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  border-radius: 14px;
+  padding: 5px 11px;
+}
+
+.agent-bubble-stack[data-peek='left'] .agent-bubble[data-has-meta='1'] {
+  align-items: flex-start;
+}
+
+.agent-bubble-stack[data-peek='right'] .agent-bubble[data-has-meta='1'] {
+  align-items: flex-end;
+}
+
+.agent-bubble-meta {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  opacity: 0.84;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-bubble-meta.hidden {
+  display: none;
 }
 
 /* Issue #150 (Plan A): desktop windows narrower than 280px auto-expand a temporary transparent

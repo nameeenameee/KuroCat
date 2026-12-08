@@ -133,18 +133,29 @@ fn build_breed_submenu(
     hide_naiwa: bool,
 ) -> tauri::Result<(Submenu<Wry>, Vec<(String, CheckMenuItem<Wry>)>)> {
     let cats = all_cats();
+    let pinned_first_ids: std::collections::HashSet<String> = crate::wardrobe::load_wardrobe_state()
+        .imported_skins
+        .into_iter()
+        .filter(|s| s.pinned_first)
+        .map(|s| s.id)
+        .collect();
+    let mut pinned: Vec<CatSkinConfig> = Vec::new();
     let mut builtins: Vec<CatSkinConfig> = Vec::new();
     let mut customs: Vec<CatSkinConfig> = Vec::new();
     for cat in cats {
         if hide_naiwa && cat.id == "naiwa" {
             continue;
         }
-        if cat.builtin {
+        if pinned_first_ids.contains(&cat.id) {
+            pinned.push(cat);
+        } else if cat.builtin {
             builtins.push(cat);
         } else {
             customs.push(cat);
         }
     }
+    pinned.extend(builtins);
+    let builtins = pinned;
 
     let mut handles: Vec<(String, CheckMenuItem<Wry>)> = Vec::new();
     let mut builtin_items: Vec<CheckMenuItem<Wry>> = Vec::with_capacity(builtins.len());

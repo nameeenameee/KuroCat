@@ -69,6 +69,10 @@ export interface Character3DFrameState {
   knitPhase: number;
   knitGlanceAmt: number;
 
+  /** Continuous AI-companion "Thinking (思考中)" pose weight [0, 1] and phase-accumulated pondering clock. */
+  thinkAmt?: number;
+  thinkPhase?: number;
+
   renderStyle: '2d' | '3d';
   skin: CatSkinConfig;
 }

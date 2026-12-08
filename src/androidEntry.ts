@@ -8,7 +8,9 @@ import {
   consumeFishingTreatOnSnapshot,
   hasFishingTreatStock,
   loadFishingSnapshot,
+  mergeFishingSnapshots,
   normalizeFishingRuleMode,
+  normalizeFishingSnapshot,
   recordTypingKeyOnSnapshot,
   saveFishingSnapshot,
   type DesktopFishingCallbacks,
@@ -164,11 +166,13 @@ let fishingPendingStart = false;
 let fishingPersistTimer: number | null = null;
 let suppressFishingHostSync = false;
 let initialFishingSyncedFromHost = false;
+let fishingHydrated = false;
 
 // ---- Rest-Time 1.5h Santa Hat Knitting & One-Time Red-Heart Unlock Bubble ----
 let knittingState: KnittingPersistedState = loadKnittingPersisted();
 let lastKnittingHostSyncMs = 0;
 let initialKnittingSyncedFromHost = false;
+let knittingHydrated = false;
 
 function shouldUseGamepadNow(): boolean {
   if (isNonCatBreedId(currentSkin.id)) return false;
@@ -214,8 +218,10 @@ interface KuroAndroidHostBridge {
   onTreatEnded?: () => void;
   onTreatEndedWithSession?: (sessionId: number) => void;
   onTreatSyncActive?: (active: boolean, sessionId: number) => void;
+  getFishingStateJson?: () => string;
   onFishingStateChanged?: (json: string) => void;
   onFishingDragRequested?: () => void;
+  getKnittingStateJson?: () => string;
   onKnittingStateChanged?: (json: string) => void;
   onSantaBubbleVisible?: (visible: boolean) => void;
   onMemoryTrimHint?: () => void;
@@ -223,6 +229,80 @@ interface KuroAndroidHostBridge {
 
 function getAndroidHost(): KuroAndroidHostBridge | undefined {
   return (window as unknown as { KuroAndroidHost?: KuroAndroidHostBridge }).KuroAndroidHost;
+}
+
+function hasStrictFishingProgressGain(
+  merged: FishingSnapshot,
+  baseline: FishingSnapshot,
+): boolean {
+  return (
+    merged.caughtCount > baseline.caughtCount ||
+    merged.perfectCount > baseline.perfectCount ||
+    merged.typingTotalKeys > baseline.typingTotalKeys ||
+    (merged.crownUnlocked && !baseline.crownUnlocked) ||
+    (merged.goldRodUnlocked && !baseline.goldRodUnlocked) ||
+    merged.dexCounts.drumstick > baseline.dexCounts.drumstick ||
+    merged.dexCounts.salmon > baseline.dexCounts.salmon ||
+    merged.dexCounts.lobster > baseline.dexCounts.lobster ||
+    merged.dexCounts.crown > baseline.dexCounts.crown
+  );
+}
+
+function hasStrictKnittingProgressGain(
+  merged: KnittingPersistedState,
+  baseline: KnittingPersistedState,
+): boolean {
+  return (
+    merged.totalSeconds > baseline.totalSeconds + 0.01 ||
+    merged.sessionsCount > baseline.sessionsCount ||
+    (merged.santaHatUnlocked && !baseline.santaHatUnlocked) ||
+    (merged.santaHatBubbleDismissed && !baseline.santaHatBubbleDismissed)
+  );
+}
+
+function hydrateProgressFromHostSync(): void {
+  const host = getAndroidHost();
+  if (!host) {
+    fishingHydrated = true;
+    knittingHydrated = true;
+    return;
+  }
+  if (typeof host.getFishingStateJson === 'function') {
+    try {
+      const rawFishing = host.getFishingStateJson();
+      if (rawFishing) {
+        const parsed = JSON.parse(rawFishing) as Partial<FishingSnapshot>;
+        const hostNorm = normalizeFishingSnapshot(parsed);
+        const merged = mergeFishingSnapshots(fishingSnapshot, hostNorm);
+        merged.active = false;
+        fishingSnapshot = merged;
+        fishingHydrated = true;
+        saveFishingSnapshot(fishingSnapshot);
+        if (hasStrictFishingProgressGain(fishingSnapshot, hostNorm)) {
+          notifyHostFishingState(fishingSnapshot);
+        }
+      }
+    } catch {
+      // Fall back to setSettings() host hydration
+    }
+  }
+  if (typeof host.getKnittingStateJson === 'function') {
+    try {
+      const rawKnitting = host.getKnittingStateJson();
+      if (rawKnitting) {
+        const parsed = JSON.parse(rawKnitting) as Partial<KnittingPersistedState>;
+        const hostNorm = normalizeKnittingPersisted(parsed);
+        knittingState = mergeKnittingPersisted(knittingState, hostNorm);
+        knittingHydrated = true;
+        saveKnittingPersisted(knittingState);
+        if (hasStrictKnittingProgressGain(knittingState, hostNorm)) {
+          notifyHostKnittingState(knittingState);
+        }
+      }
+    } catch {
+      // Fall back to setSettings() host hydration
+    }
+  }
 }
 
 function notifyHostMemoryTrimHint(): void {
@@ -273,6 +353,7 @@ function notifyHostFishingState(snap: FishingSnapshot): void {
 }
 
 function syncFishingSnapshotToHost(immediate = false): void {
+  if (getAndroidHost() && !fishingHydrated) return;
   const payload = cloneFishingSnapshot(fishingSnapshot);
   if (immediate) {
     if (fishingPersistTimer !== null) {
@@ -313,6 +394,7 @@ function notifyHostKnittingState(state: KnittingPersistedState): void {
 }
 
 function syncKnittingStateToHost(force = false): void {
+  if (getAndroidHost() && !knittingHydrated) return;
   const now = performance.now();
   if (!force && now - lastKnittingHostSyncMs < 15_000) return;
   lastKnittingHostSyncMs = now;
@@ -378,6 +460,7 @@ function mergeExternalKnittingState(raw: Partial<KnittingPersistedState> | null 
   const prevWear = knittingState.wearSantaHat;
   const prevUnlocked = knittingState.santaHatUnlocked;
   knittingState = next;
+  knittingHydrated = true;
   saveKnittingPersisted(next);
   if (next.wearSantaHat && next.santaHatUnlocked && fishingSnapshot.wearCrown) {
     fishingSnapshot.wearCrown = false;
@@ -403,34 +486,38 @@ if (btnSantaHatBubbleCloseEl) {
 function mergeExternalFishingSnapshot(raw: Partial<FishingSnapshot> | null | undefined): void {
   if (!raw || typeof raw !== 'object') return;
   const keepActive = Boolean(fishingController?.isActive() || fishingSnapshot.active);
-  const nextRuleMode = normalizeFishingRuleMode(raw.ruleMode ?? fishingSnapshot.ruleMode);
-  const merged = cloneFishingSnapshot({
-    ...fishingSnapshot,
-    ...raw,
-    active: keepActive,
-    ruleMode: nextRuleMode,
-    typingCountEnabled: nextRuleMode === 'focus',
-    ingredients: {
-      chicken: raw.ingredients?.chicken ?? fishingSnapshot.ingredients.chicken,
-      salmon: raw.ingredients?.salmon ?? fishingSnapshot.ingredients.salmon,
-      lobster: raw.ingredients?.lobster ?? fishingSnapshot.ingredients.lobster,
-    },
-    treatBag: {
-      chicken: raw.treatBag?.chicken ?? fishingSnapshot.treatBag.chicken,
-      salmon: raw.treatBag?.salmon ?? fishingSnapshot.treatBag.salmon,
-      lobster: raw.treatBag?.lobster ?? fishingSnapshot.treatBag.lobster,
-    },
-    dexCounts: {
-      drumstick: raw.dexCounts?.drumstick ?? fishingSnapshot.dexCounts.drumstick,
-      salmon: raw.dexCounts?.salmon ?? fishingSnapshot.dexCounts.salmon,
-      lobster: raw.dexCounts?.lobster ?? fishingSnapshot.dexCounts.lobster,
-      crown: raw.dexCounts?.crown ?? fishingSnapshot.dexCounts.crown,
-    },
-  });
+  const hasFullProgressFields =
+    'dexCounts' in raw ||
+    'caughtCount' in raw ||
+    'crownUnlocked' in raw ||
+    'goldRodUnlocked' in raw ||
+    'treatBag' in raw ||
+    'typingTotalKeys' in raw;
+  const incoming = hasFullProgressFields
+    ? normalizeFishingSnapshot(raw)
+    : normalizeFishingSnapshot({
+        ...fishingSnapshot,
+        ...raw,
+        ingredients: {
+          ...fishingSnapshot.ingredients,
+          ...(raw.ingredients || {}),
+        },
+        treatBag: {
+          ...fishingSnapshot.treatBag,
+          ...(raw.treatBag || {}),
+        },
+        dexCounts: {
+          ...fishingSnapshot.dexCounts,
+          ...(raw.dexCounts || {}),
+        },
+      });
+  const merged = mergeFishingSnapshots(fishingSnapshot, incoming);
+  merged.active = keepActive;
   fishingSnapshot = merged;
+  fishingHydrated = true;
   saveFishingSnapshot(fishingSnapshot);
   if (
-    initialKnittingSyncedFromHost &&
+    knittingHydrated &&
     fishingSnapshot.crownUnlocked &&
     fishingSnapshot.wearCrown &&
     knittingState.wearSantaHat
@@ -442,6 +529,8 @@ function mergeExternalFishingSnapshot(raw: Partial<FishingSnapshot> | null | und
   applyCrownVisibilityToEngines();
   fishingController?.applySnapshotFromStore(fishingSnapshot);
 }
+
+hydrateProgressFromHostSync();
 
 function onAndroidTreatFinished(flavor?: string): void {
   consumeFishingTreatOnSnapshot(fishingSnapshot, flavor ?? currentTreatFlavor);
@@ -487,7 +576,9 @@ function handleTreatUpdate(source: '2d' | '3d', st: TreatStatusSnapshot): void {
 function buildFishingCallbacks(): DesktopFishingCallbacks {
   return {
     onSnapshotChange(nextSnap) {
-      fishingSnapshot = cloneFishingSnapshot(nextSnap);
+      const merged = mergeFishingSnapshots(fishingSnapshot, nextSnap);
+      merged.active = Boolean(nextSnap.active);
+      fishingSnapshot = merged;
       if (!suppressFishingHostSync) {
         syncFishingSnapshotToHost(true);
       }
@@ -1012,17 +1103,10 @@ function activateRenderEngine(prevSkinForHandover?: typeof currentSkin): void {
               };
               engine3d.setKnittingState(knittingState);
               engine3d.onKnittingChange = (snap, reason) => {
-                knittingState = {
-                  enabled: snap.enabled,
-                  totalSeconds: snap.totalSeconds,
-                  santaHatUnlocked: snap.santaHatUnlocked,
-                  wearSantaHat: snap.wearSantaHat,
-                  santaHatBubbleDismissed: snap.santaHatBubbleDismissed,
-                  sessionsCount: snap.sessionsCount,
-                };
+                knittingState = mergeKnittingPersisted(knittingState, snap);
                 syncKnittingStateToHost(reason !== 'progress');
                 if (reason === 'unlocked' || reason === 'hat') {
-                  if (snap.wearSantaHat && fishingSnapshot.wearCrown) {
+                  if (knittingState.wearSantaHat && fishingSnapshot.wearCrown) {
                     fishingSnapshot.wearCrown = false;
                     applyCrownVisibilityToEngines();
                     fishingController?.applySnapshotFromStore(fishingSnapshot);
@@ -1190,6 +1274,7 @@ onLocaleLoaded(() => {
   engine?.syncPrivacyLabel();
   syncSantaHatBubbleUI();
   if (fishingController?.isActive()) {
+    fishingController.refreshLocale?.();
     fishingController.applySnapshotFromStore(fishingSnapshot);
   }
 });
@@ -1222,7 +1307,11 @@ function applySettings(payload: AndroidSettingsPayload): void {
     typeof payload.fishingState === 'object'
   ) {
     initialFishingSyncedFromHost = true;
+    const hostBaseline = normalizeFishingSnapshot(payload.fishingState);
     mergeExternalFishingSnapshot(payload.fishingState);
+    if (hasStrictFishingProgressGain(fishingSnapshot, hostBaseline)) {
+      notifyHostFishingState(fishingSnapshot);
+    }
   }
   if (
     !initialKnittingSyncedFromHost &&
@@ -1230,7 +1319,11 @@ function applySettings(payload: AndroidSettingsPayload): void {
     typeof payload.knittingState === 'object'
   ) {
     initialKnittingSyncedFromHost = true;
+    const hostBaseline = normalizeKnittingPersisted(payload.knittingState);
     mergeExternalKnittingState(payload.knittingState);
+    if (hasStrictKnittingProgressGain(knittingState, hostBaseline)) {
+      notifyHostKnittingState(knittingState);
+    }
   }
   syncSantaHatBubbleUI();
 
@@ -1441,6 +1534,7 @@ const bridge = {
     engine?.syncPrivacyLabel();
     syncSantaHatBubbleUI();
     if (fishingController?.isActive()) {
+      fishingController.refreshLocale?.();
       fishingController.applySnapshotFromStore(fishingSnapshot);
     }
   },

@@ -291,7 +291,8 @@
     "inline_acc_empty": "Импортируйте шляпы, очки и банты из студии",
     "inline_noncat_gear_note": "Кошачьи аксессуары недоступны для этого персонажа",
     "section_gear_acc": "Украшения",
-    "section_display_size": "Экран и размер"
+    "section_display_size": "Экран и размер",
+    "update_changelog_title": "Список изменений v{ver}"
   },
   "privacy": {
     "keys_hidden": "🔒 Ввод пароля · клавиши скрыты",
@@ -327,7 +328,11 @@
     "treat_hint_track": "Зажмите ЛКМ у мордочки · ПКМ/Esc — убрать",
     "treat_hint_licking": "С удовольствием слизывает {pct}% 😋",
     "treat_hint_impatient": "💢 Выдавливай! Зажми ЛКМ",
-    "treat_hint_afterglow": "✨ Всё съедено! Полный восторг 💛"
+    "treat_hint_afterglow": "✨ Всё съедено! Полный восторг 💛",
+    "btn_changelog": "Что нового ↗",
+    "changelog_title": "Открыть полный список изменений",
+    "btn_details": "Детали",
+    "btn_details_collapse": "Свернуть"
   },
   "tray": {
     "tooltip": "KuroCat",
@@ -511,5 +516,8 @@
   "knitting": {
     "unlock_bubble": "Пока ты отдыхал, я сам связал новогоднюю шапку!",
     "close_title": "Закрыть"
+  },
+  "agent": {
+    "cache_hit": "кэш"
   }
 }

@@ -222,7 +222,8 @@ const DEV_TEST_CASTS_GRANT_KEY = 'kurocat_dev_fishing_casts_1000_v1';
 
 export function cloneFishingSnapshot(snap: FishingSnapshot): FishingSnapshot {
   const ruleMode = normalizeFishingRuleMode(snap.ruleMode, snap.typingCountEnabled);
-  const crownUnlocked = Boolean(snap.crownUnlocked);
+  const dexCounts = { ...snap.dexCounts };
+  const crownUnlocked = Boolean(snap.crownUnlocked || (dexCounts.crown ?? 0) > 0);
   const goldRodUnlocked = Boolean(snap.goldRodUnlocked || crownUnlocked);
   return {
     ...snap,
@@ -237,70 +238,180 @@ export function cloneFishingSnapshot(snap: FishingSnapshot): FishingSnapshot {
     useGoldRod: goldRodUnlocked ? (typeof snap.useGoldRod === 'boolean' ? snap.useGoldRod : true) : false,
     ingredients: { ...snap.ingredients },
     treatBag: { ...snap.treatBag },
-    dexCounts: { ...snap.dexCounts },
+    dexCounts,
+  };
+}
+
+function hasFishingProgress(snap: FishingSnapshot): boolean {
+  return (
+    snap.caughtCount > 0 ||
+    snap.perfectCount > 0 ||
+    snap.typingTotalKeys > 0 ||
+    snap.typingProgress > 0 ||
+    snap.crownUnlocked ||
+    snap.goldRodUnlocked ||
+    snap.dexCounts.drumstick > 0 ||
+    snap.dexCounts.salmon > 0 ||
+    snap.dexCounts.lobster > 0 ||
+    snap.dexCounts.crown > 0
+  );
+}
+
+/**
+ * Normalizes an arbitrary persisted fishing payload (from `localStorage` or Rust
+ * `get_fishing_state`) into a clean `FishingSnapshot` with monotonic invariants enforced
+ * (e.g. `dexCounts.crown > 0` guarantees `crownUnlocked = true` and `goldRodUnlocked = true`).
+ */
+export function normalizeFishingSnapshot(raw: unknown): FishingSnapshot {
+  const base = cloneFishingSnapshot(DEFAULT_FISHING_SNAPSHOT);
+  if (raw && typeof raw === 'object') {
+    const p = raw as Partial<FishingSnapshot>;
+    if (p.playMode === 'companion' || p.playMode === 'manual') base.playMode = p.playMode;
+    base.ruleMode = normalizeFishingRuleMode(p.ruleMode, p.typingCountEnabled);
+    base.reelMode = 'bar';
+    base.sceneId = normalizeFishingSceneId(p.sceneId);
+    base.typingCountEnabled = base.ruleMode === 'focus';
+    base.keysPerCast = KEYS_PER_FISHING_CAST;
+    if (typeof p.typingProgress === 'number' && Number.isFinite(p.typingProgress)) {
+      base.typingProgress = Math.max(0, Math.min(KEYS_PER_FISHING_CAST - 1, Math.floor(p.typingProgress)));
+    }
+    if (typeof p.typingTotalKeys === 'number' && Number.isFinite(p.typingTotalKeys)) {
+      base.typingTotalKeys = Math.max(0, Math.floor(p.typingTotalKeys));
+    }
+    if (typeof p.fishingCasts === 'number' && Number.isFinite(p.fishingCasts)) {
+      base.fishingCasts = Math.max(0, Math.floor(p.fishingCasts));
+    }
+    if (typeof p.caughtCount === 'number' && Number.isFinite(p.caughtCount)) {
+      base.caughtCount = Math.max(0, Math.floor(p.caughtCount));
+    }
+    if (typeof p.perfectCount === 'number' && Number.isFinite(p.perfectCount)) {
+      base.perfectCount = Math.max(0, Math.floor(p.perfectCount));
+    }
+    if (typeof p.luckyCastsLeft === 'number' && Number.isFinite(p.luckyCastsLeft)) {
+      base.luckyCastsLeft = Math.max(0, Math.floor(p.luckyCastsLeft));
+    }
+    if (p.treatBag && typeof p.treatBag === 'object') {
+      for (const flv of ['chicken', 'salmon', 'lobster'] as const) {
+        const v = (p.treatBag as Partial<Record<FishingTreatFlavor, unknown>>)[flv];
+        if (typeof v === 'number' && Number.isFinite(v)) base.treatBag[flv] = Math.max(0, Math.floor(v));
+      }
+    }
+    // Auto-convert any legacy saved ingredients directly into ready-to-feed treats
+    if (p.ingredients && typeof p.ingredients === 'object') {
+      for (const flv of ['chicken', 'salmon', 'lobster'] as const) {
+        const v = (p.ingredients as Partial<Record<FishingTreatFlavor, unknown>>)[flv];
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+          base.treatBag[flv] += Math.floor(v);
+        }
+        base.ingredients[flv] = 0;
+      }
+    }
+    if (p.dexCounts && typeof p.dexCounts === 'object') {
+      for (const id of ['drumstick', 'salmon', 'lobster', 'crown'] as const) {
+        const v = (p.dexCounts as Partial<Record<FishingCatchId, unknown>>)[id];
+        if (typeof v === 'number' && Number.isFinite(v)) base.dexCounts[id] = Math.max(0, Math.floor(v));
+      }
+    }
+    const inferredCrown = base.dexCounts.crown > 0;
+    const explicitCrown = Boolean(p.crownUnlocked);
+    const explicitGoldRod = Boolean(p.goldRodUnlocked || explicitCrown);
+    base.crownUnlocked = explicitCrown || inferredCrown;
+    if (typeof p.wearCrown === 'boolean') base.wearCrown = base.crownUnlocked && p.wearCrown;
+    base.goldRodUnlocked = explicitGoldRod || base.crownUnlocked;
+    base.useGoldRod = base.goldRodUnlocked
+      ? typeof p.useGoldRod === 'boolean' && (explicitGoldRod || p.useGoldRod)
+        ? p.useGoldRod
+        : true
+      : false;
+  }
+  base.active = false;
+  return base;
+}
+
+/**
+ * Monotonically merges two fishing snapshots (`a` = existing/base, `b` = incoming/newer):
+ * - Sticky unlocks (`crownUnlocked`, `goldRodUnlocked`, also inferred when `dexCounts.crown > 0`)
+ * - Monotonic counters (`caughtCount`, `perfectCount`, `typingTotalKeys`, `dexCounts[*]`)
+ * - Authoritative user state (`treatBag`, `wearCrown`, `useGoldRod`, `ruleMode`, `playMode`,
+ *   `fishingCasts`, `typingProgress`, `luckyCastsLeft`) taken from `b`, UNLESS `b` is an
+ *   unhydrated zero-progress default while `a` already has real progress.
+ */
+export function mergeFishingSnapshots(
+  a: FishingSnapshot,
+  b: FishingSnapshot,
+): FishingSnapshot {
+  const existing = normalizeFishingSnapshot(a);
+  const incoming = normalizeFishingSnapshot(b);
+  const existingHasProgress = hasFishingProgress(existing);
+  const incomingHasProgress = hasFishingProgress(incoming);
+  const preferExistingMutable = existingHasProgress && !incomingHasProgress;
+  const auth = preferExistingMutable ? existing : incoming;
+
+  const dexCounts: Record<FishingCatchId, number> = {
+    drumstick: Math.max(existing.dexCounts.drumstick, incoming.dexCounts.drumstick),
+    salmon: Math.max(existing.dexCounts.salmon, incoming.dexCounts.salmon),
+    lobster: Math.max(existing.dexCounts.lobster, incoming.dexCounts.lobster),
+    crown: Math.max(existing.dexCounts.crown, incoming.dexCounts.crown),
+  };
+
+  const crownUnlocked = Boolean(
+    existing.crownUnlocked || incoming.crownUnlocked || dexCounts.crown > 0,
+  );
+  const goldRodUnlocked = Boolean(
+    existing.goldRodUnlocked || incoming.goldRodUnlocked || crownUnlocked,
+  );
+
+  const wearCrown = crownUnlocked
+    ? auth.crownUnlocked
+      ? auth.wearCrown
+      : existing.crownUnlocked
+        ? existing.wearCrown
+        : incoming.crownUnlocked
+          ? incoming.wearCrown
+          : false
+    : false;
+
+  const useGoldRod = goldRodUnlocked
+    ? auth.goldRodUnlocked
+      ? auth.useGoldRod
+      : existing.goldRodUnlocked
+        ? existing.useGoldRod
+        : incoming.goldRodUnlocked
+          ? incoming.useGoldRod
+          : true
+    : false;
+
+  const ruleMode = auth.ruleMode;
+  return {
+    active: Boolean(a.active || b.active),
+    ruleMode,
+    playMode: auth.playMode,
+    reelMode: 'bar',
+    sceneId: normalizeFishingSceneId(auth.sceneId),
+    typingCountEnabled: ruleMode === 'focus',
+    keysPerCast: KEYS_PER_FISHING_CAST,
+    typingProgress: auth.typingProgress,
+    typingTotalKeys: Math.max(existing.typingTotalKeys, incoming.typingTotalKeys),
+    fishingCasts: auth.fishingCasts,
+    caughtCount: Math.max(existing.caughtCount, incoming.caughtCount),
+    perfectCount: Math.max(existing.perfectCount, incoming.perfectCount),
+    luckyCastsLeft: auth.luckyCastsLeft,
+    ingredients: { chicken: 0, salmon: 0, lobster: 0 },
+    treatBag: { ...auth.treatBag },
+    crownUnlocked,
+    wearCrown,
+    goldRodUnlocked,
+    useGoldRod,
+    dexCounts,
   };
 }
 
 export function loadFishingSnapshot(): FishingSnapshot {
-  const base = cloneFishingSnapshot(DEFAULT_FISHING_SNAPSHOT);
+  let base = cloneFishingSnapshot(DEFAULT_FISHING_SNAPSHOT);
   try {
     const raw = window.localStorage.getItem(FISHING_STORAGE_KEY);
     if (raw) {
-      const p = JSON.parse(raw) as Partial<FishingSnapshot>;
-      if (p.playMode === 'companion' || p.playMode === 'manual') base.playMode = p.playMode;
-      base.ruleMode = normalizeFishingRuleMode(p.ruleMode, p.typingCountEnabled);
-      base.reelMode = 'bar';
-      base.sceneId = normalizeFishingSceneId(p.sceneId);
-      base.typingCountEnabled = base.ruleMode === 'focus';
-      base.keysPerCast = KEYS_PER_FISHING_CAST;
-      if (typeof p.typingProgress === 'number' && Number.isFinite(p.typingProgress)) {
-        base.typingProgress = Math.max(0, Math.min(KEYS_PER_FISHING_CAST - 1, Math.floor(p.typingProgress)));
-      }
-      if (typeof p.typingTotalKeys === 'number' && Number.isFinite(p.typingTotalKeys)) {
-        base.typingTotalKeys = Math.max(0, Math.floor(p.typingTotalKeys));
-      }
-      if (typeof p.fishingCasts === 'number' && Number.isFinite(p.fishingCasts)) {
-        base.fishingCasts = Math.max(0, Math.floor(p.fishingCasts));
-      }
-      if (typeof p.caughtCount === 'number' && Number.isFinite(p.caughtCount)) {
-        base.caughtCount = Math.max(0, Math.floor(p.caughtCount));
-      }
-      if (typeof p.perfectCount === 'number' && Number.isFinite(p.perfectCount)) {
-        base.perfectCount = Math.max(0, Math.floor(p.perfectCount));
-      }
-      if (typeof p.luckyCastsLeft === 'number' && Number.isFinite(p.luckyCastsLeft)) {
-        base.luckyCastsLeft = Math.max(0, Math.floor(p.luckyCastsLeft));
-      }
-      if (p.treatBag && typeof p.treatBag === 'object') {
-        for (const flv of ['chicken', 'salmon', 'lobster'] as const) {
-          const v = (p.treatBag as Partial<Record<FishingTreatFlavor, unknown>>)[flv];
-          if (typeof v === 'number' && Number.isFinite(v)) base.treatBag[flv] = Math.max(0, Math.floor(v));
-        }
-      }
-      // Auto-convert any legacy saved ingredients directly into ready-to-feed treats
-      if (p.ingredients && typeof p.ingredients === 'object') {
-        for (const flv of ['chicken', 'salmon', 'lobster'] as const) {
-          const v = (p.ingredients as Partial<Record<FishingTreatFlavor, unknown>>)[flv];
-          if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
-            base.treatBag[flv] += Math.floor(v);
-          }
-          base.ingredients[flv] = 0;
-        }
-      }
-      if (typeof p.crownUnlocked === 'boolean') base.crownUnlocked = p.crownUnlocked;
-      if (typeof p.wearCrown === 'boolean') base.wearCrown = base.crownUnlocked && p.wearCrown;
-      base.goldRodUnlocked = Boolean(p.goldRodUnlocked || base.crownUnlocked);
-      base.useGoldRod = base.goldRodUnlocked
-        ? typeof p.useGoldRod === 'boolean'
-          ? p.useGoldRod
-          : true
-        : false;
-      if (p.dexCounts && typeof p.dexCounts === 'object') {
-        for (const id of ['drumstick', 'salmon', 'lobster', 'crown'] as const) {
-          const v = (p.dexCounts as Partial<Record<FishingCatchId, unknown>>)[id];
-          if (typeof v === 'number' && Number.isFinite(v)) base.dexCounts[id] = Math.max(0, Math.floor(v));
-        }
-      }
+      base = normalizeFishingSnapshot(JSON.parse(raw));
     }
   } catch {
     // ignore storage errors

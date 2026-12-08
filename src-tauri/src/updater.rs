@@ -82,12 +82,16 @@ pub struct UpdateInfo {
     pub latest_version: String,
     pub has_update: bool,
     pub release_url: String,
+    #[serde(default)]
+    pub changelog_url: String,
     pub asset_name: Option<String>,
     pub download_url: Option<String>,
     pub asset_sha256: Option<String>,
     pub asset_size: Option<u64>,
     pub install_kind: String,
     pub notes_summary: String,
+    #[serde(default)]
+    pub release_notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,7 +106,11 @@ pub struct UpdateProgressEvent {
 struct GhRelease {
     tag_name: String,
     html_url: Option<String>,
+    #[serde(default)]
+    changelog_url: Option<String>,
     body: Option<String>,
+    #[serde(default)]
+    highlights: Vec<String>,
     #[serde(default)]
     assets: Vec<GhAsset>,
 }
@@ -173,6 +181,12 @@ fn detect_install_kind() -> &'static str {
                 return "linux-kylin-v10-deb-arm64";
             }
             return "linux-kylin-v10-deb-amd64";
+        }
+        if std::env::var_os("APPIMAGE").is_some() {
+            if cfg!(target_arch = "aarch64") {
+                return "linux-appimage-arm64";
+            }
+            return "linux-appimage-amd64";
         }
         if cfg!(target_arch = "aarch64") {
             return "linux-deb-arm64";
@@ -269,6 +283,34 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
                 && n.contains("kylin-v10")
                 && (n.contains("amd64") || n.contains("x86_64"))
         }),
+        "linux-appimage-arm64" => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".appimage") && (n.contains("arm64") || n.contains("aarch64"))
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.ends_with(".deb")
+                        && !n.contains("kylin-v10")
+                        && (n.contains("arm64") || n.contains("aarch64"))
+                })
+            }),
+        "linux-appimage-amd64" => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".appimage") && (n.contains("amd64") || n.contains("x86_64"))
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.ends_with(".deb")
+                        && !n.contains("kylin-v10")
+                        && (n.contains("amd64") || n.contains("x86_64"))
+                })
+            }),
         "linux-deb-arm64" => assets
             .iter()
             .find(|a| {
@@ -301,19 +343,394 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
     }
 }
 
-fn summarize_notes(body: Option<&str>) -> String {
-    let Some(raw) = body else {
+const MAX_RELEASE_NOTE_ITEMS: usize = 4;
+const MAX_RELEASE_NOTE_CHARS: usize = 72;
+const MAX_NOTES_SUMMARY_CHARS: usize = 180;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars == 0 {
         return String::new();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = trimmed.chars().take(keep).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+fn try_parse_markdown_link(s: &str) -> Option<(&str, usize)> {
+    if !s.starts_with('[') {
+        return None;
+    }
+    let after_open = &s[1..];
+    let close_bracket = after_open.find(']')?;
+    let label = &after_open[..close_bracket];
+    if label.contains('[') {
+        return None;
+    }
+    let after_bracket = &after_open[close_bracket + 1..];
+    if !after_bracket.starts_with('(') {
+        return None;
+    }
+    let after_paren = &after_bracket[1..];
+    let close_paren = after_paren.find(')')?;
+    let consumed = 1 + close_bracket + 1 + 1 + close_paren + 1;
+    Some((label, consumed))
+}
+
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let rest = &input[i..];
+        if rest.starts_with("![") {
+            if let Some((label, consumed)) = try_parse_markdown_link(&rest[1..]) {
+                out.push_str(label);
+                i += 1 + consumed;
+                continue;
+            }
+        }
+        if rest.starts_with('[') {
+            if let Some((label, consumed)) = try_parse_markdown_link(rest) {
+                out.push_str(label);
+                i += consumed;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_delimited_pair(input: &str, delim: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(delim) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + delim.len()..];
+        if let Some(end) = after_open.find(delim) {
+            out.push_str(&after_open[..end]);
+            rest = &after_open[end + delim.len()..];
+        } else {
+            out.push_str(delim);
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_inline_markdown(input: &str) -> String {
+    let no_links = strip_markdown_links(input);
+    let no_bold_star = strip_delimited_pair(&no_links, "**");
+    let no_bold_under = strip_delimited_pair(&no_bold_star, "__");
+    let no_code = strip_delimited_pair(&no_bold_under, "`");
+    no_code.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let mut rule_char: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if matches!(ch, '-' | '*' | '_') {
+            match rule_char {
+                None => {
+                    rule_char = Some(ch);
+                    count = 1;
+                }
+                Some(prev) if prev == ch => count += 1,
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn strip_bullet_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+        .or_else(|| s.strip_prefix("-\t"))
+        .or_else(|| s.strip_prefix("*\t"))
+}
+
+fn strip_kurocat_version_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    let lower_prefix_ok = trimmed
+        .get(..7)
+        .map(|p| p.eq_ignore_ascii_case("kurocat"))
+        .unwrap_or(false);
+    if !lower_prefix_ok {
+        return trimmed;
+    }
+    let after_name = &trimmed[7..];
+    if !after_name.starts_with(char::is_whitespace) {
+        return trimmed;
+    }
+    let after_ws = after_name.trim_start();
+    let after_v = after_ws
+        .strip_prefix('v')
+        .or_else(|| after_ws.strip_prefix('V'))
+        .unwrap_or(after_ws);
+    if !after_v.starts_with(|c: char| c.is_ascii_digit()) {
+        return trimmed;
+    }
+    let ver_end = after_v
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .unwrap_or(after_v.len());
+    let rest = after_v[ver_end..].trim_start();
+    let stripped = rest
+        .strip_prefix('—')
+        .or_else(|| rest.strip_prefix('–'))
+        .or_else(|| rest.strip_prefix('-'))
+        .or_else(|| rest.strip_prefix('：'))
+        .or_else(|| rest.strip_prefix(':'));
+    match stripped {
+        Some(after_sep) => after_sep.trim_start(),
+        None => trimmed,
+    }
+}
+
+fn split_outside_parens(text: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth: usize = 0;
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '(' | '（' | '[' | '【' => depth = depth.saturating_add(1),
+            ')' | '）' | ']' | '】' => depth = depth.saturating_sub(1),
+            c if c == sep && depth == 0 => {
+                parts.push(&text[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+fn split_paragraph_highlights(text: &str) -> Vec<String> {
+    let stripped = strip_kurocat_version_prefix(text);
+    let cleaned = strip_inline_markdown(stripped);
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+
+    let finalize = |raw_parts: Vec<&str>| -> Vec<String> {
+        let mut out = Vec::new();
+        for part in raw_parts {
+            let p = part
+                .trim()
+                .trim_end_matches(['。', '.', '；', ';', '，', ',', '、'])
+                .trim();
+            if !p.is_empty() {
+                out.push(truncate_chars(p, MAX_RELEASE_NOTE_CHARS));
+                if out.len() >= MAX_RELEASE_NOTE_ITEMS {
+                    break;
+                }
+            }
+        }
+        out
     };
-    raw.lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(180)
-        .collect()
+
+    if cleaned.contains('；') || cleaned.contains(';') {
+        let parts: Vec<&str> = cleaned.split(['；', ';']).collect();
+        let items = finalize(parts);
+        if items.len() >= 2 {
+            return items;
+        }
+    }
+
+    if cleaned.contains(" + ") {
+        let parts: Vec<&str> = cleaned.split(" + ").collect();
+        let items = finalize(parts);
+        if items.len() >= 2 {
+            return items;
+        }
+    }
+
+    if cleaned.contains('、') {
+        let raw_parts = split_outside_parens(&cleaned, '、');
+        if raw_parts.len() >= 2 {
+            let mut expanded: Vec<&str> = Vec::with_capacity(raw_parts.len() + 1);
+            for (idx, part) in raw_parts.iter().enumerate() {
+                if idx + 1 == raw_parts.len() {
+                    if let Some((head, tail)) = part.split_once("，以及") {
+                        expanded.push(head);
+                        expanded.push(tail);
+                        continue;
+                    }
+                }
+                expanded.push(part);
+            }
+            let items = finalize(expanded);
+            if items.len() >= 2 {
+                return items;
+            }
+        }
+    }
+
+    vec![truncate_chars(&cleaned, MAX_RELEASE_NOTE_CHARS)]
+}
+
+pub fn extract_release_notes(body: &str, highlights: &[String]) -> Vec<String> {
+    let explicit: Vec<String> = highlights
+        .iter()
+        .filter_map(|item| {
+            let cleaned = strip_inline_markdown(item);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(&cleaned, MAX_RELEASE_NOTE_CHARS))
+            }
+        })
+        .take(MAX_RELEASE_NOTE_ITEMS)
+        .collect();
+    if !explicit.is_empty() {
+        return explicit;
+    }
+
+    let mut top_level_bullets: Vec<String> = Vec::new();
+    let mut nested_bullets: Vec<String> = Vec::new();
+    let mut plain_lines: Vec<String> = Vec::new();
+    let mut in_code_fence = false;
+
+    for raw_line in body.lines() {
+        let line_no_cr = raw_line.trim_end_matches('\r');
+        let trimmed = line_no_cr.trim();
+
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence
+            || trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('>')
+            || trimmed.starts_with('|')
+            || is_horizontal_rule(trimmed)
+        {
+            continue;
+        }
+
+        if let Some(item) = strip_bullet_prefix(line_no_cr) {
+            let cleaned = strip_inline_markdown(item);
+            if !cleaned.is_empty() {
+                top_level_bullets.push(truncate_chars(&cleaned, MAX_RELEASE_NOTE_CHARS));
+            }
+            continue;
+        }
+
+        if let Some(item) = strip_bullet_prefix(trimmed) {
+            let cleaned = strip_inline_markdown(item);
+            if !cleaned.is_empty() {
+                nested_bullets.push(truncate_chars(&cleaned, MAX_RELEASE_NOTE_CHARS));
+            }
+            continue;
+        }
+
+        plain_lines.push(trimmed.to_string());
+    }
+
+    if !top_level_bullets.is_empty() {
+        top_level_bullets.truncate(MAX_RELEASE_NOTE_ITEMS);
+        return top_level_bullets;
+    }
+    if !nested_bullets.is_empty() {
+        nested_bullets.truncate(MAX_RELEASE_NOTE_ITEMS);
+        return nested_bullets;
+    }
+    if plain_lines.len() == 1 {
+        return split_paragraph_highlights(&plain_lines[0]);
+    }
+
+    let mut out = Vec::new();
+    for (idx, line) in plain_lines.iter().enumerate() {
+        let candidate = if idx == 0 {
+            strip_kurocat_version_prefix(line)
+        } else {
+            line.as_str()
+        };
+        let cleaned = strip_inline_markdown(candidate);
+        if !cleaned.is_empty() {
+            out.push(truncate_chars(&cleaned, MAX_RELEASE_NOTE_CHARS));
+            if out.len() >= MAX_RELEASE_NOTE_ITEMS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn build_notes_summary(release_notes: &[String]) -> String {
+    if release_notes.is_empty() {
+        return String::new();
+    }
+    truncate_chars(&release_notes.join(" · "), MAX_NOTES_SUMMARY_CHARS)
+}
+
+fn resolve_changelog_url(rel: &GhRelease, latest_clean: &str) -> String {
+    if let Some(url) = rel.changelog_url.as_deref().map(str::trim) {
+        if !url.is_empty() && url.starts_with("https://") {
+            return url.to_string();
+        }
+    }
+    if let Some(url) = rel.html_url.as_deref().map(str::trim) {
+        if url.starts_with("https://") && (url.contains("/releases") || url.contains("/changelog")) {
+            return url.to_string();
+        }
+    }
+    let clean = latest_clean.trim().trim_start_matches(['v', 'V']);
+    if clean.is_empty() {
+        REPO_RELEASES_PAGE.to_string()
+    } else {
+        format!("https://github.com/qianyiai/KuroCat/releases/tag/v{}", clean)
+    }
+}
+
+fn build_update_info_from_release(
+    rel: &GhRelease,
+    current_version: &str,
+    install_kind: &str,
+) -> UpdateInfo {
+    let latest_clean = rel
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let has_update = is_newer_version(&latest_clean, current_version);
+    let asset = select_asset(&rel.assets, install_kind);
+    let changelog_url = resolve_changelog_url(rel, &latest_clean);
+    let release_notes = extract_release_notes(rel.body.as_deref().unwrap_or(""), &rel.highlights);
+    let notes_summary = build_notes_summary(&release_notes);
+
+    UpdateInfo {
+        current_version: current_version.to_string(),
+        latest_version: latest_clean,
+        has_update,
+        release_url: rel
+            .html_url
+            .clone()
+            .unwrap_or_else(|| REPO_RELEASES_PAGE.to_string()),
+        changelog_url,
+        asset_name: asset.map(|a| a.name.clone()),
+        download_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_sha256: asset.and_then(|a| extract_sha256(&a.digest)),
+        asset_size: asset.and_then(|a| a.size),
+        install_kind: install_kind.to_string(),
+        notes_summary,
+        release_notes,
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -813,29 +1230,8 @@ pub fn check_latest_update() -> Result<UpdateInfo, String> {
     let rel: GhRelease = serde_json::from_str(&raw_json)
         .map_err(|e| format!("解析最新版本信息失败: {}", e))?;
 
-    let latest_clean = rel
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
-    let has_update = is_newer_version(&latest_clean, CURRENT_VERSION);
     let install_kind = detect_install_kind();
-    let asset = select_asset(&rel.assets, install_kind);
-
-    let info = UpdateInfo {
-        current_version: CURRENT_VERSION.to_string(),
-        latest_version: latest_clean,
-        has_update,
-        release_url: rel
-            .html_url
-            .unwrap_or_else(|| REPO_RELEASES_PAGE.to_string()),
-        asset_name: asset.map(|a| a.name.clone()),
-        download_url: asset.map(|a| a.browser_download_url.clone()),
-        asset_sha256: asset.and_then(|a| extract_sha256(&a.digest)),
-        asset_size: asset.and_then(|a| a.size),
-        install_kind: install_kind.to_string(),
-        notes_summary: summarize_notes(rel.body.as_deref()),
-    };
+    let info = build_update_info_from_release(&rel, CURRENT_VERSION, install_kind);
     store_cached_update_info(&info);
     Ok(info)
 }
@@ -1554,6 +1950,164 @@ mod tests {
         assert_eq!(
             build_mirror_latest_url(OFFICIAL_API_LATEST, true),
             format!("{}?first=1", OFFICIAL_API_LATEST)
+        );
+    }
+
+    #[test]
+    fn extract_release_notes_parses_real_github_v521_markdown() {
+        let body = r#"## ✨ KuroCat v5.2.1 — 皮肤广场开放角色原生渲染 · 本地导入折叠滚动 · 衣橱饰品联动修复 · 全平台同步升级
+
+> 唯一官方网站：**[https://kurocat.org/](https://kurocat.org/)** · 皮肤广场：**[https://kurocat.org/skins](https://kurocat.org/skins)**
+> ⚠️ 谨防仿冒站 `kurocat.net`（存在恶意安装包风险），请仅从官方站点、GitHub Releases 下载。
+
+### 🌟 本版核心更新 / What's New
+
+- **🎭 桌面端原生支持皮肤广场开放角色（Open Characters）**
+  - 修复此前导入皮肤广场 `KC2D-*` / `KC3D-*` 开放角色时退回默认小黑猫的问题。
+- **📂 右键菜单「本地导入」折叠与独立滚动**
+  - 右键菜单的「本地导入」皮肤列表支持点击标题一键折叠/展开。
+- **🎀 衣橱饰品按皮肤独立联动 & 级联清理（社区 PR [#242](https://github.com/qianyiai/KuroCat/pull/242)）**
+  - 感谢社区贡献者 [@XunYeVicky](https://github.com/XunYeVicky) 贡献 PR [#242](https://github.com/qianyiai/KuroCat/pull/242)。
+- **🛠️ 全平台同步修复（7 大端 14 包齐发）**
+  - __Windows 7 SP1__ 与 `银河麒麟 V10` 同步升级。
+- **🧪 第五条更新不应出现在前四条摘要中**
+
+---
+
+### 📦 全平台官方安装包清单 & SHA-256
+
+| 平台 | 文件名 | 大小 | SHA-256 |
+| --- | --- | ---: | --- |
+| **Windows 10/11 (x64)** | `KuroCat-5.2.1-x64-setup.exe` | 4.15 MB | `d26eb3e4b8f7af43` |
+"#;
+
+        let notes = extract_release_notes(body, &[]);
+        assert_eq!(
+            notes,
+            vec![
+                "🎭 桌面端原生支持皮肤广场开放角色（Open Characters）",
+                "📂 右键菜单「本地导入」折叠与独立滚动",
+                "🎀 衣橱饰品按皮肤独立联动 & 级联清理（社区 PR #242）",
+                "🛠️ 全平台同步修复（7 大端 14 包齐发）",
+            ]
+        );
+        let summary = build_notes_summary(&notes);
+        assert!(!summary.contains("⚠️"));
+        assert!(!summary.contains("kurocat.net"));
+        assert!(!summary.contains("SHA-256"));
+        assert!(!summary.contains("d26eb3e4b8f7af43"));
+        assert!(summary.contains("🎭 桌面端原生支持皮肤广场开放角色"));
+    }
+
+    #[test]
+    fn latest_json_synthesizes_changelog_url_and_splits_paragraph_body() {
+        let sample = r#"{
+            "tag_name": "v5.2.1",
+            "html_url": "https://kurocat.org/",
+            "body": "KuroCat v5.2.1 — 桌面端原生支持皮肤广场开放角色（sprite_2d / procedural_3d / glb_3d）与离线缓存、右键菜单本地导入折叠滚动、社区 PR #242 衣橱饰品联动与级联清理，以及 Win7 SP1 / 银河麒麟 V10 / 龙芯 LoongArch64 / Android 全平台 7 大端 14 包同步升级。",
+            "assets": []
+        }"#;
+        let rel: GhRelease = serde_json::from_str(sample).expect("parse latest.json");
+        let info = build_update_info_from_release(&rel, "5.2.0", "windows-nsis");
+
+        assert_eq!(info.release_url, "https://kurocat.org/");
+        assert_eq!(
+            info.changelog_url,
+            "https://github.com/qianyiai/KuroCat/releases/tag/v5.2.1"
+        );
+        assert_eq!(
+            info.release_notes,
+            vec![
+                "桌面端原生支持皮肤广场开放角色（sprite_2d / procedural_3d / glb_3d）与离线缓存",
+                "右键菜单本地导入折叠滚动",
+                "社区 PR #242 衣橱饰品联动与级联清理",
+                "Win7 SP1 / 银河麒麟 V10 / 龙芯 LoongArch64 / Android 全平台 7 大端 14 包同步升级",
+            ]
+        );
+
+        let serialized = serde_json::to_value(&info).expect("serialize UpdateInfo");
+        assert_eq!(
+            serialized["changelogUrl"],
+            "https://github.com/qianyiai/KuroCat/releases/tag/v5.2.1"
+        );
+        assert_eq!(serialized["releaseNotes"].as_array().map(|a| a.len()), Some(4));
+    }
+
+    #[test]
+    fn latest_json_explicit_highlights_and_changelog_url_take_priority() {
+        let sample = r#"{
+            "tag_name": "v5.2.2",
+            "html_url": "https://kurocat.org/",
+            "changelog_url": "https://kurocat.org/changelog#v5.2.2",
+            "highlights": [
+                "**更新弹窗** 新增 `更新内容` 摘要预览与 [完整日志](https://kurocat.org/changelog) 入口",
+                "__右键菜单__ 交互细节优化",
+                "修复多屏缩放定位",
+                "同步全平台构建",
+                "第五条会被截断忽略"
+            ],
+            "body": "> ⚠️ fallback body should be ignored when highlights exist"
+        }"#;
+        let rel: GhRelease = serde_json::from_str(sample).expect("parse explicit highlights json");
+        let info = build_update_info_from_release(&rel, "5.2.1", "windows-nsis");
+
+        assert_eq!(info.changelog_url, "https://kurocat.org/changelog#v5.2.2");
+        assert_eq!(
+            info.release_notes,
+            vec![
+                "更新弹窗 新增 更新内容 摘要预览与 完整日志 入口",
+                "右键菜单 交互细节优化",
+                "修复多屏缩放定位",
+                "同步全平台构建",
+            ]
+        );
+        assert!(!info.notes_summary.contains("⚠️"));
+    }
+
+    #[test]
+    fn changelog_url_prefers_github_releases_html_url_and_truncates_long_notes() {
+        let long_bullet = format!("- **{}**", "更".repeat(90));
+        let rel = GhRelease {
+            tag_name: "v5.3.0".to_string(),
+            html_url: Some("https://github.com/qianyiai/KuroCat/releases/tag/v5.3.0".to_string()),
+            changelog_url: Some("http://insecure.example.com/notes".to_string()),
+            body: Some(long_bullet),
+            highlights: Vec::new(),
+            assets: Vec::new(),
+        };
+        let info = build_update_info_from_release(&rel, "5.2.1", "macos-app");
+        assert_eq!(
+            info.changelog_url,
+            "https://github.com/qianyiai/KuroCat/releases/tag/v5.3.0"
+        );
+        assert_eq!(info.release_notes.len(), 1);
+        assert_eq!(info.release_notes[0].chars().count(), MAX_RELEASE_NOTE_CHARS);
+        assert!(info.release_notes[0].ends_with('…'));
+
+        let semi_notes = extract_release_notes(
+            "KuroCat v5.3.0 - 修复 Win7 托盘图标；支持更新弹窗查看日志；降低后台内存占用",
+            &[],
+        );
+        assert_eq!(
+            semi_notes,
+            vec![
+                "修复 Win7 托盘图标",
+                "支持更新弹窗查看日志",
+                "降低后台内存占用",
+            ]
+        );
+
+        let plus_notes = extract_release_notes(
+            "KuroCat v5.3.0 — Release notes preview + Changelog button + Cleaner tooltips",
+            &[],
+        );
+        assert_eq!(
+            plus_notes,
+            vec![
+                "Release notes preview",
+                "Changelog button",
+                "Cleaner tooltips",
+            ]
         );
     }
 

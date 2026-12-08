@@ -1,8 +1,8 @@
 /*
- * Native GTK3 + WebKitGTK-4.0 (libsoup2) bridge for KuroCat on KylinOS V10 SP1 / Ubuntu 20.04.
+ * Native GTK3 + WebKitGTK-4.0 (libsoup2) bridge for KuroCat on UOS 20 / KylinOS V10 SP1 / Debian 10+.
  *
  * Strictly uses GTK >= 3.22, GLib >= 2.56, WebKitGTK-4.0 >= 2.22 C APIs so the resulting binary
- * runs out-of-the-box on glibc 2.31 + libwebkit2gtk-4.0-37 (2.28.1 .. 2.50+) without libsoup3.
+ * runs out-of-the-box on glibc 2.28+ (UOS 20 / Kylin V10 SP1) + libwebkit2gtk-4.0-37 without libsoup3.
  */
 
 #include <cairo/cairo.h>

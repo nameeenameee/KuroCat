@@ -1,7 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { findOfflinePlazaPreset } from './plazaSeedPresets';
 import type {
+  AccessoryAnimKind,
   AccessoryLoadout,
+  AccessoryPackageSpec,
+  AccessorySlot,
+  AccessorySubmissionMode,
   AccessoryTabSlot,
   CatDimension,
   CustomCatParts2D,
@@ -430,10 +434,12 @@ export interface StandaloneAccessoryPayload {
   slot: AccessoryTabSlot;
   accessoryId: string;
   name: string;
+  shortCode?: string;
   color?: string;
   accent?: string;
   dimensions: Array<'3d' | '2d'>;
   transform?: { x: number; y: number; scale: number };
+  communitySpec?: AccessoryPackageSpec;
 }
 
 const STANDALONE_ACCESSORY_CATALOG: Record<string, StandaloneAccessoryPayload> = {
@@ -603,4 +609,217 @@ export function resolveAccessoryCode(
   }
 
   return null;
+}
+
+async function hydrateCommunityAccessorySpecOffline(
+  spec: AccessoryPackageSpec,
+  plazaBaseUrl: string,
+): Promise<AccessoryPackageSpec> {
+  if (spec.mode === 'sticker_2d' && spec.sticker) {
+    const absUrl = resolvePlazaAssetUrl(spec.sticker.url, spec.sticker.assetId, plazaBaseUrl);
+    const dataUrl = spec.sticker.dataUrl || (absUrl ? await fetchUrlAsDataUrl(absUrl, 10_000) : null);
+    return {
+      ...spec,
+      sticker: {
+        ...spec.sticker,
+        ...(absUrl ? { url: absUrl } : {}),
+        ...(dataUrl ? { dataUrl } : {}),
+      },
+    };
+  }
+  if (spec.mode === 'glb_3d' && spec.glb) {
+    const absUrl = resolvePlazaAssetUrl(spec.glb.url, spec.glb.assetId, plazaBaseUrl);
+    const dataUrl = spec.glb.dataUrl || (absUrl ? await fetchUrlAsDataUrl(absUrl, 15_000) : null);
+    return {
+      ...spec,
+      glb: {
+        ...spec.glb,
+        ...(absUrl ? { url: absUrl } : {}),
+        ...(dataUrl ? { dataUrl } : {}),
+      },
+    };
+  }
+  return spec;
+}
+
+function normalizeCommunityAccessorySpec(
+  rawSpec: unknown,
+  plazaBaseUrl: string,
+): AccessoryPackageSpec | null {
+  if (!rawSpec || typeof rawSpec !== 'object' || Array.isArray(rawSpec)) return null;
+  const obj = rawSpec as Record<string, unknown>;
+  const slot = obj.slot as AccessorySlot | undefined;
+  const mode = obj.mode as AccessorySubmissionMode | undefined;
+  if (slot !== 'headTop' && slot !== 'face' && slot !== 'neck') return null;
+  if (mode !== 'procedural_3d' && mode !== 'sticker_2d' && mode !== 'glb_3d') return null;
+
+  const rawAnim = obj.anim;
+  const anim: AccessoryAnimKind | undefined =
+    rawAnim === 'none' || rawAnim === 'float' || rawAnim === 'sway' || rawAnim === 'spin'
+      ? rawAnim
+      : undefined;
+
+  const rawTf = obj.transform && typeof obj.transform === 'object' ? (obj.transform as Record<string, unknown>) : null;
+  const transform =
+    rawTf &&
+    typeof rawTf.x === 'number' &&
+    typeof rawTf.y === 'number' &&
+    typeof rawTf.scale === 'number'
+      ? { x: rawTf.x, y: rawTf.y, scale: rawTf.scale }
+      : undefined;
+
+  const spec: AccessoryPackageSpec = {
+    slot,
+    mode,
+    ...(anim ? { anim } : {}),
+    ...(typeof obj.defaultColor === 'string' && obj.defaultColor.trim() ? { defaultColor: obj.defaultColor.trim() } : {}),
+    ...(typeof obj.defaultAccent === 'string' && obj.defaultAccent.trim() ? { defaultAccent: obj.defaultAccent.trim() } : {}),
+    ...(transform ? { transform } : {}),
+  };
+
+  if (mode === 'procedural_3d') {
+    const p3d = obj.procedural3d as { primitives?: unknown } | undefined;
+    if (!p3d || !Array.isArray(p3d.primitives) || p3d.primitives.length === 0) return null;
+    spec.procedural3d = {
+      primitives: p3d.primitives as NonNullable<AccessoryPackageSpec['procedural3d']>['primitives'],
+    };
+  } else if (mode === 'sticker_2d') {
+    const st = obj.sticker as NonNullable<AccessoryPackageSpec['sticker']> | undefined;
+    if (!st || (!st.assetId && !st.url && !st.dataUrl)) return null;
+    const absUrl = resolvePlazaAssetUrl(st.url, st.assetId, plazaBaseUrl);
+    spec.sticker = {
+      ...st,
+      ...(absUrl ? { url: absUrl } : {}),
+    };
+  } else if (mode === 'glb_3d') {
+    const glb = obj.glb as NonNullable<AccessoryPackageSpec['glb']> | undefined;
+    if (!glb || (!glb.assetId && !glb.url && !glb.dataUrl)) return null;
+    const absUrl = resolvePlazaAssetUrl(glb.url, glb.assetId, plazaBaseUrl);
+    spec.glb = {
+      ...glb,
+      ...(absUrl ? { url: absUrl } : {}),
+    };
+  }
+
+  return spec;
+}
+
+async function parseCommunityAccessoryApiResponse(
+  rawData: unknown,
+  fallbackCode: string,
+  plazaBaseUrl: string,
+): Promise<StandaloneAccessoryPayload | null> {
+  if (!rawData || typeof rawData !== 'object') return null;
+  const envelope = rawData as Record<string, unknown>;
+  const item = (
+    envelope.item && typeof envelope.item === 'object'
+      ? envelope.item
+      : envelope.accessory
+        ? envelope
+        : null
+  ) as Record<string, unknown> | null;
+  if (!item) return null;
+
+  const spec = normalizeCommunityAccessorySpec(item.accessory, plazaBaseUrl);
+  if (!spec) return null;
+  const hydratedSpec = await hydrateCommunityAccessorySpecOffline(spec, plazaBaseUrl);
+  if (
+    hydratedSpec.mode === 'sticker_2d' &&
+    !hydratedSpec.sticker?.dataUrl &&
+    !hydratedSpec.sticker?.url
+  ) {
+    return null;
+  }
+  if (
+    hydratedSpec.mode === 'glb_3d' &&
+    !hydratedSpec.glb?.dataUrl &&
+    !hydratedSpec.glb?.url
+  ) {
+    return null;
+  }
+
+  const shortCode = String(item.shortCode || fallbackCode).trim().toUpperCase();
+  const rawId = String(item.id || shortCode.toLowerCase()).trim();
+  const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64) || shortCode.toLowerCase();
+  const name = String(item.title || item.name || shortCode).trim().slice(0, 32) || shortCode;
+
+  return {
+    slot: hydratedSpec.slot,
+    accessoryId: `community:${safeId}`,
+    shortCode,
+    name,
+    color: hydratedSpec.defaultColor,
+    accent: hydratedSpec.defaultAccent,
+    dimensions: hydratedSpec.mode === 'sticker_2d' ? ['3d', '2d'] : ['3d'],
+    transform: hydratedSpec.transform,
+    communitySpec: hydratedSpec,
+  };
+}
+
+/**
+ * Resolves built-in (`KCA-WITCH`), offline (`KCA1-...`), AND community Plaza accessory codes
+ * (`KCA-XXXXXX`, backed by `/api/v1/accessories/code/:code` with fallback to `/api/skins/code/:code`).
+ * Returns `null` if the input is NOT an accessory code so caller can fall through to full skin codes.
+ */
+export async function resolveAccessoryCodeAsync(
+  rawInput: string,
+  plazaBaseUrl = DEFAULT_PLAZA_BASE_URL,
+): Promise<{ ok: true; payload: StandaloneAccessoryPayload } | { ok: false; error: string } | null> {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+  const upper = trimmed.toUpperCase();
+
+  // 1) Fast local path for KCA1- offline codes and built-in KCA-WITCH etc.
+  const local = resolveAccessoryCode(trimmed);
+  if (local === null) return null;
+  if (local.ok) return local;
+  if (upper.startsWith('KCA1-')) return local;
+
+  // 2) Remote lookup for community accessory codes (e.g. KCA-9KP5Y2)
+  const base = normalizePlazaBaseUrl(plazaBaseUrl);
+  const origin = (() => {
+    try {
+      return new URL(base).origin;
+    } catch {
+      return 'https://kurocat.org';
+    }
+  })();
+
+  const endpoints = [
+    `${origin}/api/v1/accessories/code/${encodeURIComponent(upper)}`,
+    `${origin}/api/skins/code/${encodeURIComponent(upper)}`,
+  ];
+
+  let sawNetworkError = false;
+  for (const url of endpoints) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10_000);
+      const resp = await fetch(url, { signal: ctrl.signal });
+      clearTimeout(timer);
+      if (resp.status === 404) continue;
+      if (!resp.ok) {
+        sawNetworkError = true;
+        continue;
+      }
+      const data = await resp.json();
+      const payload = await parseCommunityAccessoryApiResponse(data, upper, base);
+      if (payload) {
+        return { ok: true, payload };
+      }
+    } catch {
+      sawNetworkError = true;
+    }
+  }
+
+  if (sawNetworkError) {
+    return {
+      ok: false,
+      error: `无法连接皮肤广场拉取饰品「${upper.slice(0, 18)}」，请检查网络后重试`,
+    };
+  }
+  return {
+    ok: false,
+    error: `未找到饰品码「${upper.slice(0, 18)}」，请确认已在皮肤广场饰品库复制最新饰品码`,
+  };
 }

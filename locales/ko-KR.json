@@ -291,7 +291,8 @@
     "inline_acc_empty": "스튜디오에서 모자·안경·리본을 가져와 착용할 수 있어요",
     "inline_noncat_gear_note": "이 캐릭터는 고양이 전용 액세서리를 지원하지 않습니다",
     "section_gear_acc": "꾸미기 & 액세서리",
-    "section_display_size": "화면 및 크기"
+    "section_display_size": "화면 및 크기",
+    "update_changelog_title": "v{ver} 업데이트 내용 보기"
   },
   "privacy": {
     "keys_hidden": "🔒 비밀번호 입력 중 · 키 숨김",
@@ -327,7 +328,11 @@
     "treat_hint_track": "입 가까이서 좌클릭 유지 · 우클릭/Esc 종료",
     "treat_hint_licking": "할짝할짝 {pct}% 😋",
     "treat_hint_impatient": "💢 빨리 짜줘요! 좌클릭 유지",
-    "treat_hint_afterglow": "✨ 다 먹었어요! 대만족 💛"
+    "treat_hint_afterglow": "✨ 다 먹었어요! 대만족 💛",
+    "btn_changelog": "업데이트 내용 ↗",
+    "changelog_title": "전체 릴리스 노트 보기",
+    "btn_details": "상세",
+    "btn_details_collapse": "접기"
   },
   "tray": {
     "tooltip": "KuroCat",
@@ -511,5 +516,8 @@
   "knitting": {
     "unlock_bubble": "주인님 쉬는 동안 제가 직접 산타 모자를 떴어요!",
     "close_title": "닫기"
+  },
+  "agent": {
+    "cache_hit": "캐시"
   }
 }

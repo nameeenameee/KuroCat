@@ -70,8 +70,8 @@ export interface GlbHumanoidRig {
   rightArm: ArmChainRig | null;
   /**
    * Viewer-relative arm chains for a +Z-facing character:
-   * - `viewerLeftArm` sits on -X (screen left -> KuroCat `leftPawWorld`)
-   * - `viewerRightArm` sits on +X (screen right -> KuroCat `rightPawWorld` & mouse)
+   * - `viewerLeftArm` sits on -X (screen left -> KuroCat `leftPawWorld` & desk mouse)
+   * - `viewerRightArm` sits on +X (screen right -> KuroCat `rightPawWorld`)
    */
   viewerLeftArm: ArmChainRig | null;
   viewerRightArm: ArmChainRig | null;

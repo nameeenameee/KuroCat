@@ -23,7 +23,10 @@ export interface DaFeiYuLayout {
   privacyTypingAt: number;
   is108: boolean;
   keyboardLayout?: '65' | '98' | '108' | 'macbook';
+  keyboardOrientation?: 'cat' | 'viewer';
   peekAmount?: number;
+  thinkingAmt?: number;
+  thinkingPhase?: number;
 }
 
 export interface DaFeiYuFishingPose {
@@ -159,6 +162,7 @@ export class DaFeiYuRenderer {
   private lastLayoutKey = '';
   private lastIsPeeking = false;
   private lastPrivacyMode = false;
+  private lastThinkAmt = 0;
 
   private leftHand: HandState = {
     x: 155,
@@ -456,6 +460,12 @@ export class DaFeiYuRenderer {
     const isPeeking = peekAmt > 0.08;
     this.lastIsPeeking = isPeeking;
     this.lastPrivacyMode = layout.privacyMode;
+    const thinkAmt =
+      !layout.privacyMode && !isHappy && !isPeeking && !mouseMode && !isTyping
+        ? Math.max(0, Math.min(1, layout.thinkingAmt ?? 0))
+        : 0;
+    const thinkPhase = layout.thinkingPhase ?? 0;
+    this.lastThinkAmt = thinkAmt;
 
     // 2) Body spring physics
     if (isPeeking) {
@@ -478,6 +488,11 @@ export class DaFeiYuRenderer {
       this.bodyTiltTarget = -0.10;
       this.bodyDiveTarget = 8;
       this.bodyDiveY += (8 - this.bodyDiveY) * (1 - Math.exp(-10 * dt));
+    } else if (thinkAmt > 0.005) {
+      this.bodyShiftTarget = 0;
+      this.bodyTiltTarget = (0.085 + Math.sin(thinkPhase) * 0.026) * thinkAmt;
+      this.bodyDiveTarget = 0;
+      this.bodyDiveY *= Math.exp(-9 * dt);
     } else if (!isTyping) {
       this.bodyShiftTarget = 0;
       this.bodyTiltTarget = 0;
@@ -538,10 +553,17 @@ export class DaFeiYuRenderer {
       gazeTx = Math.max(-4.6, Math.min(4.6, localDx / 21));
       gazeTy = Math.max(-4.3, Math.min(4.3, localDy / 29));
     }
+    if (thinkAmt > 0.005) {
+      const w = thinkAmt * 0.85;
+      const thinkGazeX = -2.2 + Math.sin(thinkPhase * 0.5) * 1.1;
+      const thinkGazeY = -2.4;
+      gazeTx = gazeTx * (1 - w) + thinkGazeX * w;
+      gazeTy = gazeTy * (1 - w) + thinkGazeY * w;
+    }
     this.eyeGazeTargetX = gazeTx;
     this.eyeGazeTargetY = gazeTy;
 
-    const gazeRate = gazeTarget ? 24 : 8.5;
+    const gazeRate = gazeTarget || thinkAmt > 0.05 ? 20 : 8.5;
     const gazeLerp = 1 - Math.exp(-gazeRate * dt);
     this.eyeGazeX += (gazeTx - this.eyeGazeX) * gazeLerp;
     this.eyeGazeY += (gazeTy - this.eyeGazeY) * gazeLerp;
@@ -668,6 +690,9 @@ export class DaFeiYuRenderer {
     if (this.tail.phase > 0.01 || this.ripples.length > 0 || this.particles.length > 0) {
       return true;
     }
+    if (this.lastThinkAmt > 0.02) {
+      return true;
+    }
     if (
       Math.hypot(this.eyeGazeTargetX - this.eyeGazeX, this.eyeGazeTargetY - this.eyeGazeY) > 0.12
     ) {
@@ -727,8 +752,26 @@ export class DaFeiYuRenderer {
         rTargetX = this.rightHand.tx;
         rTargetY = this.rightHand.ty;
       } else {
-        rTargetX = shR.x + 15;
-        rTargetY = shR.y + 34;
+        const restRX = shR.x + 15;
+        const restRY = shR.y + 34;
+        const anyTypingNow =
+          now - this.lastKeyAt < 550 ||
+          this.tail.heldVks.size > 0 ||
+          this.leftHand.heldVks.size > 0 ||
+          this.rightHand.heldVks.size > 0;
+        const thinkW =
+          !mouseMode && !layout.privacyMode && !isHappy && !anyTypingNow
+            ? Math.max(0, Math.min(1, layout.thinkingAmt ?? 0))
+            : 0;
+        if (thinkW > 0.05) {
+          const chinPt = g.spritePointToWorld(0.572, 0.596);
+          const bob = Math.sin((layout.thinkingPhase ?? 0) * 2.0) * 2.0;
+          rTargetX = restRX + (chinPt.x - restRX) * thinkW;
+          rTargetY = restRY + (chinPt.y + bob - restRY) * thinkW;
+        } else {
+          rTargetX = restRX;
+          rTargetY = restRY;
+        }
       }
     }
     return { lTargetX, lTargetY, rTargetX, rTargetY };

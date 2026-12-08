@@ -1,15 +1,22 @@
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import type { KuroCatEngine3D } from './catEngine3d';
 import type { KuroCatEngine } from './catEngine';
 import type { Character3DAccessoryFit, Character3DAdapter } from './customCharacterTypes';
 import {
   cloneWardrobeData,
+  type AccessoryAnimKind,
   type AccessoryCatalogItem,
   type AccessoryLoadout,
+  type AccessoryPackageSpec,
+  type AccessorySlot,
   type AccessoryTabSlot,
   type AccessoryTransform,
   type CustomSlotAccessory,
   type CustomStickerConfig,
+  type ProceduralShape,
 } from './wardrobeTypes';
 
 function traceRoundRectPath(
@@ -764,6 +771,102 @@ function buildHeadsetMeshGroup(): THREE.Group {
   return g;
 }
 
+function createAccPrimitiveGeometry(shape: ProceduralShape): THREE.BufferGeometry {
+  switch (shape) {
+    case 'sphere':
+    case 'ellipsoid':
+      return new THREE.SphereGeometry(1, 22, 16);
+    case 'box':
+      return new THREE.BoxGeometry(1, 1, 1);
+    case 'roundedBox':
+      return new RoundedBoxGeometry(1, 1, 1, 3, 0.16);
+    case 'cylinder':
+      return new THREE.CylinderGeometry(0.5, 0.5, 1, 22);
+    case 'cone':
+      return new THREE.ConeGeometry(0.5, 1, 22);
+    case 'torus':
+      return new THREE.TorusGeometry(0.5, 0.16, 14, 28);
+    case 'capsule':
+      return new THREE.CapsuleGeometry(0.35, 0.45, 8, 16);
+    default:
+      return new THREE.SphereGeometry(1, 20, 14);
+  }
+}
+
+export function buildProceduralAccessoryMeshGroup(spec: AccessoryPackageSpec): THREE.Group {
+  const g = new THREE.Group();
+  const prims = spec.procedural3d?.primitives || [];
+  const geoCache = new Map<ProceduralShape, THREE.BufferGeometry>();
+  for (const p of prims) {
+    let geo = geoCache.get(p.shape);
+    if (!geo) {
+      geo = createAccPrimitiveGeometry(p.shape);
+      geoCache.set(p.shape, geo);
+    }
+    const rough = typeof p.roughness === 'number' ? p.roughness : 0.55;
+    const specAmt = Math.max(0.08, Math.min(0.65, (1 - rough) * 0.72));
+    const emitBoost = p.emissive ? 0.52 : 0.0;
+    const mat = createStudioMat(p.color || '#f5c842', specAmt, 0.24, p.emissive || '#fff4d6', emitBoost);
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(p.pos[0], p.pos[1], p.pos[2]);
+    if (p.rot) mesh.rotation.set(p.rot[0], p.rot[1], p.rot[2]);
+    mesh.scale.set(p.scale[0], p.scale[1], p.scale[2]);
+    g.add(mesh);
+  }
+  return g;
+}
+
+export function createCommunityAccessory3DPreviewMesh(spec: AccessoryPackageSpec): THREE.Group {
+  if (spec.mode === 'procedural_3d') {
+    return buildProceduralAccessoryMeshGroup(spec);
+  }
+  return new THREE.Group();
+}
+
+function compactLoadoutSignature(lo: AccessoryLoadout): string {
+  const customSig = lo.customSlotAccessories
+    ? Object.entries(lo.customSlotAccessories)
+        .map(([k, v]) => `${k}:${v?.id || ''}:${v?.dataUrl?.length || 0}`)
+        .sort()
+        .join(',')
+    : '';
+  const communitySig = lo.communitySlotAccessories
+    ? Object.entries(lo.communitySlotAccessories)
+        .map(([k, v]) => {
+          const sp = v?.spec;
+          if (!sp) return `${k}:none`;
+          const payloadTag =
+            sp.mode === 'procedural_3d'
+              ? `p${sp.procedural3d?.primitives?.length || 0}`
+              : sp.mode === 'sticker_2d'
+                ? `s${sp.sticker?.dataUrl?.length || sp.sticker?.url?.length || 0}`
+                : `g${sp.glb?.dataUrl?.length || sp.glb?.url?.length || 0}`;
+          return `${k}:${v.id}:${sp.mode}:${sp.anim || ''}:${payloadTag}`;
+        })
+        .sort()
+        .join(',')
+    : '';
+  const stickerSig = lo.customSticker
+    ? `${lo.customSticker.x}:${lo.customSticker.y}:${lo.customSticker.scale}:${lo.customSticker.rotationDeg}:${lo.customSticker.dataUrl?.length || 0}`
+    : '';
+  return JSON.stringify({
+    headTop: lo.headTop ?? null,
+    headTopColor: lo.headTopColor ?? null,
+    headTopAccent: lo.headTopAccent ?? null,
+    face: lo.face ?? null,
+    neck: lo.neck ?? null,
+    neckColor: lo.neckColor ?? null,
+    neckAccent: lo.neckAccent ?? null,
+    headset: Boolean(lo.headset),
+    transforms: lo.transforms ?? null,
+    customMeta: lo.customSlotMeta ?? null,
+    communityMeta: lo.communitySlotMeta ?? null,
+    customSig,
+    communitySig,
+    stickerSig,
+  });
+}
+
 /** Builds a standalone sculpted 3D mesh for Accessories Plaza 3D card thumbnails. */
 export function createAccessory3DPreviewMesh(
   slot: 'headTop' | 'face' | 'neck' | 'headset',
@@ -814,7 +917,12 @@ export class AccessoryStage3D {
   private readonly tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
   private readonly tmpVec = new THREE.Vector3();
 
-  private animatedNodes: Array<{ obj: THREE.Object3D; kind: 'halo' | 'sprout'; baseY: number }> = [];
+  private animatedNodes: Array<{
+    obj: THREE.Object3D;
+    kind: 'halo' | 'sprout' | Exclude<AccessoryAnimKind, 'none'>;
+    baseY: number;
+  }> = [];
+  private glbLoadSeq = 0;
   private phase = 0;
   private lastTs = 0;
   private currentLoadout: AccessoryLoadout = { headTop: null, face: null, neck: null };
@@ -1003,7 +1111,7 @@ export class AccessoryStage3D {
     const mountChanged = this.syncCustomAdapterMount(true);
     const cm = this.getCollarMetrics();
     const faceZ = this.getSurfaceZ(0, 0.08);
-    const nextSig = `${JSON.stringify(loadout)}|${cm.y.toFixed(4)}:${cm.r.toFixed(4)}:${faceZ.toFixed(4)}`;
+    const nextSig = `${compactLoadoutSignature(loadout)}|${cm.y.toFixed(4)}:${cm.r.toFixed(4)}:${faceZ.toFixed(4)}`;
     if (nextSig === this.lastAppliedSig && !mountChanged) {
       return;
     }
@@ -1069,6 +1177,109 @@ export class AccessoryStage3D {
     img.src = acc.dataUrl;
   }
 
+  private buildCommunityAccessoryIntoGroup(
+    group: THREE.Group,
+    slot: AccessorySlot,
+    spec: AccessoryPackageSpec,
+    anchorX: number,
+    anchorY: number,
+    anchorZ: number,
+    stickerBaseHeight: number,
+    renderOrder = 25,
+  ): void {
+    if (spec.mode === 'procedural_3d') {
+      const inner = buildProceduralAccessoryMeshGroup(spec);
+      inner.position.set(anchorX, anchorY, anchorZ);
+      group.add(inner);
+      if (spec.anim && spec.anim !== 'none') {
+        this.animatedNodes.push({ obj: inner, kind: spec.anim, baseY: anchorY });
+      }
+      return;
+    }
+
+    if (spec.mode === 'sticker_2d') {
+      const src = spec.sticker?.dataUrl || spec.sticker?.url || '';
+      if (!src) return;
+      const seq = ++this.glbLoadSeq;
+      const img = new Image();
+      if (!/^data:/i.test(src)) img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (this.currentLoadout.communitySlotAccessories?.[slot]?.spec !== spec && seq !== this.glbLoadSeq) return;
+        disposeGroup(group);
+        const tex = new THREE.Texture(img);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.needsUpdate = true;
+        const aspect = img.width > 0 && img.height > 0 ? img.width / img.height : 1;
+        const scaleMult = typeof spec.sticker?.scale === 'number' && Number.isFinite(spec.sticker.scale)
+          ? Math.max(0.3, Math.min(2.5, spec.sticker.scale))
+          : 1;
+        const h = stickerBaseHeight * scaleMult;
+        const w = h * aspect;
+        const mat = new THREE.MeshBasicMaterial({
+          map: tex,
+          transparent: true,
+          side: THREE.DoubleSide,
+          depthTest: true,
+        });
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+        const ox = typeof spec.sticker?.offsetX === 'number' ? spec.sticker.offsetX : 0;
+        const oy = typeof spec.sticker?.offsetY === 'number' ? spec.sticker.offsetY : 0;
+        mesh.position.set(anchorX + ox, anchorY + oy, anchorZ);
+        mesh.renderOrder = renderOrder;
+        group.add(mesh);
+        if (spec.anim && spec.anim !== 'none') {
+          this.animatedNodes.push({ obj: mesh, kind: spec.anim, baseY: mesh.position.y });
+        }
+      };
+      img.src = src;
+      return;
+    }
+
+    if (spec.mode === 'glb_3d') {
+      const src = spec.glb?.dataUrl || spec.glb?.url || '';
+      if (!src) return;
+      const seq = ++this.glbLoadSeq;
+      const loader = new GLTFLoader();
+      loader.setMeshoptDecoder(MeshoptDecoder);
+      loader.load(
+        src,
+        (gltf) => {
+          if (this.currentLoadout.communitySlotAccessories?.[slot]?.spec !== spec && seq !== this.glbLoadSeq) {
+            disposeObject3D(gltf.scene);
+            return;
+          }
+          disposeGroup(group);
+          const model = gltf.scene;
+          const box = new THREE.Box3().setFromObject(model);
+          const size = box.getSize(new THREE.Vector3());
+          const center = box.getCenter(new THREE.Vector3());
+          const maxDim = Math.max(0.05, size.x, size.y, size.z);
+          const targetSize = slot === 'headTop' ? 0.64 : slot === 'face' ? 0.66 : 0.48;
+          const normScale = (targetSize / maxDim) * (spec.glb?.scale ?? 1.0);
+
+          const pivot = new THREE.Group();
+          model.position.set(-center.x, slot === 'headTop' ? -box.min.y : -center.y, -center.z);
+          pivot.add(model);
+          pivot.scale.setScalar(normScale);
+          pivot.rotation.y = spec.glb?.facingYaw ?? 0;
+          pivot.position.set(
+            anchorX + (spec.glb?.offsetX ?? 0),
+            anchorY + (spec.glb?.offsetY ?? 0),
+            anchorZ + (spec.glb?.offsetZ ?? 0),
+          );
+          group.add(pivot);
+          if (spec.anim && spec.anim !== 'none') {
+            this.animatedNodes.push({ obj: pivot, kind: spec.anim, baseY: pivot.position.y });
+          }
+        },
+        undefined,
+        () => {
+          // ignore network/parse errors gracefully
+        },
+      );
+    }
+  }
+
   private rebuild(): void {
     disposeGroup(this.headGroup);
     disposeGroup(this.faceGroup);
@@ -1102,13 +1313,19 @@ export class AccessoryStage3D {
       this.engine.setHeadphones(Boolean(lo.headset));
     }
 
-    // 2) HeadTop hat / clip (custom uploaded OR built-in 3D)
+    // 2) HeadTop hat / clip (custom uploaded OR community Plaza accessory OR built-in 3D)
     if (allowSlot('headTop')) {
       const headT = getSlotTransform(lo, 'headTop');
       const customHead = lo.customSlotAccessories?.headTop;
+      const communityHead = lo.communitySlotAccessories?.headTop;
       if (customHead?.dataUrl) {
         this.applyGroupPivotTransform(this.headGroup, 0, 0.48, 0.16, headT, 0.42, 0.42);
         this.buildCustomSlotPlane(this.headGroup, customHead, 0, 0.48, 0.16, 0.46, 25);
+      } else if (communityHead?.spec) {
+        const anchorY = communityHead.spec.mode === 'sticker_2d' ? 0.48 : 0.41;
+        const anchorZ = communityHead.spec.mode === 'sticker_2d' ? 0.16 : 0;
+        this.buildCommunityAccessoryIntoGroup(this.headGroup, 'headTop', communityHead.spec, 0, anchorY, anchorZ, 0.46, 25);
+        this.applyGroupPivotTransform(this.headGroup, 0, anchorY, anchorZ, headT, 0.42, 0.42);
       } else if (lo.headTop) {
         const meta = getAccessoryMeta(lo.headTop);
         const col = lo.headTopColor || meta?.defaultColor || '#2d214a';
@@ -1118,27 +1335,37 @@ export class AccessoryStage3D {
       }
     }
 
-    // 3) Facewear (custom uploaded OR built-in 3D)
+    // 3) Facewear (custom uploaded OR community Plaza accessory OR built-in 3D)
     if (allowSlot('face')) {
       const faceT = getSlotTransform(lo, 'face');
       const customFace = lo.customSlotAccessories?.face;
+      const communityFace = lo.communitySlotAccessories?.face;
       const zFront = this.getSurfaceZ(0, 0.08) + 0.065;
       if (customFace?.dataUrl) {
         this.applyGroupPivotTransform(this.faceGroup, 0, 0.08, zFront, faceT, 0.36, 0.34);
         this.buildCustomSlotPlane(this.faceGroup, customFace, 0, 0.08, zFront, 0.34, 25);
+      } else if (communityFace?.spec) {
+        this.buildCommunityAccessoryIntoGroup(this.faceGroup, 'face', communityFace.spec, 0, 0.08, zFront, 0.34, 25);
+        this.applyGroupPivotTransform(this.faceGroup, 0, 0.08, zFront, faceT, 0.36, 0.34);
       } else if (lo.face) {
         this.buildFace(lo.face);
         this.applyGroupPivotTransform(this.faceGroup, 0, 0.08, zFront, faceT, 0.36, 0.34);
       }
     }
 
-    // 4) Neckwear (custom uploaded OR built-in 3D, GPU-synced via syncNeckTransform)
+    // 4) Neckwear (custom uploaded OR community Plaza accessory OR built-in 3D, GPU-synced via syncNeckTransform)
     this.engine.setCollar('none');
     if (allowSlot('neck')) {
       const customNeck = lo.customSlotAccessories?.neck;
+      const communityNeck = lo.communitySlotAccessories?.neck;
       if (customNeck?.dataUrl) {
         const { r: cr } = this.getCollarMetrics();
         this.buildCustomSlotPlane(this.neckGroup, customNeck, 0, -0.02, (cr + 0.06) * Z_SCALE_3D, 0.36, 24);
+        this.syncNeckTransform();
+      } else if (communityNeck?.spec) {
+        const { r: cr } = this.getCollarMetrics();
+        const neckZ = (cr + 0.045) * Z_SCALE_3D;
+        this.buildCommunityAccessoryIntoGroup(this.neckGroup, 'neck', communityNeck.spec, 0, -0.015, neckZ, 0.36, 24);
         this.syncNeckTransform();
       } else if (lo.neck) {
         const meta = getAccessoryMeta(lo.neck);
@@ -1221,10 +1448,12 @@ export class AccessoryStage3D {
     this.phase = (this.phase + dt * 2.6) % (Math.PI * 2);
 
     for (const item of this.animatedNodes) {
-      if (item.kind === 'halo') {
-        item.obj.position.y = item.baseY + Math.sin(this.phase) * 0.025;
-      } else if (item.kind === 'sprout') {
-        item.obj.rotation.z = Math.sin(this.phase * 1.2) * 0.09;
+      if (item.kind === 'halo' || item.kind === 'float') {
+        item.obj.position.y = item.baseY + Math.sin(this.phase) * 0.028;
+      } else if (item.kind === 'sprout' || item.kind === 'sway') {
+        item.obj.rotation.z = Math.sin(this.phase * 1.2) * 0.095;
+      } else if (item.kind === 'spin') {
+        item.obj.rotation.y = (item.obj.rotation.y + dt * 1.1) % (Math.PI * 2);
       }
     }
   }
@@ -1417,7 +1646,12 @@ export function drawAccessories2D(
 
   // 1) Neckwear (snugly hugs the live neck crease, plus per-slot X/Y/scale transform!)
   const customNeck = loadout.customSlotAccessories?.neck;
-  if ((customNeck?.dataUrl || loadout.neck) && peekP < 0.35) {
+  const communityNeckSpec = loadout.communitySlotAccessories?.neck?.spec;
+  const communityNeckUrl =
+    communityNeckSpec?.mode === 'sticker_2d'
+      ? communityNeckSpec.sticker?.dataUrl || communityNeckSpec.sticker?.url || ''
+      : '';
+  if ((customNeck?.dataUrl || communityNeckUrl || loadout.neck) && peekP < 0.35) {
     const nt = getSlotTransform(loadout, 'neck');
     ctx.save();
     ctx.translate(neck.x + purrShift + nt.x * 46, neck.y - nt.y * 42);
@@ -1425,6 +1659,11 @@ export function drawAccessories2D(
     ctx.scale(nt.scale, nt.scale);
     if (customNeck?.dataUrl) {
       drawCustomImage2D(ctx, customNeck.dataUrl, neckTurnX * 0.4, 4, 54);
+    } else if (communityNeckUrl) {
+      const sMult = communityNeckSpec?.sticker?.scale ?? 1;
+      const ox = (communityNeckSpec?.sticker?.offsetX ?? 0) * 60;
+      const oy = -(communityNeckSpec?.sticker?.offsetY ?? 0) * 60;
+      drawCustomImage2D(ctx, communityNeckUrl, neckTurnX * 0.4 + ox, 4 + oy, 54 * sMult);
     } else if (loadout.neck) {
       const meta = getAccessoryMeta(loadout.neck);
       const col = loadout.neckColor || meta?.defaultColor || '#d93b48';
@@ -1457,12 +1696,27 @@ export function drawAccessories2D(
   }
 
   const customFace = loadout.customSlotAccessories?.face;
+  const communityFaceSpec = loadout.communitySlotAccessories?.face?.spec;
+  const communityFaceUrl =
+    communityFaceSpec?.mode === 'sticker_2d'
+      ? communityFaceSpec.sticker?.dataUrl || communityFaceSpec.sticker?.url || ''
+      : '';
   if (customFace?.dataUrl) {
     const ft = getSlotTransform(loadout, 'face');
     ctx.save();
     ctx.translate(turnX * 0.5 + ft.x * 48, -ft.y * 44);
     ctx.scale(ft.scale, ft.scale);
     drawCustomImage2D(ctx, customFace.dataUrl, 0, 2, 46);
+    ctx.restore();
+  } else if (communityFaceUrl) {
+    const ft = getSlotTransform(loadout, 'face');
+    const sMult = communityFaceSpec?.sticker?.scale ?? 1;
+    const ox = (communityFaceSpec?.sticker?.offsetX ?? 0) * 60;
+    const oy = -(communityFaceSpec?.sticker?.offsetY ?? 0) * 60;
+    ctx.save();
+    ctx.translate(turnX * 0.5 + ft.x * 48, -ft.y * 44);
+    ctx.scale(ft.scale, ft.scale);
+    drawCustomImage2D(ctx, communityFaceUrl, ox, 2 + oy, 46 * sMult);
     ctx.restore();
   } else if (loadout.face) {
     const ft = getSlotTransform(loadout, 'face');
@@ -1474,12 +1728,27 @@ export function drawAccessories2D(
   }
 
   const customHeadTop = loadout.customSlotAccessories?.headTop;
+  const communityHeadSpec = loadout.communitySlotAccessories?.headTop?.spec;
+  const communityHeadUrl =
+    communityHeadSpec?.mode === 'sticker_2d'
+      ? communityHeadSpec.sticker?.dataUrl || communityHeadSpec.sticker?.url || ''
+      : '';
   if (customHeadTop?.dataUrl) {
     const ht = getSlotTransform(loadout, 'headTop');
     ctx.save();
     ctx.translate(ht.x * 56, -54 - ht.y * 56);
     ctx.scale(ht.scale, ht.scale);
     drawCustomImage2D(ctx, customHeadTop.dataUrl, 0, 0, 68);
+    ctx.restore();
+  } else if (communityHeadUrl) {
+    const ht = getSlotTransform(loadout, 'headTop');
+    const sMult = communityHeadSpec?.sticker?.scale ?? 1;
+    const ox = (communityHeadSpec?.sticker?.offsetX ?? 0) * 60;
+    const oy = -(communityHeadSpec?.sticker?.offsetY ?? 0) * 60;
+    ctx.save();
+    ctx.translate(ht.x * 56, -54 - ht.y * 56);
+    ctx.scale(ht.scale, ht.scale);
+    drawCustomImage2D(ctx, communityHeadUrl, ox, oy, 68 * sMult);
     ctx.restore();
   } else if (loadout.headTop) {
     const ht = getSlotTransform(loadout, 'headTop');

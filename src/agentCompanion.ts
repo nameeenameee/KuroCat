@@ -1,5 +1,11 @@
 import { catAudio } from './audio';
-import { resolveDisplayLabel } from './agentCompanionLabel';
+import { formatAgentUsageMeta, resolveDisplayLabel } from './agentCompanionLabel';
+import { t } from './i18n';
+
+function resolveCacheHitLabel(): string {
+  const localized = t('agent.cache_hit');
+  return localized && localized !== 'agent.cache_hit' ? localized : '缓存';
+}
 
 export type AgentStatusKind = 'working' | 'thinking' | 'waiting' | 'done' | 'error' | 'idle';
 export type AgentActionKind =
@@ -11,6 +17,7 @@ export type AgentActionKind =
   | 'chin'
   | 'dizzy'
   | 'curious'
+  | 'think'
   | 'sleep'
   | 'wake'
   | 'tail_pat';
@@ -31,6 +38,12 @@ export interface AgentCompanionEvent {
   sound?: boolean;
   ttlMs?: number;
   ts?: number;
+  cost?: number;
+  currency?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
 }
 
 export interface AgentCompanionTarget {
@@ -45,6 +58,7 @@ export interface AgentCompanionTarget {
   triggerDizzyDemo?(duration?: number): void;
   triggerWakeDemo?(): void;
   triggerTailPatDemo?(): void;
+  setThinkingMode?(active: boolean): void;
 }
 
 // Full-keyboard coding key pools split by left/right paw for natural randomized alternation
@@ -72,6 +86,7 @@ interface SessionBubble {
   key: string;
   label: string;
   text: string;
+  meta: string;
   tone: BubbleTone;
   status: AgentStatusKind;
   autoType: boolean;
@@ -184,6 +199,11 @@ export class AgentCompanionController {
   /** Cap tracked live sessions so identical sessions still count accurately up to ×12. */
   private static readonly MAX_SESSIONS = 12;
   private autoTyping = false;
+  private thinkingActive = false;
+  private thinkingDemoUntil = 0;
+  private thinkingDemoTimer: number | null = null;
+  private realUserInputResumeTimer: number | null = null;
+  private lastThinkingTarget: AgentCompanionTarget | null = null;
   private realUserInputUntil = 0;
   private typeTimer: number | null = null;
   private releaseTimers = new Set<number>();
@@ -204,9 +224,10 @@ export class AgentCompanionController {
     this.onLayoutChange = opts.onLayoutChange;
   }
 
-  /** Re-sync synthetic typing immediately when entering/leaving fishing or treat feeding. */
+  /** Re-sync synthetic typing & thinking pose immediately when entering/leaving fishing, treat feeding, or switching render engines. */
   public syncExternalActivityState(): void {
     this.syncTyping();
+    this.syncThinking();
   }
 
   public setPrivacyMode(active: boolean): void {
@@ -217,21 +238,27 @@ export class AgentCompanionController {
       this.releaseAllVirtualKeys();
       // Hide stack visually during password entry without wiping active session state (#128)
       this.bubbleEl?.classList.add('hidden');
+      this.syncThinking();
     } else {
       if (this.bubbles.size > 0) {
         this.bubbleEl?.classList.remove('hidden');
       }
       this.syncTyping();
+      this.syncThinking();
     }
     this.onLayoutChange?.();
   }
 
-  /** Pause synthetic coding keystrokes briefly so the user's real keyboard/mouse always wins. */
+  /** Pause synthetic coding keystrokes and thinking pose briefly so the user's real keyboard/mouse always wins. */
   public notifyRealUserInput(): void {
-    if (!this.autoTyping) return;
-    // Slightly longer than 2D's 2200ms mouse hold so user mouse/keyboard input never fights auto-typing (#128)
+    if (!this.autoTyping && !this.thinkingActive && !this.hasThinkingDemand()) return;
+    // Slightly longer than 2D's 2200ms mouse hold so user mouse/keyboard input never fights auto-typing or thinking (#128, #250)
     this.realUserInputUntil = performance.now() + 2400;
-    this.releaseAllVirtualKeys();
+    if (this.autoTyping) {
+      this.releaseAllVirtualKeys();
+    }
+    this.syncThinking();
+    this.armRealUserInputResumeTimer();
   }
 
   public handleEvent(ev: AgentCompanionEvent): void {
@@ -277,17 +304,19 @@ export class AgentCompanionController {
     const target = this.privacyPaused || typingBlocked ? null : this.getTarget();
     const is3d = this.is3DTarget();
     const ttl = Math.max(1200, Math.min(300_000, ev.ttlMs ?? 6500));
+    const meta = formatAgentUsageMeta(ev, resolveCacheHitLabel());
 
     if (ev.kind === 'action' && ev.action) {
       this.activeStatus = 'idle';
       this.dispatchAction(ev.action, target, is3d);
       if (ev.text) {
-        this.showBubble(sessionKey, displayLabel, ev.text, 'info', 'idle', false, ttl);
+        this.showBubble(sessionKey, displayLabel, ev.text, meta, 'info', 'idle', false, ttl);
       }
       if (!this.privacyPaused && ev.sound && this.allowSound()) {
         this.playNoticeThrottled(ev.action === 'angry' ? 'error' : 'done');
       }
       this.syncTyping();
+      this.syncThinking();
       return;
     }
 
@@ -298,6 +327,7 @@ export class AgentCompanionController {
           sessionKey,
           displayLabel,
           ev.text,
+          meta,
           'info',
           existing?.status ?? 'idle',
           existing?.autoType ?? false,
@@ -307,11 +337,13 @@ export class AgentCompanionController {
         this.hideBubble(sessionKey);
       }
       this.syncTyping();
+      this.syncThinking();
       return;
     }
 
     const status = (rawStatus || 'idle') as AgentStatusKind;
     this.activeStatus = status;
+    this.cancelThinkingDemo();
 
     switch (status) {
       case 'working': {
@@ -321,6 +353,7 @@ export class AgentCompanionController {
           sessionKey,
           displayLabel,
           ev.text || '写代码中…',
+          meta,
           'working',
           'working',
           wantAutoType,
@@ -331,11 +364,16 @@ export class AgentCompanionController {
       case 'thinking': {
         guard.doneAt = 0;
         const wantAutoType = Boolean(ev.autoType);
-        target?.triggerCuriousDemo(is3d ? 2.6 : 2600);
+        // Continuous chin-rest thinking pose is driven via `syncThinking()` (`setThinkingMode(true)`),
+        // rather than a short 2.6 s curious burst. Only gently wake engines lacking `setThinkingMode`.
+        if (target && !target.setThinkingMode) {
+          target.triggerWakeDemo?.();
+        }
         this.showBubble(
           sessionKey,
           displayLabel,
           ev.text || '思考中…',
+          meta,
           'thinking',
           'thinking',
           wantAutoType,
@@ -350,6 +388,7 @@ export class AgentCompanionController {
           sessionKey,
           displayLabel,
           ev.text || '等你确认操作',
+          meta,
           'waiting',
           'waiting',
           false,
@@ -371,6 +410,7 @@ export class AgentCompanionController {
           sessionKey,
           displayLabel,
           ev.text || '任务完成！',
+          meta,
           'done',
           'done',
           false,
@@ -387,6 +427,7 @@ export class AgentCompanionController {
           sessionKey,
           displayLabel,
           ev.text || '任务出错了',
+          meta,
           'error',
           'error',
           false,
@@ -400,7 +441,7 @@ export class AgentCompanionController {
       default: {
         guard.doneAt = nowPerf;
         if (ev.text) {
-          this.showBubble(sessionKey, displayLabel, ev.text, 'info', 'idle', false, ev.ttlMs ?? 3_200);
+          this.showBubble(sessionKey, displayLabel, ev.text, meta, 'info', 'idle', false, ev.ttlMs ?? 3_200);
         } else {
           this.hideBubble(sessionKey);
         }
@@ -408,8 +449,9 @@ export class AgentCompanionController {
       }
     }
 
-    // Reconcile pet typing animation across all live sessions (OR logic)
+    // Reconcile pet typing & thinking animations across all live sessions (OR logic; typing wins over thinking)
     this.syncTyping();
+    this.syncThinking();
   }
 
   private dispatchAction(
@@ -417,8 +459,19 @@ export class AgentCompanionController {
     target: AgentCompanionTarget | null,
     is3d: boolean,
   ): void {
+    const normalized = action.toLowerCase();
+    if (normalized === 'think' || normalized === 'thinking') {
+      if (!target) return;
+      this.startThinkingDemo(3500);
+      return;
+    }
+    const hadDemo = this.thinkingDemoUntil > 0 || this.thinkingDemoTimer !== null;
+    this.cancelThinkingDemo();
+    if (hadDemo) {
+      this.syncThinking();
+    }
     if (!target) return;
-    switch (action.toLowerCase()) {
+    switch (normalized) {
       case 'happy':
       case 'pet':
         if (target.triggerHappyDemo) {
@@ -619,9 +672,12 @@ export class AgentCompanionController {
     el.className = 'agent-bubble';
     el.dataset.tone = 'info';
     el.dataset.session = groupKey;
+    el.dataset.hasMeta = '0';
     const text = document.createElement('span');
     text.className = 'agent-bubble-text';
-    el.append(text);
+    const meta = document.createElement('span');
+    meta.className = 'agent-bubble-meta hidden';
+    el.append(text, meta);
     return el;
   }
 
@@ -653,10 +709,10 @@ export class AgentCompanionController {
 
     const groups = new Map<
       string,
-      { groupKey: string; label: string; text: string; tone: BubbleTone; count: number }
+      { groupKey: string; label: string; text: string; meta: string; tone: BubbleTone; count: number }
     >();
     for (const b of this.bubbles.values()) {
-      const groupKey = `${b.tone}\0${b.label}\0${b.text}`;
+      const groupKey = `${b.tone}\0${b.label}\0${b.text}\0${b.meta}`;
       const prev = groups.get(groupKey);
       if (prev) {
         prev.count += 1;
@@ -665,6 +721,7 @@ export class AgentCompanionController {
           groupKey,
           label: b.label,
           text: b.text,
+          meta: b.meta,
           tone: b.tone,
           count: 1,
         });
@@ -766,6 +823,33 @@ export class AgentCompanionController {
         textEl.textContent = formatted;
         contentChanged = true;
       }
+      const hasMetaVal = g.meta ? '1' : '0';
+      if (el.dataset.hasMeta !== hasMetaVal) {
+        el.dataset.hasMeta = hasMetaVal;
+        contentChanged = true;
+      }
+      const metaEl = el.querySelector('.agent-bubble-meta') as HTMLSpanElement | null;
+      if (metaEl) {
+        if (g.meta) {
+          if (metaEl.textContent !== g.meta) {
+            metaEl.textContent = g.meta;
+            contentChanged = true;
+          }
+          if (metaEl.classList.contains('hidden')) {
+            metaEl.classList.remove('hidden');
+            contentChanged = true;
+          }
+        } else {
+          if (metaEl.textContent !== '') {
+            metaEl.textContent = '';
+            contentChanged = true;
+          }
+          if (!metaEl.classList.contains('hidden')) {
+            metaEl.classList.add('hidden');
+            contentChanged = true;
+          }
+        }
+      }
     }
 
     for (const leftover of recyclable) {
@@ -791,6 +875,7 @@ export class AgentCompanionController {
     key: string,
     label: string,
     text: string,
+    meta: string,
     tone: BubbleTone,
     status: AgentStatusKind,
     autoType: boolean,
@@ -800,12 +885,13 @@ export class AgentCompanionController {
 
     let entry = this.bubbles.get(key);
     if (!entry) {
-      entry = { key, label, text, tone, status, autoType, ttlTimer: null };
+      entry = { key, label, text, meta, tone, status, autoType, ttlTimer: null };
       this.bubbles.set(key, entry);
       this.enforceCap(key);
     } else {
       entry.label = label;
       entry.text = text;
+      entry.meta = meta;
       entry.tone = tone;
       entry.status = status;
       entry.autoType = autoType;
@@ -827,6 +913,7 @@ export class AgentCompanionController {
       this.activeStatus = 'idle';
     }
     this.syncTyping();
+    this.syncThinking();
     this.renderGroupedBubbles(animate);
   }
 
@@ -847,14 +934,64 @@ export class AgentCompanionController {
     }
     this.groupEls.clear();
     this.activeStatus = 'idle';
+    this.cancelThinkingDemo();
+    this.syncThinking();
     this.bubbleEl?.classList.add('hidden');
     this.onLayoutChange?.();
+  }
+
+  private hasThinkingSession(): boolean {
+    for (const b of this.bubbles.values()) {
+      if (b.status === 'thinking') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasThinkingDemand(): boolean {
+    return performance.now() < this.thinkingDemoUntil || this.hasThinkingSession();
+  }
+
+  private startThinkingDemo(durationMs = 3500): void {
+    if (this.thinkingDemoTimer !== null) {
+      window.clearTimeout(this.thinkingDemoTimer);
+      this.thinkingDemoTimer = null;
+    }
+    this.thinkingDemoUntil = performance.now() + durationMs;
+    this.thinkingDemoTimer = window.setTimeout(() => {
+      this.thinkingDemoTimer = null;
+      this.thinkingDemoUntil = 0;
+      this.syncThinking();
+    }, durationMs + 20);
+    this.syncThinking();
+  }
+
+  private cancelThinkingDemo(): void {
+    if (this.thinkingDemoTimer !== null) {
+      window.clearTimeout(this.thinkingDemoTimer);
+      this.thinkingDemoTimer = null;
+    }
+    this.thinkingDemoUntil = 0;
+  }
+
+  private armRealUserInputResumeTimer(): void {
+    if (this.realUserInputResumeTimer !== null) {
+      window.clearTimeout(this.realUserInputResumeTimer);
+      this.realUserInputResumeTimer = null;
+    }
+    const remaining = Math.max(20, Math.ceil(this.realUserInputUntil - performance.now()) + 20);
+    this.realUserInputResumeTimer = window.setTimeout(() => {
+      this.realUserInputResumeTimer = null;
+      this.syncThinking();
+    }, remaining);
   }
 
   /** OR logic across live sessions: keep typing animation active as long as any session wants it. */
   private syncTyping(): void {
     if (this.privacyPaused || this.isTypingBlocked?.()) {
       this.stopAutoTyping();
+      this.syncThinking();
       return;
     }
     let anyAutoTyping = false;
@@ -868,6 +1005,44 @@ export class AgentCompanionController {
       this.startAutoTyping();
     } else {
       this.stopAutoTyping();
+    }
+    this.syncThinking();
+  }
+
+  /**
+   * Synchronizes the continuous chin-rest thinking pose across all live sessions.
+   * Active only when not privacy-paused, not typing-blocked, not auto-typing, and not yielding to
+   * recent real user input, while at least one session is in `thinking` (or a timed `think` demo is running).
+   */
+  private syncThinking(): void {
+    const now = performance.now();
+    const blocked =
+      this.privacyPaused ||
+      Boolean(this.isTypingBlocked?.()) ||
+      this.autoTyping ||
+      now < this.realUserInputUntil;
+    const target = this.getTarget();
+    const wantThinking =
+      !blocked && target !== null && (now < this.thinkingDemoUntil || this.hasThinkingSession());
+
+    if (this.lastThinkingTarget && this.lastThinkingTarget !== target) {
+      if (this.thinkingActive) {
+        this.lastThinkingTarget.setThinkingMode?.(false);
+      }
+      this.lastThinkingTarget = null;
+      this.thinkingActive = false;
+    }
+
+    if (wantThinking === this.thinkingActive) {
+      return;
+    }
+    this.thinkingActive = wantThinking;
+    if (wantThinking) {
+      this.lastThinkingTarget = target;
+      target?.setThinkingMode?.(true);
+    } else {
+      (this.lastThinkingTarget ?? target)?.setThinkingMode?.(false);
+      this.lastThinkingTarget = null;
     }
   }
 
@@ -889,8 +1064,14 @@ export class AgentCompanionController {
   }
 
   public dispose(): void {
+    this.cancelThinkingDemo();
+    if (this.realUserInputResumeTimer !== null) {
+      window.clearTimeout(this.realUserInputResumeTimer);
+      this.realUserInputResumeTimer = null;
+    }
     this.stopAutoTyping();
     this.hideBubble();
+    this.syncThinking();
     this.sessionGuards.clear();
   }
 }

@@ -429,9 +429,10 @@ fn resolve_overlay_zorder_anchor(on_top: bool) -> HWND {
     }
 }
 
-/// Keeps the clipped WebView2 overlay (`#santa-hat-bubble`, `#update-toast`, `#context-menu`,
-/// `#fishing-top-bar`, etc.) strictly above `ulw_hwnd` whenever `ulw_hwnd` changes Z-order
-/// (e.g. periodic `reassert_topmost()`, `set_always_on_top()`, or `set_visible(true)`).
+/// Keeps the clipped WebView2 overlay (`#agent-bubble`, `#santa-hat-bubble`, `#update-toast`,
+/// `#context-menu`, `#fishing-top-bar`, etc.) strictly above `ulw_hwnd` whenever `ulw_hwnd`
+/// changes Z-order (e.g. periodic `reassert_topmost()`, `set_always_on_top()`, or `set_visible(true)`),
+/// while keeping any open floating side panel (`menu` / `wardrobe`) above the clipped overlay.
 fn sync_overlay_zorder(on_top: bool) {
     if !hub().overlay_active.load(Ordering::Relaxed) {
         return;
@@ -450,6 +451,37 @@ fn sync_overlay_zorder(on_top: bool) {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                     );
+                }
+            }
+        }
+        if on_top {
+            let state = app.state::<AppState>();
+            for (flag, label) in [
+                (&state.menu_open, "menu"),
+                (&state.wardrobe_open, "wardrobe"),
+            ] {
+                if flag.load(Ordering::Acquire) {
+                    if let Some(panel) = app.get_webview_window(label) {
+                        if let Ok(phwnd) = panel.hwnd() {
+                            let h = phwnd.0 as HWND;
+                            unsafe {
+                                if IsWindowVisible(h) != 0 {
+                                    let _ = SetWindowPos(
+                                        h,
+                                        HWND_TOPMOST,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOMOVE
+                                            | SWP_NOSIZE
+                                            | SWP_NOACTIVATE
+                                            | SWP_ASYNCWINDOWPOS,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

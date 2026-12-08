@@ -291,7 +291,8 @@
     "inline_acc_empty": "Hüte, Brillen & Schleifen aus dem Studio importieren",
     "inline_noncat_gear_note": "Katzen-Zubehör ist für diesen Charakter nicht verfügbar",
     "section_gear_acc": "Zubehör",
-    "section_display_size": "Anzeige & Größe"
+    "section_display_size": "Anzeige & Größe",
+    "update_changelog_title": "Änderungen in v{ver} anzeigen"
   },
   "privacy": {
     "keys_hidden": "🔒 Passwort · Tasten verborgen",
@@ -327,7 +328,11 @@
     "treat_hint_track": "Am Maul gedrückt halten zum Ausdrücken · Rechtsklick/Esc stopp",
     "treat_hint_licking": "Schleckt genüsslich {pct}% 😋",
     "treat_hint_impatient": "💢 Drück weiter! Linke Maustaste halten",
-    "treat_hint_afterglow": "✨ Alles aufgegessen! So glücklich 💛"
+    "treat_hint_afterglow": "✨ Alles aufgegessen! So glücklich 💛",
+    "btn_changelog": "Neuigkeiten ↗",
+    "changelog_title": "Vollständige Versionshinweise öffnen",
+    "btn_details": "Details",
+    "btn_details_collapse": "Weniger"
   },
   "tray": {
     "tooltip": "KuroCat",
@@ -511,5 +516,8 @@
   "knitting": {
     "unlock_bubble": "Während deiner Pause habe ich selbst eine Nikolausmütze gestrickt!",
     "close_title": "Schließen"
+  },
+  "agent": {
+    "cache_hit": "Cache"
   }
 }

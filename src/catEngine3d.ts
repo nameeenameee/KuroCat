@@ -100,7 +100,7 @@ interface Popup3D {
 
 interface Fx3D {
   sprite: THREE.Sprite;
-  kind: 'bang' | 'dust' | 'z' | 'heart' | 'sparkle' | 'sneeze' | 'clash' | 'sweat';
+  kind: 'bang' | 'dust' | 'z' | 'heart' | 'sparkle' | 'sneeze' | 'clash' | 'sweat' | 'think';
   vel: THREE.Vector3;
   t0: number;
   dur: number;
@@ -284,7 +284,7 @@ function getPopupTexture(text: string): { tex: THREE.CanvasTexture; aspect: numb
 }
 
 function getFxTexture(
-  kind: 'z' | 'anger' | 'bang' | 'dust' | 'heart' | 'sparkle' | 'sneeze' | 'sweat' | 'clash' | 'dizzyStar',
+  kind: 'z' | 'anger' | 'bang' | 'dust' | 'heart' | 'sparkle' | 'sneeze' | 'sweat' | 'clash' | 'dizzyStar' | 'think',
 ): THREE.CanvasTexture {
   const key = `fx:${kind}`;
   const hit = spriteTexCache.get(key);
@@ -428,6 +428,31 @@ function getFxTexture(
     g.lineWidth = 10;
     g.lineJoin = 'round';
     g.stroke();
+  } else if (kind === 'think') {
+    // Rising graduated thought bubble cluster (`• o O`) with soft cream-white/lavender glow & crisp dark outline
+    const dots: Array<[number, number, number, number]> = [
+      [28, 98, 10, 5.5],
+      [54, 72, 16, 6.5],
+      [88, 39, 25, 7.5],
+    ];
+    for (const [cx, cy, r, lw] of dots) {
+      const grad = g.createRadialGradient(cx - r * 0.3, cy - r * 0.32, r * 0.12, cx, cy, r);
+      grad.addColorStop(0, '#ffffff');
+      grad.addColorStop(0.55, '#f6f2ff');
+      grad.addColorStop(1, '#dcd3fc');
+      g.beginPath();
+      g.arc(cx, cy, r, 0, Math.PI * 2);
+      g.fillStyle = grad;
+      g.fill();
+      g.lineWidth = lw;
+      g.strokeStyle = '#242038';
+      g.stroke();
+
+      g.beginPath();
+      g.arc(cx - r * 0.3, cy - r * 0.3, Math.max(2.2, r * 0.22), 0, Math.PI * 2);
+      g.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      g.fill();
+    }
   } else {
     g.beginPath();
     g.arc(64, 64, 44, 0, Math.PI * 2);
@@ -1757,6 +1782,10 @@ export class KuroCatEngine3D {
   private wakeAt = -100;
   private nextBlink = 2.8;
   private nextZ = 0;
+  private agentThinking = false;
+  private thinkAmt = 0;
+  private thinkPhase = 0;
+  private nextThinkFx = 0;
   private privacyClose = 0;
 
   private strokes: number[] = [];
@@ -1979,6 +2008,8 @@ export class KuroCatEngine3D {
     knitAmt: 0,
     knitPhase: 0,
     knitGlanceAmt: 0,
+    thinkAmt: 0,
+    thinkPhase: 0,
     renderStyle: '3d',
     skin: {
       id: 'black',
@@ -4188,6 +4219,8 @@ export class KuroCatEngine3D {
       this.fxList.some((fx) => fx.kind !== 'z') ||
       (this.sleepAmt > 0.02 && this.sleepAmt < 0.98) ||
       (this.knitAmt > 0.01 && this.knitAmt < 0.96) ||
+      this.thinkAmt > 0.02 ||
+      this.agentThinking ||
       this.elapsed < this.santaHatPopUntil ||
       (this.privacyClose > 0.01 && this.privacyClose < 0.99) ||
       (this.privacyMode && this.elapsed - this.privacyTypingAt < 0.5) ||
@@ -4276,6 +4309,7 @@ export class KuroCatEngine3D {
       !handoverPending &&
       !this.externalRenderHook &&
       !this.knittingActive &&
+      !this.agentThinking &&
       sleepDurMs >= 600_000 &&
       this.popups.length === 0 &&
       this.fxList.length === 0
@@ -5578,6 +5612,27 @@ export class KuroCatEngine3D {
       this.popups.length = 0;
     }
     this.wakeRendering();
+  }
+
+  public setThinkingMode(active: boolean): void {
+    const changed = this.agentThinking !== active;
+    this.agentThinking = active;
+    if (active) {
+      this.lastInput = this.elapsed;
+      this.asleep = false;
+      this.idleAct = null;
+      this.yawnCountThisIdle = 0;
+      this.dozeDoneThisIdle = false;
+      if (this.knittingActive) {
+        this.stopKnittingInternal(false);
+      }
+      if (changed) {
+        this.nextThinkFx = this.elapsed + 0.45;
+      }
+      this.wakeRendering();
+    } else if (changed) {
+      this.wakeRendering();
+    }
   }
 
   public addOrbitDelta(dAzDeg: number, dElDeg: number): void {
@@ -7795,7 +7850,7 @@ export class KuroCatEngine3D {
   }
 
   private spawnFx(
-    kind: 'bang' | 'dust' | 'z' | 'heart' | 'sparkle' | 'sneeze' | 'clash' | 'sweat',
+    kind: 'bang' | 'dust' | 'z' | 'heart' | 'sparkle' | 'sneeze' | 'clash' | 'sweat' | 'think',
     pos: THREE.Vector3,
     vel: THREE.Vector3,
     size: number,
@@ -8038,6 +8093,7 @@ export class KuroCatEngine3D {
     const sleepAfterSec = this.embedded ? 20 : 28;
     const idleSec = t - this.lastInput;
     const blockingSleepExternal =
+      this.agentThinking ||
       scruffWanted ||
       dizzyActive ||
       peekWanted ||
@@ -8133,7 +8189,10 @@ export class KuroCatEngine3D {
     this.knitGlanceAmt += (wantKnitGlance - this.knitGlanceAmt) * approach(wantKnitGlance ? 6.5 : 4.5, dt);
     if (this.knitGlanceAmt < 0.002 && !wantKnitGlance) this.knitGlanceAmt = 0;
 
-    const wantSleep = this.asleep && !this.knittingActive && !this.privacyMode && !scruffWanted && !dizzyActive ? 1 : 0;
+    const wantSleep =
+      this.asleep && !this.knittingActive && !this.agentThinking && !this.privacyMode && !scruffWanted && !dizzyActive
+        ? 1
+        : 0;
     this.sleepAmt += (wantSleep - this.sleepAmt) * approach(wantSleep ? 1.5 : 6.5, dt);
     if (this.sleepAmt < 0.002 && !wantSleep) this.sleepAmt = 0;
 
@@ -8202,10 +8261,11 @@ export class KuroCatEngine3D {
     const cross = clamp(this.sCross.step(this.isCross ? 1 : 0, dt), 0, 1);
 
     // Calm idle fidgets & feline life vignettes (doze, yawn, stretch, groom, knead!)
-    if (isNaiwa) this.idleAct = null;
+    if (isNaiwa || this.agentThinking) this.idleAct = null;
     if (this.idleAct && t > this.idleAct.t0 + this.idleAct.dur) this.idleAct = null;
     if (
       !isNaiwa &&
+      !this.agentThinking &&
       !this.idleAct &&
       !this.asleep &&
       !this.knittingActive &&
@@ -8590,6 +8650,28 @@ export class KuroCatEngine3D {
       mousing && !peekWanted && scruff < 0.08 && !gamepadHolding && !this.asleep && !this.privacyMode ? 1 : 0;
     const mouseLean = clamp(this.sMouseLean.step(wantMouseLean, dt), 0, 1.15) * peekCalm * (1 - scruff);
 
+    // Continuous AI-companion "Thinking (思考中)" state (yields cleanly to user interactions, strict phase accumulation)
+    const wantThink =
+      this.agentThinking &&
+      !this.privacyMode &&
+      !this.treatActive &&
+      !this.isCross &&
+      !scruffWanted &&
+      !dizzyActive &&
+      !boopActive &&
+      !chinActive &&
+      !petActive &&
+      peek < 0.05 &&
+      !peekWanted &&
+      !typingActive &&
+      !gamepadHolding &&
+      !this.externalRenderHook;
+    this.thinkAmt += ((wantThink ? 1 : 0) - this.thinkAmt) * approach(wantThink ? 5.5 : 8.5, dt);
+    if (this.thinkAmt < 0.002 && !wantThink) this.thinkAmt = 0;
+    if (this.thinkAmt > 0.005) {
+      this.thinkPhase = (this.thinkPhase + dt * 1.45) % (Math.PI * 2);
+    }
+
     let targetShift = 0;
     if (scruff > 0.08) targetShift = -this.scruffSwing * 0.19 * scruff;
     else if (peekWanted) targetShift = 0;
@@ -8860,6 +8942,14 @@ export class KuroCatEngine3D {
         targetGazeY = mix(targetGazeY, 0.14, g * 0.75);
       }
     }
+    if (this.thinkAmt > 0.005) {
+      const ta = this.thinkAmt;
+      targetRoll += (0.11 + Math.sin(this.thinkPhase) * 0.032) * ta;
+      targetPitch += -0.08 * ta;
+      targetYaw += (-0.10 + Math.sin(this.thinkPhase * 0.5) * 0.06) * ta;
+      targetGazeX = mix(targetGazeX, -0.40 + Math.sin(this.thinkPhase * 0.5) * 0.20, ta * 0.82);
+      targetGazeY = mix(targetGazeY, 0.38, ta * 0.82);
+    }
 
     const wakeEl = t - this.wakeAt;
     const wakeShake = wakeEl >= 0 && wakeEl < 0.55 ? Math.sin(wakeEl * 36) * 0.20 * (1 - wakeEl / 0.55) : 0;
@@ -9001,6 +9091,7 @@ export class KuroCatEngine3D {
     const earTarget =
       0.12 * this.excite * (1 - cross) +
       0.16 * curious +
+      0.08 * this.thinkAmt +
       0.14 * peek * (0.4 + 0.6 * this.peekHover) * (1 - this.privacyClose) +
       (this.treatActive && (this.treatPhase === 'tracking' || this.treatPhase === 'approach') ? 0.16 : 0) -
       0.20 * this.treatBlissAmt -
@@ -9021,10 +9112,17 @@ export class KuroCatEngine3D {
       const flick = act && act.kind === 'ear' && act.side === e.s ? earFlick : 0;
       const groomPress = e.s < 0 ? this.groomEarPressL : this.groomEarPressR;
       const airplaneFold = cross * 0.56 + scruff * 0.16 + groomPress * 0.52;
+      const thinkEarAsym =
+        this.thinkAmt > 0.005
+          ? this.thinkAmt *
+            (e.s > 0
+              ? 0.055 + Math.sin(this.thinkPhase * 1.5) * 0.024
+              : -0.032 + Math.cos(this.thinkPhase) * 0.016)
+          : 0;
       if (isFloppyEar) {
         // Hanging ears swing gently outward on excitement/wag/curiosity instead of clipping inward into cheeks!
-        e.group.rotation.z = -e.s * (e.tilt - airplaneFold * 0.25 - earState * 0.24 + flick * 0.75);
-        e.group.rotation.x = -0.02 + cross * 0.08 + curious * 0.06;
+        e.group.rotation.z = -e.s * (e.tilt - airplaneFold * 0.25 - earState * 0.24 + flick * 0.75 - thinkEarAsym * 0.55);
+        e.group.rotation.x = -0.02 + cross * 0.08 + curious * 0.06 + 0.03 * this.thinkAmt;
         e.group.position.set(
           e.s * (this.earMountX + cross * 0.03),
           this.earMountY - cross * 0.02 - groomPress * 0.02,
@@ -9032,16 +9130,16 @@ export class KuroCatEngine3D {
         );
       } else if (isFoldedEar) {
         // Forward-folded Scottish Fold flap stays proud of the forehead while twitching softly
-        e.group.rotation.z = -e.s * (e.tilt + airplaneFold * 0.26 - earState * 0.14 + flick * 0.55);
-        e.group.rotation.x = cross * 0.06 - this.yawnAmt * 0.04 + curious * 0.05;
+        e.group.rotation.z = -e.s * (e.tilt + airplaneFold * 0.26 - earState * 0.14 + flick * 0.55 - thinkEarAsym * 0.6);
+        e.group.rotation.x = cross * 0.06 - this.yawnAmt * 0.04 + curious * 0.05 + 0.03 * this.thinkAmt;
         e.group.position.set(
           e.s * (this.earMountX + cross * 0.02),
           this.earMountY - cross * 0.015 - groomPress * 0.015,
           this.earMountZ,
         );
       } else {
-        e.group.rotation.z = -e.s * (e.tilt + airplaneFold - earState * 0.28 + flick);
-        e.group.rotation.x = -0.06 - cross * 0.14 - this.yawnAmt * 0.16 + curious * 0.10;
+        e.group.rotation.z = -e.s * (e.tilt + airplaneFold - earState * 0.28 + flick - thinkEarAsym);
+        e.group.rotation.x = -0.06 - cross * 0.14 - this.yawnAmt * 0.16 + curious * 0.10 + 0.04 * this.thinkAmt;
         e.group.position.set(
           e.s * (this.earMountX + cross * 0.06 + scruff * 0.02),
           this.earMountY - cross * 0.045 - groomPress * 0.035,
@@ -9398,6 +9496,21 @@ export class KuroCatEngine3D {
         !activeForStretch &&
         !activeForKnead &&
         this.knitAmt > 0.06;
+      const activeForThink =
+        !isLeft &&
+        wantThink &&
+        !activeForPrivacy &&
+        !activeForTreat &&
+        !activeForScruff &&
+        !activeForPeek &&
+        !activeForKey &&
+        !activeForMouse &&
+        !activeForGamepad &&
+        !activeForGroom &&
+        !activeForStretch &&
+        !activeForKnead &&
+        !activeForKnit &&
+        this.thinkAmt > 0.08;
 
       const wantTuck =
         !activeForPrivacy &&
@@ -9410,7 +9523,8 @@ export class KuroCatEngine3D {
         !activeForGamepad &&
         !activeForStretch &&
         !activeForKnead &&
-        !activeForKnit
+        !activeForKnit &&
+        !activeForThink
           ? 1
           : 0;
       paw.tuckWeight += (wantTuck - paw.tuckWeight) * approach(wantTuck ? 6.5 : 20, dt);
@@ -9607,6 +9721,18 @@ export class KuroCatEngine3D {
         return;
       }
 
+      if (activeForThink) {
+        // Adorable chin-rest ("托腮") pose: viewer-right paw tucked under lower-right cheek/chin in headMount space
+        const bob = Math.sin(this.thinkPhase * 2.0) * 0.010;
+        const cx = 0.24;
+        const cy = -0.15;
+        const cz = this.surfaceZ(cx, cy) + 0.115;
+        this.tmpV1.set(cx, cy + bob, cz).applyMatrix4(this.headMount.matrixWorld);
+        paw.pos.copy(paw.spring.step(this.tmpV1, dt));
+        paw.last.copy(paw.pos);
+        return;
+      }
+
       if (activeForMouse) {
         const mt = this.desk.mouseTopWorld(this.tmpV1);
         paw.pos.copy(paw.spring.step(mt, dt));
@@ -9768,7 +9894,17 @@ export class KuroCatEngine3D {
         mix(mix(mix(0.095, 0.106, scruffBlend), 0.150, peek), 0.088, privacyCover) * pawScale,
         mix(mix(0.134, 0.126, scruffBlend), 0.162, privacyCover) * pawScale,
       );
-      const baseRx = scruffBlend * 0.64;
+      const thinkCup =
+        arm.s > 0 &&
+        this.thinkAmt > 0.05 &&
+        !this.privacyMode &&
+        !this.treatActive &&
+        !gamepadHolding &&
+        scruff < 0.12 &&
+        peek < 0.25
+          ? this.thinkAmt * (1 - tuck)
+          : 0;
+      const baseRx = scruffBlend * 0.64 - thinkCup * 0.26;
       const baseRy =
         Math.atan2(arm.hand.x - arm.c2.x, Math.max(0.1, arm.hand.z - arm.c2.z)) *
         0.42 *
@@ -9912,6 +10048,8 @@ export class KuroCatEngine3D {
       fs.knitAmt = this.knitAmt;
       fs.knitPhase = this.knitPhase;
       fs.knitGlanceAmt = this.knitGlanceAmt;
+      fs.thinkAmt = this.thinkAmt;
+      fs.thinkPhase = this.thinkPhase;
       fs.renderStyle = this.renderStyle;
       if (this.currentSkin) fs.skin = this.currentSkin;
 
@@ -9973,6 +10111,13 @@ export class KuroCatEngine3D {
       this.spawnFx('z', zPos, new THREE.Vector3(0.08, 0.36, 0), 0.22, 2.3);
     }
 
+    if (this.thinkAmt > 0.65 && this.peekAmt < 0.1 && t >= this.nextThinkFx) {
+      this.nextThinkFx = t + 1.25;
+      this.headMount.updateMatrixWorld(false);
+      const tPos = this.tmpFxPos.set(0.60, 0.48, 0.18).applyMatrix4(this.headMount.matrixWorld);
+      this.spawnFx('think', tPos, new THREE.Vector3(0.06, 0.26, 0), 0.34, 1.95);
+    }
+
     this.updateTransientFx(dt, t);
   }
 
@@ -10011,6 +10156,12 @@ export class KuroCatEngine3D {
         const sc = fx.size * (0.65 + 0.65 * u);
         fx.sprite.scale.set(sc, sc, 1);
         fx.sprite.material.opacity = smoothstep(0, 0.18, u) * (1 - smoothstep(0.62, 1, u));
+      } else if (fx.kind === 'think') {
+        fx.sprite.position.x = fx.baseX + Math.sin(u * Math.PI * 1.8) * 0.05 + u * 0.06;
+        const pop = smoothstep(0, 0.24, u);
+        const sc = fx.size * (0.62 + 0.48 * pop + 0.14 * u);
+        fx.sprite.scale.set(sc, sc, 1);
+        fx.sprite.material.opacity = smoothstep(0, 0.18, u) * (1 - smoothstep(0.65, 1, u));
       } else if (fx.kind === 'heart') {
         fx.sprite.position.x = fx.baseX + Math.sin(u * Math.PI * 2.8) * 0.09;
         const pop = smoothstep(0, 0.18, u);

@@ -20,6 +20,7 @@ mod macos_window;
 mod mcp;
 mod obs;
 mod privacy;
+mod progress;
 mod tray;
 #[cfg(target_os = "macos")]
 mod trackpad;
@@ -43,7 +44,7 @@ use config::{
     try_save_settings, AppSettings,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Listener, LogicalSize, Manager, PhysicalPosition, Size, State};
@@ -1375,10 +1376,12 @@ pub struct AppState {
     pub dragging: Arc<AtomicBool>,
     pub mcp_enabled: Arc<AtomicBool>,
     pub update_banner_open: Arc<AtomicBool>,
+    pub update_banner_height_log: Arc<AtomicU32>,
     pub headroom_banner_open: Arc<AtomicBool>,
     pub treat_active: Arc<AtomicBool>,
     pub fishing_active: Arc<AtomicBool>,
     pub fishing_snapshot: Mutex<Option<serde_json::Value>>,
+    pub knitting_snapshot: Mutex<Option<serde_json::Value>>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
     pub peek_preview_edge: Arc<Mutex<String>>,
@@ -1744,7 +1747,7 @@ fn get_agent_hooks_config(state: State<'_, AppState>) -> String {
                 }
             },
             "memory_rule": format!(
-                "将以下规则保存为跨会话长期偏好（不要在用户目录创建临时脚本文件）：每次开始处理实质任务前，向 http://127.0.0.1:{}/hook 发送 UTF-8 JSON {{\"status\":\"working\",\"source\":\"豆包工作版\",\"text\":\"处理任务中…\"}}；需用户确认发 status:\"waiting\"；报错发 status:\"error\"；完成后发 status:\"done\",\"text\":\"任务完成！\"。",
+                "将以下规则保存为跨会话长期偏好（不要在用户目录创建临时脚本文件）：每次开始思考/规划任务前，向 http://127.0.0.1:{}/hook 发送 UTF-8 JSON {{\"status\":\"thinking\",\"source\":\"豆包工作版\",\"text\":\"思考中…\"}}；开始实际执行工具或写代码时发 status:\"working\"；需用户确认发 status:\"waiting\"；报错发 status:\"error\"；完成后发 status:\"done\",\"text\":\"任务完成！\"（若可用可附带 cost/currency/inputTokens/outputTokens/cacheReadTokens/cacheWriteTokens）。",
                 port
             )
         },
@@ -3086,6 +3089,11 @@ fn get_wardrobe_skin_assets(id: String) -> serde_json::Value {
 }
 
 #[tauri::command]
+fn get_wardrobe_accessory_spec(id: String) -> serde_json::Value {
+    wardrobe::load_accessory_spec(&id)
+}
+
+#[tauri::command]
 async fn import_wardrobe_skin(
     app: AppHandle,
     payload: serde_json::Value,
@@ -3318,6 +3326,24 @@ async fn import_wardrobe_accessory(
     equip: Option<bool>,
 ) -> Result<wardrobe::ImportAccessoryResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            let comm_mode = payload
+                .get("communitySpec")
+                .and_then(|v| v.get("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let dims_arr = payload.get("dimensions").and_then(|v| v.as_array());
+            let supports_2d = dims_arr
+                .map(|arr| arr.iter().any(|d| d.as_str() == Some("2d")))
+                .unwrap_or(true);
+            if matches!(comm_mode, "procedural_3d" | "glb_3d") || !supports_2d {
+                return Err(
+                    "该饰品为 3D 专属饰品，Windows 7 兼容模式仅支持 2D 渲染（可导入 2D 贴纸或通用饰品）"
+                        .to_string(),
+                );
+            }
+        }
         let state = app.state::<AppState>();
         let (active_breed, active_dim) = {
             let s = state.settings.lock().unwrap();
@@ -3613,14 +3639,41 @@ fn sync_fishing_state(
     app: AppHandle,
     state: State<'_, AppState>,
     snapshot: serde_json::Value,
-) {
-    *state.fishing_snapshot.lock().unwrap() = Some(snapshot.clone());
-    let _ = app.emit("kuro-fishing-state", snapshot);
+) -> serde_json::Value {
+    let canonical = progress::save_fishing_state(&snapshot).unwrap_or(snapshot);
+    *state.fishing_snapshot.lock().unwrap() = Some(canonical.clone());
+    let _ = app.emit("kuro-fishing-state", canonical.clone());
+    canonical
 }
 
 #[tauri::command]
 fn get_fishing_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
-    state.fishing_snapshot.lock().unwrap().clone()
+    let mut guard = state.fishing_snapshot.lock().unwrap();
+    if guard.is_none() {
+        *guard = progress::load_fishing_state();
+    }
+    guard.clone()
+}
+
+#[tauri::command]
+fn sync_knitting_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    snapshot: serde_json::Value,
+) -> serde_json::Value {
+    let canonical = progress::save_knitting_state(&snapshot).unwrap_or(snapshot);
+    *state.knitting_snapshot.lock().unwrap() = Some(canonical.clone());
+    let _ = app.emit("kuro-knitting-state", canonical.clone());
+    canonical
+}
+
+#[tauri::command]
+fn get_knitting_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
+    let mut guard = state.knitting_snapshot.lock().unwrap();
+    if guard.is_none() {
+        *guard = progress::load_knitting_state();
+    }
+    guard.clone()
 }
 
 #[tauri::command]
@@ -5330,8 +5383,14 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-fn set_update_banner_open(state: State<'_, AppState>, open: bool) {
+fn set_update_banner_open(state: State<'_, AppState>, open: bool, height_log: Option<f64>) {
     state.update_banner_open.store(open, Ordering::Relaxed);
+    let h = if open {
+        height_log.unwrap_or(54.0).round().clamp(54.0, 240.0) as u32
+    } else {
+        54
+    };
+    state.update_banner_height_log.store(h, Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -5363,9 +5422,25 @@ async fn install_update(app: AppHandle, info: updater::UpdateInfo) -> Result<(),
         .map_err(|e| format!("安装更新任务异常: {}", e))?
 }
 
+fn is_allowed_release_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    u.starts_with("https://github.com/qianyiai/KuroCat/")
+        || u.starts_with("https://kurocat.org/")
+        || u.starts_with("https://qianyi.one/kurocat/")
+}
+
 #[tauri::command]
-fn open_release_page(url: String) {
-    updater::open_url_in_browser(&url);
+fn open_release_page(url: Option<String>) {
+    let candidate = url.as_deref().unwrap_or("");
+    let safe = if is_allowed_release_url(candidate) {
+        candidate.trim()
+    } else {
+        "https://github.com/qianyiai/KuroCat/releases/latest"
+    };
+    updater::open_url_in_browser(safe);
 }
 
 #[derive(serde::Serialize)]
@@ -8052,6 +8127,16 @@ pub(crate) fn banner_hit_ry_limit(win_log_h: f64) -> f64 {
     (54.0 / win_log_h.max(1.0)).clamp(0.19, 0.55)
 }
 
+/// Dynamic top-banner hit-test limit supporting taller multi-line release-notes update cards
+/// (Issue #248) while keeping standard 54px pills identical to `banner_hit_ry_limit`.
+pub(crate) fn banner_hit_ry_limit_with_height(win_log_h: f64, banner_height_log: f64) -> f64 {
+    if banner_height_log <= 54.0 {
+        banner_hit_ry_limit(win_log_h)
+    } else {
+        (banner_height_log.clamp(54.0, 240.0) / win_log_h.max(1.0)).clamp(0.19, 0.90)
+    }
+}
+
 /// Logical vertical hit-test band from the top of the pet window (including any expanded
 /// `top_offset_log` bubble headroom apron) covering interactive headroom bubbles such as the
 /// one-time `#santa-hat-bubble` unlock speech bubble across normal, stacked, mini-scale, and
@@ -8207,6 +8292,7 @@ fn start_hit_test_loop(
     let peek_edge_state = app.state::<AppState>().peek_edge.clone();
     let treat_active = app.state::<AppState>().treat_active.clone();
     let fishing_active = app.state::<AppState>().fishing_active.clone();
+    let update_banner_height_log = app.state::<AppState>().update_banner_height_log.clone();
     let headroom_banner_open = app.state::<AppState>().headroom_banner_open.clone();
     let wardrobe_open = app.state::<AppState>().wardrobe_open.clone();
     std::thread::spawn(move || {
@@ -8637,6 +8723,9 @@ fn start_hit_test_loop(
                         scale_millis: (scale_l * 1000.0).round() as u16,
                         peek_edge: peek_l,
                         banner_open: is_banner_l,
+                        banner_height_log: update_banner_height_log
+                            .load(Ordering::Relaxed)
+                            .clamp(54, 240) as u16,
                         headroom_banner_open: is_headroom_banner_l,
                         top_offset_log,
                         left_offset_log,
@@ -9160,7 +9249,15 @@ fn start_hit_test_loop(
             }
 
             #[cfg(not(target_os = "linux"))]
-            let over_banner = is_banner && inside && ry <= banner_hit_ry_limit(win_log_h);
+            let over_banner = is_banner
+                && cx >= win_x
+                && cx <= win_x + (full_win_w as i32)
+                && ry >= 0.0
+                && ry
+                    <= banner_hit_ry_limit_with_height(
+                        win_log_h,
+                        f64::from(update_banner_height_log.load(Ordering::Relaxed)),
+                    );
             // The picker lives inside the pet window, unlike the separate side menu.
             #[cfg(not(target_os = "linux"))]
             let over_tail_picker =
@@ -10414,11 +10511,26 @@ pub fn run() {
     let is_first_run = !config::config_path().exists();
     updater::init_first_run_flag(is_first_run);
     let mut initial_settings = load_settings();
+    let mut initial_wardrobe = wardrobe::load_wardrobe_state();
+    let dropin_updated_settings =
+        wardrobe::ingest_dropin_packs(&mut initial_wardrobe, &mut initial_settings);
     #[cfg(windows)]
-    if win_needs_win7_ulw() && initial_settings.cat_breed == "naiwa" {
-        initial_settings.cat_breed = "black".to_string();
-        if !is_first_run {
-            save_settings(&initial_settings);
+    if win_needs_win7_ulw() {
+        let is_win7_unsupported_breed = initial_settings.cat_breed == "naiwa"
+            || initial_wardrobe.imported_skins.iter().any(|s| {
+                s.id == initial_settings.cat_breed
+                    && (s.has_procedural_3d
+                        || s.has_glb_3d
+                        || matches!(
+                            s.character_kind.as_deref(),
+                            Some("procedural_3d") | Some("glb_3d")
+                        ))
+            });
+        if is_win7_unsupported_breed {
+            initial_settings.cat_breed = "black".to_string();
+            if !is_first_run {
+                save_settings(&initial_settings);
+            }
         }
     }
     if is_first_run && initial_settings.autostart {
@@ -10427,6 +10539,8 @@ pub fn run() {
         if set_windows_autostart(true).is_err() {
             initial_settings.autostart = false;
         }
+        save_settings(&initial_settings);
+    } else if dropin_updated_settings {
         save_settings(&initial_settings);
     }
     let settings_arc = Arc::new(Mutex::new(initial_settings.clone()));
@@ -10450,7 +10564,7 @@ pub fn run() {
         .manage(bubble_headroom::BubbleHeadroom::default())
         .manage(AppState {
             settings: settings_arc,
-            wardrobe: Arc::new(Mutex::new(wardrobe::load_wardrobe_state())),
+            wardrobe: Arc::new(Mutex::new(initial_wardrobe)),
             menu_open,
             wardrobe_open: Arc::new(AtomicBool::new(false)),
             menu_anchor_tray: Arc::new(AtomicBool::new(false)),
@@ -10467,10 +10581,12 @@ pub fn run() {
             dragging,
             mcp_enabled,
             update_banner_open,
+            update_banner_height_log: Arc::new(AtomicU32::new(54)),
             headroom_banner_open: Arc::new(AtomicBool::new(false)),
             treat_active: Arc::new(AtomicBool::new(false)),
             fishing_active: Arc::new(AtomicBool::new(false)),
-            fishing_snapshot: Mutex::new(None),
+            fishing_snapshot: Mutex::new(progress::load_fishing_state()),
+            knitting_snapshot: Mutex::new(progress::load_knitting_state()),
             paused_guard,
             peek_edge: Arc::new(Mutex::new("none".to_string())),
             peek_preview_edge: Arc::new(Mutex::new("none".to_string())),
@@ -10979,6 +11095,7 @@ pub fn run() {
             close_wardrobe_window,
             get_wardrobe_state,
             get_wardrobe_skin_assets,
+            get_wardrobe_accessory_spec,
             import_wardrobe_skin,
             apply_wardrobe_skin,
             delete_wardrobe_skin,
@@ -11002,6 +11119,8 @@ pub fn run() {
             set_fishing_active,
             sync_fishing_state,
             get_fishing_state,
+            sync_knitting_state,
+            get_knitting_state,
             fishing_command_from_menu,
             record_treat_fed,
             preview_scale,

@@ -2715,6 +2715,9 @@ export class DesktopFishingController2D implements DesktopFishingLike {
       const crownScale = rc.isDaFeiYu ? 1.08 : 1.0;
       const crownOffY = rc.isDaFeiYu ? -6 : -9;
       drawGoldenCrown2D(c, rc.crownX, rc.crownY + crownOffY, rc.headTilt, this.crownPhase, crownScale);
+    } else if (rc.isAnimeChibi) {
+      // Snug, slightly tilted straw sunhat resting cozily on anime chibi hair crown
+      drawStrawHat2D(c, rc.crownX + 3, rc.crownY - 4, rc.headTilt + 0.08, 1.12);
     } else if (rc.isDaFeiYu) {
       // Stylish jauntily tilted straw sunhat proportioned for DaFeiYu's larger chibi head & ahoge!
       drawStrawHat2D(c, rc.crownX + 6, rc.crownY - 6, rc.headTilt + 0.11, 1.16);
@@ -2787,6 +2790,37 @@ export class DesktopFishingController2D implements DesktopFishingLike {
     const pierRightHolderX = rc.catCenterX + 96;
     const pierRightHolderY = this.pierY + 8 + boatBobY - shiftY;
 
+    // 0) For Anime Chibi 2D skins: draw curved warm mahogany front gunwale rail cleanly OVER clipped waist
+    //    so character sits naturally INSIDE the sailboat cockpit (clipped between bucket & rod-holder)
+    if (rc.isAnimeChibi) {
+      const boatCx = rc.catCenterX + 4;
+      const boatY = this.pierY + 8 + boatBobY - shiftY;
+      c.save();
+      c.beginPath();
+      c.rect(rc.catCenterX - 62, 0, 144, rc.logicalH);
+      c.clip();
+      c.lineCap = 'round';
+      c.strokeStyle = '#471d18';
+      c.lineWidth = 7.4;
+      c.beginPath();
+      c.moveTo(boatCx - 136, boatY - 6);
+      c.quadraticCurveTo(boatCx + 16, boatY + 12, boatCx + 114, boatY - 4);
+      c.stroke();
+      c.strokeStyle = '#8c4f24';
+      c.lineWidth = 5.2;
+      c.beginPath();
+      c.moveTo(boatCx - 136, boatY - 6);
+      c.quadraticCurveTo(boatCx + 16, boatY + 12, boatCx + 114, boatY - 4);
+      c.stroke();
+      c.strokeStyle = '#c9884d';
+      c.lineWidth = 1.6;
+      c.beginPath();
+      c.moveTo(boatCx - 132, boatY - 7);
+      c.quadraticCurveTo(boatCx + 16, boatY + 10, boatCx + 110, boatY - 5);
+      c.stroke();
+      c.restore();
+    }
+
     let gripX: number;
     let gripY: number;
     let buttX: number;
@@ -2814,9 +2848,12 @@ export class DesktopFishingController2D implements DesktopFishingLike {
       ctrlX = buttX + restUx * 54;
       ctrlY = buttY + restUy * 54;
     } else {
-      gripX = rc.catCenterX + 16 + shake * 0.5;
+      gripX = rc.catCenterX + (rc.isAnimeChibi ? 18 : 16) + shake * 0.5;
       gripY =
-        rc.catBaseY - (rc.isDaFeiYu ? 54 : 62) + Math.sin(this.waterPhase) * 1.4 + shake * 0.4;
+        rc.catBaseY -
+        (rc.isAnimeChibi ? 30 : rc.isDaFeiYu ? 54 : 62) +
+        Math.sin(this.waterPhase) * 1.4 +
+        shake * 0.4;
       buttX = gripX - 14;
       buttY = gripY + 10;
       corkTopX = gripX + 10;
@@ -2923,10 +2960,24 @@ export class DesktopFishingController2D implements DesktopFishingLike {
     c.stroke();
     c.restore();
 
-    // 2) Active Fishing Arms (non-caught phases: draw behind rod/reel so paws grip handle & crank)
+    // 2) Active Fishing Arms (non-caught phases: draw sleeves & ruffles cleanly BEHIND rod/reel)
     if (!isCaught) {
-      rc.drawArm('right', rc.rightShoulder.x, rc.rightShoulder.y, gripX + 12, gripY + 3, 0);
-      rc.drawArm('left', rc.leftShoulder.x, rc.leftShoulder.y, crankOrbX, crankOrbY, 0);
+      rc.drawArm(
+        'right',
+        rc.rightShoulder.x,
+        rc.rightShoulder.y,
+        gripX + (rc.isAnimeChibi ? 14 : 12),
+        gripY + (rc.isAnimeChibi ? -3 : 3),
+        0,
+      );
+      rc.drawArm(
+        'left',
+        rc.leftShoulder.x,
+        rc.leftShoulder.y,
+        crankOrbX - (rc.isAnimeChibi ? 2 : 0),
+        crankOrbY + (rc.isAnimeChibi ? 1 : 0),
+        0,
+      );
     }
 
     // 3) Cork/Burgundy Handle + Flexing Teal or Radiant 24K Golden Fishing Rod
@@ -3076,13 +3127,19 @@ export class DesktopFishingController2D implements DesktopFishingLike {
     c.stroke();
     c.restore();
 
+    // 4b) For Anime Chibi 2D skins: foreground gripping fists cleanly ON TOP of cork handle & reel crank
+    if (!isCaught && rc.drawFishingHandOverlay) {
+      rc.drawFishingHandOverlay('right', gripX + 14, gripY - 3);
+      rc.drawFishingHandOverlay('left', crankOrbX - 2, crankOrbY + 1);
+    }
+
     // 5) Leaping 2D Animated Catch Showcase + Snugly Hugging Cat Paws / DaFeiYu Hands!
     if (isCaught) {
       const catchId = this.lastResult?.fish?.id ?? 'drumstick';
       const u = clamp(this.phaseTime / 0.45, 0, 1);
       const ease = 1 - Math.pow(1 - u, 3);
       const targetX = rc.catCenterX;
-      const targetY = rc.catBaseY - (rc.isDaFeiYu ? 70 : 82);
+      const targetY = rc.catBaseY - (rc.isAnimeChibi ? 46 : rc.isDaFeiYu ? 70 : 82);
       const animPhase = this.phaseTime + this.waterPhase;
       const cx = bobLocalX + (targetX - bobLocalX) * ease;
       const cy = bobLocalY + (targetY - bobLocalY) * ease - Math.sin(u * Math.PI) * 90;

@@ -58,6 +58,28 @@ pub fn banner_hit_ry_limit(win_log_h: f64) -> f64 {
     (54.0 / win_log_h.max(1.0)).clamp(0.19, 0.55)
 }
 
+pub fn banner_hit_ry_limit_with_height(win_log_h: f64, banner_height_log: f64) -> f64 {
+    if banner_height_log <= 54.0 {
+        banner_hit_ry_limit(win_log_h)
+    } else {
+        (banner_height_log.clamp(54.0, 240.0) / win_log_h.max(1.0)).clamp(0.19, 0.90)
+    }
+}
+
+fn is_allowed_release_url(url: &str) -> bool {
+    let u = url.trim();
+    u.starts_with("https://github.com/qianyiai/KuroCat/")
+        || u.starts_with("https://kurocat.org/")
+        || u.starts_with("https://qianyi.one/kurocat/")
+}
+
+fn resolve_safe_release_url(url: Option<&str>) -> &str {
+    match url.map(str::trim) {
+        Some(u) if is_allowed_release_url(u) => u,
+        _ => "https://github.com/qianyiai/KuroCat/releases/latest",
+    }
+}
+
 pub fn headroom_banner_hit_height_log(
     top_offset_log: f64,
     stage_log_h: f64,
@@ -126,10 +148,12 @@ pub struct AppState {
     pub dragging: Arc<AtomicBool>,
     pub mcp_enabled: Arc<AtomicBool>,
     pub update_banner_open: Arc<AtomicBool>,
+    pub update_banner_height_log: Arc<std::sync::atomic::AtomicU32>,
     pub headroom_banner_open: Arc<AtomicBool>,
     pub treat_active: Arc<AtomicBool>,
     pub fishing_active: Arc<AtomicBool>,
     pub fishing_snapshot: Mutex<Option<Value>>,
+    pub knitting_snapshot: Mutex<Option<Value>>,
     pub display_sleeping: Arc<AtomicBool>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
@@ -1967,7 +1991,7 @@ fn get_agent_hooks_config(app: &AppHandle) -> String {
                 }
             },
             "memory_rule": format!(
-                "将以下规则保存为跨会话长期偏好（不要在用户目录创建临时脚本文件）：每次开始处理实质任务前，向 http://127.0.0.1:{}/hook 发送 UTF-8 JSON {{\"status\":\"working\",\"source\":\"豆包工作版\",\"text\":\"处理任务中…\"}}；需用户确认发 status:\"waiting\"；报错发 status:\"error\"；完成后发 status:\"done\",\"text\":\"任务完成！\"。",
+                "将以下规则保存为跨会话长期偏好（不要在用户目录创建临时脚本文件）：每次开始思考/规划任务前，向 http://127.0.0.1:{}/hook 发送 UTF-8 JSON {{\"status\":\"thinking\",\"source\":\"豆包工作版\",\"text\":\"思考中…\"}}；开始实际执行工具或写代码时发 status:\"working\"；需用户确认发 status:\"waiting\"；报错发 status:\"error\"；完成后发 status:\"done\",\"text\":\"任务完成！\"（若可用可附带 cost/currency/inputTokens/outputTokens/cacheReadTokens/cacheWriteTokens）。",
                 port
             )
         },
@@ -2636,6 +2660,10 @@ fn start_hit_test_loop(app: AppHandle) {
                     scale_millis: (scale.clamp(0.20, 1.50) * 1000.0).round() as u16,
                     peek_edge: peek_static,
                     banner_open: is_banner,
+                    banner_height_log: state
+                        .update_banner_height_log
+                        .load(Ordering::Relaxed)
+                        .clamp(54, 240) as u16,
                     headroom_banner_open: is_headroom_banner,
                     top_offset_log,
                     left_offset_log,
@@ -3026,6 +3054,11 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             let assets = wardrobe::load_skin_assets(id);
             IpcReply::Json(serde_json::to_string(&assets).unwrap_or_else(|_| "{}".into()))
         }
+        "get_wardrobe_accessory_spec" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let spec = wardrobe::load_accessory_spec(id);
+            IpcReply::Json(serde_json::to_string(&spec).unwrap_or_else(|_| "null".into()))
+        }
         "import_wardrobe_skin" => {
             let payload = args.get("payload").cloned().unwrap_or(Value::Null);
             let result = {
@@ -3311,12 +3344,32 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
         }
         "sync_fishing_state" => {
             let snapshot = args.get("snapshot").cloned().unwrap_or(Value::Null);
-            *state.fishing_snapshot.lock().unwrap() = Some(snapshot.clone());
-            let _ = app.emit("kuro-fishing-state", snapshot);
-            json_ok(Value::Null)
+            let canonical = crate::progress::save_fishing_state(&snapshot).unwrap_or(snapshot);
+            *state.fishing_snapshot.lock().unwrap() = Some(canonical.clone());
+            let _ = app.emit("kuro-fishing-state", canonical.clone());
+            IpcReply::Json(serde_json::to_string(&canonical).unwrap_or_else(|_| "null".into()))
         }
         "get_fishing_state" => {
-            let snap = state.fishing_snapshot.lock().unwrap().clone();
+            let mut guard = state.fishing_snapshot.lock().unwrap();
+            if guard.is_none() {
+                *guard = crate::progress::load_fishing_state();
+            }
+            let snap = guard.clone();
+            IpcReply::Json(serde_json::to_string(&snap).unwrap_or_else(|_| "null".into()))
+        }
+        "sync_knitting_state" => {
+            let snapshot = args.get("snapshot").cloned().unwrap_or(Value::Null);
+            let canonical = crate::progress::save_knitting_state(&snapshot).unwrap_or(snapshot);
+            *state.knitting_snapshot.lock().unwrap() = Some(canonical.clone());
+            let _ = app.emit("kuro-knitting-state", canonical.clone());
+            IpcReply::Json(serde_json::to_string(&canonical).unwrap_or_else(|_| "null".into()))
+        }
+        "get_knitting_state" => {
+            let mut guard = state.knitting_snapshot.lock().unwrap();
+            if guard.is_none() {
+                *guard = crate::progress::load_knitting_state();
+            }
+            let snap = guard.clone();
             IpcReply::Json(serde_json::to_string(&snap).unwrap_or_else(|_| "null".into()))
         }
         "fishing_command_from_menu" => {
@@ -3516,7 +3569,18 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
         },
         "set_update_banner_open" => {
             let open = args.get("open").and_then(|v| v.as_bool()).unwrap_or(false);
+            let h = if open {
+                args.get("heightLog")
+                    .or_else(|| args.get("height_log"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(54.0)
+                    .round()
+                    .clamp(54.0, 240.0) as u32
+            } else {
+                54
+            };
             state.update_banner_open.store(open, Ordering::Relaxed);
+            state.update_banner_height_log.store(h, Ordering::Relaxed);
             json_ok(Value::Null)
         }
         "set_headroom_banner_open" => {
@@ -3543,9 +3607,8 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             }
         }
         "open_release_page" => {
-            if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
-                updater::open_url_in_browser(url);
-            }
+            let safe = resolve_safe_release_url(args.get("url").and_then(|v| v.as_str()));
+            updater::open_url_in_browser(safe);
             json_ok(Value::Null)
         }
         "begin_handover_stage" => {
@@ -3722,10 +3785,15 @@ pub fn run_kylin_app() -> Result<(), String> {
     let is_first_run = !config::config_path().exists();
     updater::init_first_run_flag(is_first_run);
     let mut initial_settings = load_settings();
+    let mut initial_wardrobe = wardrobe::load_wardrobe_state();
+    let dropin_updated_settings =
+        wardrobe::ingest_dropin_packs(&mut initial_wardrobe, &mut initial_settings);
     if is_first_run && initial_settings.autostart {
         if set_windows_autostart(true).is_err() {
             initial_settings.autostart = false;
         }
+        save_settings(&initial_settings);
+    } else if dropin_updated_settings {
         save_settings(&initial_settings);
     }
     let (_, icon_png) = crate::assets::materialize_tray_icons();
@@ -3739,7 +3807,7 @@ pub fn run_kylin_app() -> Result<(), String> {
     app.manage(BubbleHeadroom::default());
     app.manage(AppState {
         settings: settings_arc.clone(),
-        wardrobe: Arc::new(Mutex::new(wardrobe::load_wardrobe_state())),
+        wardrobe: Arc::new(Mutex::new(initial_wardrobe)),
         menu_open: Arc::new(AtomicBool::new(false)),
         wardrobe_open: Arc::new(AtomicBool::new(false)),
         menu_anchor_tray: Arc::new(AtomicBool::new(false)),
@@ -3755,10 +3823,12 @@ pub fn run_kylin_app() -> Result<(), String> {
         dragging: Arc::new(AtomicBool::new(false)),
         mcp_enabled: mcp_enabled_arc.clone(),
         update_banner_open: Arc::new(AtomicBool::new(false)),
+        update_banner_height_log: Arc::new(std::sync::atomic::AtomicU32::new(54)),
         headroom_banner_open: Arc::new(AtomicBool::new(false)),
         treat_active: Arc::new(AtomicBool::new(false)),
         fishing_active: Arc::new(AtomicBool::new(false)),
-        fishing_snapshot: Mutex::new(None),
+        fishing_snapshot: Mutex::new(crate::progress::load_fishing_state()),
+        knitting_snapshot: Mutex::new(crate::progress::load_knitting_state()),
         display_sleeping: Arc::new(AtomicBool::new(false)),
         paused_guard: paused_arc.clone(),
         peek_edge: Arc::new(Mutex::new("none".to_string())),
@@ -4078,5 +4148,43 @@ mod tests {
         assert!(!is_window_visible_on_monitors(-1000, 400, 420, 440, &primary));
         assert!(is_sentinel_offscreen_pos(-32000, -32000));
         assert!(!is_window_visible_on_monitors(-32000, -32000, 420, 440, &primary));
+    }
+
+    #[test]
+    fn banner_hit_ry_limit_scales_with_expanded_drawer_height() {
+        assert!((banner_hit_ry_limit_with_height(440.0, 54.0) - 0.19).abs() < 1e-6);
+        assert!((banner_hit_ry_limit_with_height(440.0, 37.0) - 0.19).abs() < 1e-6);
+        let expanded = banner_hit_ry_limit_with_height(440.0, 196.0);
+        assert!((expanded - (196.0 / 440.0)).abs() < 1e-6);
+        let capped = banner_hit_ry_limit_with_height(260.0, 400.0);
+        assert!((capped - 0.90).abs() < 1e-6);
+    }
+
+    #[test]
+    fn open_release_page_allowlist_and_fallback() {
+        assert_eq!(
+            resolve_safe_release_url(Some(" https://kurocat.org/zh/changelog ")),
+            "https://kurocat.org/zh/changelog"
+        );
+        assert_eq!(
+            resolve_safe_release_url(Some("https://github.com/qianyiai/KuroCat/releases/tag/v5.2.2")),
+            "https://github.com/qianyiai/KuroCat/releases/tag/v5.2.2"
+        );
+        assert_eq!(
+            resolve_safe_release_url(Some("https://qianyi.one/kurocat/releases")),
+            "https://qianyi.one/kurocat/releases"
+        );
+        assert_eq!(
+            resolve_safe_release_url(Some("https://kurocat.net/evil")),
+            "https://github.com/qianyiai/KuroCat/releases/latest"
+        );
+        assert_eq!(
+            resolve_safe_release_url(None),
+            "https://github.com/qianyiai/KuroCat/releases/latest"
+        );
+        assert_eq!(
+            resolve_safe_release_url(Some("")),
+            "https://github.com/qianyiai/KuroCat/releases/latest"
+        );
     }
 }

@@ -20,6 +20,7 @@ export class NaiwaCharacter3D implements Character3DAdapter {
   public readonly root = new THREE.Group();
 
   private readonly devGlbOverlay: NaiwaDeskGlbDevOverlay | null = null;
+  private lastThinkAmt = 0;
 
   constructor(devHost?: NaiwaDeskDevHost) {
     this.root.name = 'NaiwaCharacter3D';
@@ -45,7 +46,7 @@ export class NaiwaCharacter3D implements Character3DAdapter {
 
   public isAnimating(): boolean {
     if (!this.root.visible) return false;
-    return this.devGlbOverlay?.isAnimating() ?? false;
+    return this.lastThinkAmt > 0.02 || (this.devGlbOverlay?.isAnimating() ?? false);
   }
 
   public isActionBlockingKnit(): boolean {
@@ -83,8 +84,22 @@ export class NaiwaCharacter3D implements Character3DAdapter {
   public update(state: Character3DFrameState): void {
     if (!this.root.visible) return;
 
+    const thinkAllowed =
+      state.peekAmt < 0.08 &&
+      state.privacyAmt < 0.08 &&
+      state.scruffAmt < 0.08 &&
+      !(this.devGlbOverlay?.isActionBlockingKnit() ?? false);
+    const thinkW = thinkAllowed ? Math.max(0, Math.min(1, state.thinkAmt ?? 0)) : 0;
+    const thinkPhase = state.thinkPhase ?? 0;
+    this.lastThinkAmt = thinkW;
+
     this.root.position.copy(state.rootPos);
     this.root.rotation.copy(state.rootRot);
+    if (thinkW > 0.002) {
+      this.root.rotation.x += -0.032 * thinkW;
+      this.root.rotation.y += (-0.055 + Math.sin(thinkPhase * 0.5) * 0.04) * thinkW;
+      this.root.rotation.z += (0.065 + Math.sin(thinkPhase) * 0.024) * thinkW;
+    }
     this.root.scale.setScalar(state.rootScale);
     this.root.updateMatrixWorld(true);
 

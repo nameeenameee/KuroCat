@@ -6,6 +6,7 @@ import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from
 import { DEFAULT_BUILTIN_CATS, isNonCatBreedId, shouldHideCatDecor, type CatSkinConfig } from './catSkins';
 import {
   getImportedSkinIds,
+  getPinnedFirstSkinIds,
   initInlineWardrobe,
   isInlineTextInputFocused,
   setInlineWardrobeState,
@@ -112,12 +113,14 @@ interface UpdateInfo {
   latestVersion: string;
   hasUpdate: boolean;
   releaseUrl: string;
+  changelogUrl?: string;
   assetName: string | null;
   downloadUrl: string | null;
   assetSha256: string | null;
   assetSize: number | null;
   installKind: string;
   notesSummary: string;
+  releaseNotes?: string[];
 }
 
 interface UpdateProgressEvent {
@@ -354,6 +357,7 @@ const obsCardBodyEl = document.getElementById('obs-card-body') as HTMLDivElement
 const obsPortPillEl = document.getElementById('obs-port-pill') as HTMLSpanElement | null;
 const liveCardBodyEl = document.getElementById('live-card-body') as HTMLDivElement | null;
 const btnCheckUpdateEl = document.getElementById('btn-check-update') as HTMLButtonElement | null;
+const btnUpdateChangelogEl = document.getElementById('btn-update-changelog') as HTMLButtonElement | null;
 const lockKbdEl = document.getElementById('lock-kbd') as HTMLElement | null;
 const emotionHotkeysKbdEl = document.getElementById('emotion-hotkeys-kbd') as HTMLElement | null;
 const btnPauseHotkeyEl = document.getElementById('btn-pause-hotkey') as HTMLButtonElement | null;
@@ -623,14 +627,37 @@ function switchTab(nextTab: MenuTabId): void {
 
 function renderFooterUpdateState(customLabel?: string, ready = false): void {
   const hint = document.getElementById('update-hint');
-  const isReady = ready || Boolean(cachedUpdateInfo?.hasUpdate);
+  const hasUpd = Boolean(cachedUpdateInfo?.hasUpdate);
+  const isReady = ready || hasUpd;
   if (btnCheckUpdateEl) {
     btnCheckUpdateEl.classList.toggle('update-ready', isReady);
+    if (hasUpd && cachedUpdateInfo) {
+      const notesPreview =
+        cachedUpdateInfo.releaseNotes && cachedUpdateInfo.releaseNotes.length > 0
+          ? cachedUpdateInfo.releaseNotes.join('\n')
+          : cachedUpdateInfo.notesSummary || '';
+      btnCheckUpdateEl.title = notesPreview
+        ? `v${cachedUpdateInfo.latestVersion}\n${notesPreview}`
+        : t('menu.update_ready', { ver: cachedUpdateInfo.latestVersion });
+    } else {
+      btnCheckUpdateEl.title = '';
+    }
+  }
+  if (btnUpdateChangelogEl) {
+    btnUpdateChangelogEl.classList.toggle('hidden', !hasUpd);
+    if (hasUpd && cachedUpdateInfo) {
+      const baseTitle = t('menu.update_changelog_title', { ver: cachedUpdateInfo.latestVersion });
+      const notesPreview =
+        cachedUpdateInfo.releaseNotes && cachedUpdateInfo.releaseNotes.length > 0
+          ? cachedUpdateInfo.releaseNotes.join('\n')
+          : cachedUpdateInfo.notesSummary || '';
+      btnUpdateChangelogEl.title = notesPreview ? `${baseTitle}\n${notesPreview}` : baseTitle;
+    }
   }
   if (!hint) return;
   if (customLabel) {
     hint.textContent = customLabel;
-  } else if (cachedUpdateInfo?.hasUpdate) {
+  } else if (hasUpd && cachedUpdateInfo) {
     hint.textContent = `⬆ ${t('menu.update_ready', { ver: cachedUpdateInfo.latestVersion })}`;
   } else {
     hint.textContent = t('menu.check_update', { ver: currentAppVersion });
@@ -704,9 +731,12 @@ function renderBreedPills(): void {
   if (!breedPillsEl) return;
 
   const importedIds = getImportedSkinIds();
+  const pinnedFirstIds = getPinnedFirstSkinIds();
   const hideNaiwa = isWin7UlwMode || settings.renderMode === '2d';
   const visibleAll = hideNaiwa ? catList.filter((c) => c.id !== 'naiwa') : catList;
-  const visibleCats = visibleAll.filter((c) => !importedIds.has(c.id));
+  const pinnedCats = visibleAll.filter((c) => pinnedFirstIds.has(c.id));
+  const regularCats = visibleAll.filter((c) => !importedIds.has(c.id) && !pinnedFirstIds.has(c.id));
+  const visibleCats = [...pinnedCats, ...regularCats];
   if (breedCountEl) {
     breedCountEl.textContent = String(visibleAll.length);
   }
@@ -1833,8 +1863,9 @@ async function triggerManualUpdateCheck(): Promise<void> {
       }
       return;
     }
-    if (cachedUpdateInfo.releaseUrl) {
-      void invoke('open_release_page', { url: cachedUpdateInfo.releaseUrl });
+    const openUrl = cachedUpdateInfo.changelogUrl || cachedUpdateInfo.releaseUrl;
+    if (openUrl) {
+      void invoke('open_release_page', { url: openUrl });
       closeMenu();
       return;
     }
@@ -2321,6 +2352,15 @@ async function bootstrap(): Promise<void> {
         case 'check-update':
           void triggerManualUpdateCheck();
           break;
+        case 'open-update-changelog': {
+          const url =
+            cachedUpdateInfo?.changelogUrl ||
+            cachedUpdateInfo?.releaseUrl ||
+            'https://github.com/qianyiai/KuroCat/releases/latest';
+          void invoke('open_release_page', { url });
+          closeMenu();
+          break;
+        }
         case 'quit':
           void invoke('quit_app');
           break;
@@ -2697,7 +2737,7 @@ async function bootstrap(): Promise<void> {
   initInlineWardrobe({
     isTauri: () => inTauriMode,
     getCatBreed: () => settings.catBreed || 'black',
-    getRenderMode: () => (settings.renderMode === '2d' ? '2d' : '3d'),
+    getRenderMode: () => (isWin7UlwMode || settings.renderMode === '2d' ? '2d' : '3d'),
     onAppliedSkin: (nextSettings, nextWardrobe) => {
       if (nextSettings && typeof nextSettings === 'object') {
         settings = nextSettings as AppSettings;

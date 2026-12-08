@@ -9,10 +9,17 @@ import { catAudio } from './audio';
 import {
   AgentCompanionController,
   computeAgentBubbleAnchor,
+  type AgentBubbleHeadwearTier,
   type AgentCompanionEvent,
 } from './agentCompanion';
 import { applyPetInteraction, type PetInteractionEvent } from './petInteraction';
-import { DEFAULT_BUILTIN_CATS, isNonCatBreedId, type CatSkinConfig } from './catSkins';
+import {
+  DEFAULT_BUILTIN_CATS,
+  isNonCatBreedId,
+  isPlazaAccessorySlotSupportedForBreed,
+  supportsAnyPlazaAccessories,
+  type CatSkinConfig,
+} from './catSkins';
 import {
   buildNameTagConfigForCat,
   isNameTagMaterial,
@@ -25,6 +32,27 @@ import { isKeyboardLayoutId, normalizeKeyboardLayout, type KeyboardLayoutId } fr
 import { onLocaleLoaded, setActiveLocale } from './i18n';
 import type { CollarColorId, KuroCatEngine3D } from './catEngine3d';
 import type { GamepadInputState } from './keyboard3d';
+import type { AccessoryStage3D } from './wardrobeAccessories';
+import type { CustomParts3DStage } from './wardrobeParts3d';
+import {
+  drawCustomParts2D,
+  drawHeterochromiaEyeOverlay2D,
+  hasAnyCustomParts2D,
+} from './wardrobeParts2d';
+import {
+  createEmptyLoadout,
+  type AccessoryLoadout,
+  type AccessoryPackageSpec,
+  type AccessorySlot,
+  type AccessoryTabSlot,
+  type CommunitySlotAccessory,
+  type CustomCatParts2D,
+  type CustomSlotAccessory,
+  type Sprite2DSpec,
+  type WardrobeSkinAssets,
+  type WardrobeState,
+} from './wardrobeTypes';
+import type { PlazaCharacter3DInput } from './plazaCharacter3d';
 import {
   KNITTING_STORAGE_KEY,
   KNITTING_TARGET_SECONDS,
@@ -93,6 +121,7 @@ type InputEvent =
 
 interface ObsStateSnapshot {
   settings?: ObsAppSettings;
+  wardrobe?: WardrobeState;
   resolvedLocale?: string;
   cats?: CatSkinConfig[];
   privacy?: boolean;
@@ -123,9 +152,495 @@ let tabletActive = false;
 let gamepadActive = false;
 let appliedObsCatId: string | null = null;
 let appliedObsCatSkin: CatSkinConfig | null = null;
+let lastObsAgentMouseInputAt = 0;
 let obsKnittingState: KnittingPersistedState = loadKnittingPersisted();
 const obsKnittingChannel: BroadcastChannel | null =
   typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('kurocat-knitting-v1') : null;
+
+// Wardrobe state (imported Plaza skins, 2D/3D custom parts, open characters & community KCA-XXXXXX accessories)
+let wardrobeState: WardrobeState = {
+  plazaBaseUrl: 'https://kurocat.org/skins',
+  activeAccessories: createEmptyLoadout(),
+  activeAssetSkinId: null,
+  importedSkins: [],
+  importedAccessories: [],
+};
+const wardrobeAssetsCache = new Map<string, WardrobeSkinAssets>();
+const wardrobeSkinTimestamps = new Map<string, number>();
+const wardrobeAssetsPending = new Set<string>();
+const wardrobeCommunityAccCache = new Map<string, AccessoryPackageSpec | null>();
+const wardrobeCommunityAccTimestamps = new Map<string, number>();
+const wardrobeCommunityAccPending = new Set<string>();
+let wardrobeAcc3d: AccessoryStage3D | null = null;
+let wardrobeParts3d: CustomParts3DStage | null = null;
+let wardrobeAccMod: typeof import('./wardrobeAccessories') | null = null;
+let wardrobeAccModPromise: Promise<typeof import('./wardrobeAccessories')> | null = null;
+let wardrobe2dPhase = 0;
+let wardrobe2dLastTs = performance.now();
+
+function getObsSessionToken(): string {
+  return (
+    document
+      .querySelector<HTMLMetaElement>('meta[name="kuro-obs-token"]')
+      ?.content?.trim() ?? ''
+  );
+}
+
+function getActiveObsBreedId(): string {
+  return overrideBreed || currentSettings.catBreed || 'black';
+}
+
+function loadWardrobeAccModule(): Promise<typeof import('./wardrobeAccessories')> {
+  if (wardrobeAccMod) return Promise.resolve(wardrobeAccMod);
+  if (!wardrobeAccModPromise) {
+    wardrobeAccModPromise = import('./wardrobeAccessories').then((m) => {
+      wardrobeAccMod = m;
+      return m;
+    });
+  }
+  return wardrobeAccModPromise;
+}
+
+function getEffectiveObsWardrobeLoadout(breedId: string): AccessoryLoadout {
+  const base: AccessoryLoadout = {
+    ...createEmptyLoadout(),
+    ...(wardrobeState.activeAccessories || {}),
+  };
+  const assetOwnerId = wardrobeState.activeAssetSkinId || breedId;
+  const cachedAssets = assetOwnerId ? wardrobeAssetsCache.get(assetOwnerId) : undefined;
+  if (cachedAssets?.customSlotAccessories && base.customSlotMeta) {
+    const activeSlots: Partial<Record<AccessoryTabSlot, CustomSlotAccessory | null>> = {};
+    for (const slot of Object.keys(base.customSlotMeta) as AccessoryTabSlot[]) {
+      const entry = cachedAssets.customSlotAccessories[slot];
+      if (entry?.dataUrl) activeSlots[slot] = entry;
+    }
+    if (Object.keys(activeSlots).length > 0) {
+      base.customSlotAccessories = activeSlots;
+    }
+  }
+  if (cachedAssets?.customSticker?.dataUrl) {
+    base.customSticker = cachedAssets.customSticker;
+  }
+  if (base.communitySlotMeta) {
+    const activeCommunity: Partial<Record<AccessorySlot, CommunitySlotAccessory | null>> = {};
+    for (const slot of ['headTop', 'face', 'neck'] as const) {
+      const meta = base.communitySlotMeta[slot];
+      if (!meta?.id) continue;
+      const spec = wardrobeCommunityAccCache.get(meta.id);
+      if (spec) {
+        activeCommunity[slot] = {
+          id: meta.id,
+          shortCode: meta.shortCode,
+          name: meta.name,
+          spec,
+        };
+      }
+    }
+    if (Object.keys(activeCommunity).length > 0) {
+      base.communitySlotAccessories = activeCommunity;
+    }
+  }
+  return base;
+}
+
+function hasPlazaHeadTop(lo: AccessoryLoadout): boolean {
+  return Boolean(
+    lo.headTop ||
+      lo.customSlotAccessories?.headTop?.dataUrl ||
+      lo.customSlotMeta?.headTop ||
+      lo.communitySlotAccessories?.headTop?.spec ||
+      lo.communitySlotMeta?.headTop,
+  );
+}
+
+function getRenderObsWardrobeLoadout(breedId: string): AccessoryLoadout {
+  const lo = getEffectiveObsWardrobeLoadout(breedId);
+  if (
+    !isPlazaAccessorySlotSupportedForBreed(breedId, 'headTop') ||
+    !isObsSantaHatActive() ||
+    !hasPlazaHeadTop(lo)
+  ) {
+    return lo;
+  }
+  const next: AccessoryLoadout = { ...lo, headTop: null };
+  if (lo.customSlotAccessories?.headTop) {
+    const restSlots = { ...lo.customSlotAccessories };
+    delete restSlots.headTop;
+    next.customSlotAccessories = restSlots;
+  }
+  if (lo.communitySlotAccessories?.headTop) {
+    const restCommunity = { ...lo.communitySlotAccessories };
+    delete restCommunity.headTop;
+    next.communitySlotAccessories = restCommunity;
+  }
+  if (lo.communitySlotMeta?.headTop) {
+    const restMeta = { ...lo.communitySlotMeta };
+    delete restMeta.headTop;
+    next.communitySlotMeta = Object.keys(restMeta).length > 0 ? restMeta : undefined;
+  }
+  return next;
+}
+
+function filterObsWardrobeLoadoutForBreed(
+  breedId: string | null | undefined,
+  lo: AccessoryLoadout,
+): AccessoryLoadout {
+  if (!supportsAnyPlazaAccessories(breedId)) return createEmptyLoadout();
+  if (!isNonCatBreedId(breedId)) return lo;
+
+  const allowHead = isPlazaAccessorySlotSupportedForBreed(breedId, 'headTop');
+  const allowFace = isPlazaAccessorySlotSupportedForBreed(breedId, 'face');
+  const allowNeck = isPlazaAccessorySlotSupportedForBreed(breedId, 'neck');
+  const allowHeadset = isPlazaAccessorySlotSupportedForBreed(breedId, 'headset');
+
+  const next: AccessoryLoadout = {
+    headTop: allowHead ? lo.headTop : null,
+    headTopColor: allowHead ? lo.headTopColor : undefined,
+    headTopAccent: allowHead ? lo.headTopAccent : undefined,
+    face: allowFace ? lo.face : null,
+    neck: allowNeck ? lo.neck : null,
+    neckColor: allowNeck ? lo.neckColor : undefined,
+    neckAccent: allowNeck ? lo.neckAccent : undefined,
+    headset: allowHeadset ? lo.headset : false,
+  };
+
+  if (lo.customSlotAccessories) {
+    const filteredSlots: Partial<Record<AccessoryTabSlot, CustomSlotAccessory | null>> = {};
+    for (const slot of Object.keys(lo.customSlotAccessories) as AccessoryTabSlot[]) {
+      if (isPlazaAccessorySlotSupportedForBreed(breedId, slot)) {
+        filteredSlots[slot] = lo.customSlotAccessories[slot];
+      }
+    }
+    if (Object.keys(filteredSlots).length > 0) next.customSlotAccessories = filteredSlots;
+  }
+
+  if (lo.customSlotMeta) {
+    const filteredMeta: NonNullable<AccessoryLoadout['customSlotMeta']> = {};
+    for (const slot of Object.keys(lo.customSlotMeta) as AccessoryTabSlot[]) {
+      if (isPlazaAccessorySlotSupportedForBreed(breedId, slot)) {
+        filteredMeta[slot] = lo.customSlotMeta[slot];
+      }
+    }
+    if (Object.keys(filteredMeta).length > 0) next.customSlotMeta = filteredMeta;
+  }
+
+  if (lo.communitySlotAccessories) {
+    const filteredCommunity: Partial<Record<AccessorySlot, CommunitySlotAccessory | null>> = {};
+    for (const slot of ['headTop', 'face', 'neck'] as const) {
+      if (lo.communitySlotAccessories[slot] && isPlazaAccessorySlotSupportedForBreed(breedId, slot)) {
+        filteredCommunity[slot] = lo.communitySlotAccessories[slot];
+      }
+    }
+    if (Object.keys(filteredCommunity).length > 0) next.communitySlotAccessories = filteredCommunity;
+  }
+
+  if (lo.communitySlotMeta) {
+    const filteredCMeta: NonNullable<AccessoryLoadout['communitySlotMeta']> = {};
+    for (const slot of ['headTop', 'face', 'neck'] as const) {
+      if (lo.communitySlotMeta[slot] && isPlazaAccessorySlotSupportedForBreed(breedId, slot)) {
+        filteredCMeta[slot] = lo.communitySlotMeta[slot];
+      }
+    }
+    if (Object.keys(filteredCMeta).length > 0) next.communitySlotMeta = filteredCMeta;
+  }
+
+  if (lo.transforms) {
+    const filteredTf: NonNullable<AccessoryLoadout['transforms']> = {};
+    for (const slot of Object.keys(lo.transforms) as AccessoryTabSlot[]) {
+      if (isPlazaAccessorySlotSupportedForBreed(breedId, slot)) {
+        filteredTf[slot] = lo.transforms[slot];
+      }
+    }
+    if (Object.keys(filteredTf).length > 0) next.transforms = filteredTf;
+  }
+
+  return next;
+}
+
+function hasAnyActiveObsWardrobeAccessory(lo: AccessoryLoadout): boolean {
+  const hasCustomSlot = Boolean(
+    lo.customSlotAccessories && Object.values(lo.customSlotAccessories).some((x) => Boolean(x?.dataUrl)),
+  );
+  const hasCommunitySlot = Boolean(
+    (lo.communitySlotAccessories && Object.values(lo.communitySlotAccessories).some((x) => Boolean(x?.spec))) ||
+      (lo.communitySlotMeta && Object.keys(lo.communitySlotMeta).length > 0),
+  );
+  return Boolean(lo.headTop || lo.face || lo.neck || hasCustomSlot || hasCommunitySlot || lo.customSticker?.dataUrl);
+}
+
+function isObsOpenCharacter(id?: string | null): boolean {
+  const targetId = id || getActiveObsBreedId();
+  const entry = (wardrobeState.importedSkins || []).find((s) => s.id === targetId);
+  if (!entry) return false;
+  return Boolean(
+    entry.hasSprite2D ||
+      entry.hasProcedural3D ||
+      entry.hasGlb3D ||
+      entry.characterKind === 'sprite_2d' ||
+      entry.characterKind === 'procedural_3d' ||
+      entry.characterKind === 'glb_3d',
+  );
+}
+
+function getActiveObsCustomParts2D(breedId: string): CustomCatParts2D | null {
+  const entry = (wardrobeState.importedSkins || []).find((s) => s.id === breedId);
+  if (!entry?.hasCustomParts2D) return null;
+  const cached = wardrobeAssetsCache.get(breedId);
+  if (!cached?.customParts2D || !hasAnyCustomParts2D(cached.customParts2D)) return null;
+  return cached.customParts2D;
+}
+
+function getActiveObsCustomParts3D(breedId: string): CustomCatParts2D | null {
+  const entry = (wardrobeState.importedSkins || []).find((s) => s.id === breedId);
+  if (!entry?.hasCustomParts3D) return null;
+  const cached = wardrobeAssetsCache.get(breedId);
+  if (!cached?.customParts3D || !hasAnyCustomParts2D(cached.customParts3D)) return null;
+  return cached.customParts3D;
+}
+
+function getActiveObsPlazaSprite2D(breedId: string): Sprite2DSpec | null {
+  const entry = (wardrobeState.importedSkins || []).find((s) => s.id === breedId);
+  if (!entry?.hasSprite2D && entry?.characterKind !== 'sprite_2d') return null;
+  const cached = wardrobeAssetsCache.get(breedId);
+  if (!cached?.sprite2d || !cached.sprite2d.layers || Object.keys(cached.sprite2d.layers).length === 0) {
+    return null;
+  }
+  return cached.sprite2d;
+}
+
+function getActiveObsPlaza3DCharacter(breedId: string): PlazaCharacter3DInput | null {
+  const entry = (wardrobeState.importedSkins || []).find((s) => s.id === breedId);
+  if (!entry) return null;
+  const cached = wardrobeAssetsCache.get(breedId);
+  if (
+    (entry.hasProcedural3D || entry.characterKind === 'procedural_3d') &&
+    cached?.procedural3d &&
+    Array.isArray(cached.procedural3d.primitives) &&
+    cached.procedural3d.primitives.length > 0
+  ) {
+    return { kind: 'procedural_3d', id: breedId, procedural3d: cached.procedural3d };
+  }
+  if (
+    (entry.hasGlb3D || entry.characterKind === 'glb_3d') &&
+    cached?.glb3d &&
+    (cached.glb3d.dataUrl || cached.glb3d.url)
+  ) {
+    return { kind: 'glb_3d', id: breedId, glb3d: cached.glb3d };
+  }
+  return null;
+}
+
+function getActiveObsBubbleHeadwearTier(breedId: string): AgentBubbleHeadwearTier {
+  if (isObsSantaHatActive()) return 'hat';
+  if (isObsOpenCharacter(breedId)) return 'none';
+  if (isPlazaAccessorySlotSupportedForBreed(breedId, 'headTop')) {
+    const lo = getEffectiveObsWardrobeLoadout(breedId);
+    const headId = lo.headTop;
+    const headTf = lo.transforms?.headTop;
+    const boosted = Boolean(headTf && ((headTf.scale ?? 1) > 1.25 || (headTf.y ?? 0) > 0.25));
+    if (
+      headId === 'witch-hat' ||
+      headId === 'chef-hat' ||
+      headId === 'halo' ||
+      lo.communitySlotAccessories?.headTop?.spec ||
+      lo.communitySlotMeta?.headTop
+    ) {
+      return 'tall';
+    }
+    if (headId || lo.customSlotAccessories?.headTop?.dataUrl || lo.customSlotMeta?.headTop) {
+      return boosted ? 'tall' : 'hat';
+    }
+  }
+  return 'none';
+}
+
+function pruneUnusedObsWardrobeAssets(activeBreedId: string): void {
+  if (wardrobeAssetsCache.size > 0) {
+    const keep = new Set<string>();
+    if (activeBreedId) keep.add(activeBreedId);
+    if (wardrobeState.activeAssetSkinId) keep.add(wardrobeState.activeAssetSkinId);
+    for (const key of Array.from(wardrobeAssetsCache.keys())) {
+      if (!keep.has(key)) {
+        wardrobeAssetsCache.delete(key);
+      }
+    }
+  }
+  if (wardrobeCommunityAccCache.size > 0) {
+    const keepAcc = new Set<string>();
+    const cmeta = wardrobeState.activeAccessories?.communitySlotMeta;
+    if (cmeta) {
+      for (const m of Object.values(cmeta)) {
+        if (m?.id) keepAcc.add(m.id);
+      }
+    }
+    for (const key of Array.from(wardrobeCommunityAccCache.keys())) {
+      if (!keepAcc.has(key)) {
+        wardrobeCommunityAccCache.delete(key);
+      }
+    }
+  }
+}
+
+async function fetchObsWardrobeSkinAssets(id: string): Promise<WardrobeSkinAssets> {
+  if (isLiveMode && isTauriRuntime) {
+    await tauriInitPromise;
+    if (!tauriInvokeFn) return {};
+    return (await tauriInvokeFn<WardrobeSkinAssets>('get_wardrobe_skin_assets', { id })) || {};
+  }
+  const token = getObsSessionToken();
+  const res = await fetch(`/obs/wardrobe-skin-assets/${encodeURIComponent(id)}`, {
+    headers: token ? { 'X-Kuro-Obs-Token': token } : undefined,
+    cache: 'no-store',
+  });
+  if (!res.ok) return {};
+  const data = (await res.json()) as WardrobeSkinAssets | null;
+  return data && typeof data === 'object' ? data : {};
+}
+
+async function fetchObsCommunityAccessorySpec(id: string): Promise<AccessoryPackageSpec | null> {
+  if (isLiveMode && isTauriRuntime) {
+    await tauriInitPromise;
+    if (!tauriInvokeFn) return null;
+    const spec = await tauriInvokeFn<AccessoryPackageSpec | null>('get_wardrobe_accessory_spec', { id });
+    return spec && typeof spec === 'object' ? spec : null;
+  }
+  const token = getObsSessionToken();
+  const res = await fetch(`/obs/wardrobe-accessory/${encodeURIComponent(id)}`, {
+    headers: token ? { 'X-Kuro-Obs-Token': token } : undefined,
+    cache: 'no-store',
+  });
+  if (!res.ok) return null;
+  const spec = (await res.json()) as AccessoryPackageSpec | null;
+  return spec && typeof spec === 'object' ? spec : null;
+}
+
+function ensureObsWardrobeAssetsLoaded(activeBreedId: string): void {
+  pruneUnusedObsWardrobeAssets(activeBreedId);
+  const ids = new Set<string>();
+  const curSkin = (wardrobeState.importedSkins || []).find((s) => s.id === activeBreedId);
+  if (
+    curSkin?.hasCustomParts2D ||
+    curSkin?.hasCustomParts3D ||
+    curSkin?.hasSprite2D ||
+    curSkin?.hasProcedural3D ||
+    curSkin?.hasGlb3D
+  ) {
+    ids.add(curSkin.id);
+  }
+  if (wardrobeState.activeAssetSkinId) {
+    ids.add(wardrobeState.activeAssetSkinId);
+  }
+
+  for (const id of ids) {
+    if (wardrobeAssetsCache.has(id) || wardrobeAssetsPending.has(id)) continue;
+    wardrobeAssetsPending.add(id);
+    void fetchObsWardrobeSkinAssets(id)
+      .then((assets) => {
+        if (id !== getActiveObsBreedId() && id !== wardrobeState.activeAssetSkinId) return;
+        wardrobeAssetsCache.set(id, assets || {});
+        applyState();
+      })
+      .catch(() => {})
+      .finally(() => {
+        wardrobeAssetsPending.delete(id);
+      });
+  }
+
+  const cmeta = wardrobeState.activeAccessories?.communitySlotMeta;
+  if (cmeta) {
+    for (const m of Object.values(cmeta)) {
+      const cid = m?.id;
+      if (!cid || wardrobeCommunityAccCache.has(cid) || wardrobeCommunityAccPending.has(cid)) continue;
+      wardrobeCommunityAccPending.add(cid);
+      void fetchObsCommunityAccessorySpec(cid)
+        .then((spec) => {
+          wardrobeCommunityAccCache.set(cid, spec && typeof spec === 'object' ? spec : null);
+          applyState();
+        })
+        .catch(() => {})
+        .finally(() => {
+          wardrobeCommunityAccPending.delete(cid);
+        });
+    }
+  }
+
+  const activeCat = catList.find((c) => c.id === activeBreedId) ?? catList[0];
+  const lo = getEffectiveObsWardrobeLoadout(activeBreedId);
+  const needsOverlayHeadset = computeObsHeadphonesOn(activeCat) && Boolean(curSkin?.hasCustomParts2D);
+  if ((hasAnyActiveObsWardrobeAccessory(lo) || needsOverlayHeadset) && !wardrobeAccMod) {
+    void loadWardrobeAccModule().then(() => {
+      applyState();
+    });
+  }
+}
+
+function applyIncomingWardrobeState(next: WardrobeState, triggerApply: boolean): void {
+  wardrobeState = {
+    plazaBaseUrl: next.plazaBaseUrl || 'https://kurocat.org/skins',
+    activeAccessories: next.activeAccessories || createEmptyLoadout(),
+    activeAssetSkinId: next.activeAssetSkinId ?? null,
+    importedSkins: Array.isArray(next.importedSkins) ? next.importedSkins : [],
+    importedAccessories: Array.isArray(next.importedAccessories) ? next.importedAccessories : [],
+  };
+  for (const s of wardrobeState.importedSkins) {
+    const prevTs = wardrobeSkinTimestamps.get(s.id);
+    const cached = wardrobeAssetsCache.get(s.id);
+    const missingOpenAssets =
+      (s.hasSprite2D && !cached?.sprite2d) ||
+      (s.hasProcedural3D && !cached?.procedural3d) ||
+      (s.hasGlb3D && !cached?.glb3d);
+    if ((prevTs !== undefined && prevTs !== s.importedAt) || (cached && missingOpenAssets)) {
+      wardrobeAssetsCache.delete(s.id);
+    }
+    wardrobeSkinTimestamps.set(s.id, s.importedAt);
+  }
+  for (const a of wardrobeState.importedAccessories) {
+    if (!a.hasCommunitySpec) continue;
+    const prevTs = wardrobeCommunityAccTimestamps.get(a.accessoryId);
+    if (prevTs !== undefined && prevTs !== a.importedAt) {
+      wardrobeCommunityAccCache.delete(a.accessoryId);
+    }
+    wardrobeCommunityAccTimestamps.set(a.accessoryId, a.importedAt);
+  }
+  if (triggerApply) {
+    applyState();
+  }
+}
+
+engine.onAfterRender = () => {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const breedId = getActiveObsBreedId();
+  if (isNonCatBreedId(breedId) || isObsOpenCharacter(breedId)) return;
+  const activeCat = catList.find((c) => c.id === breedId) ?? catList[0];
+  const parts2d = getActiveObsCustomParts2D(breedId);
+  const hasParts = Boolean(parts2d);
+  if (parts2d && activeCat) {
+    drawCustomParts2D(ctx, engine, parts2d, activeCat, {
+      inCatSpace: false,
+      skipArms: false,
+      skipOverlays: false,
+    });
+  }
+  if (activeCat) {
+    drawHeterochromiaEyeOverlay2D(ctx, engine, activeCat, { inCatSpace: false });
+  }
+  const lo: AccessoryLoadout = {
+    ...filterObsWardrobeLoadoutForBreed(breedId, getRenderObsWardrobeLoadout(breedId)),
+    headset: computeObsHeadphonesOn(activeCat),
+  };
+  const needsOverlayHeadset =
+    Boolean(lo.headset) &&
+    Boolean(wardrobeAccMod) &&
+    !wardrobeAccMod!.shouldUseNative2DHeadset(lo, hasParts);
+  if ((hasAnyActiveObsWardrobeAccessory(lo) || needsOverlayHeadset) && wardrobeAccMod) {
+    const now = performance.now();
+    const dt = Math.min(0.05, Math.max(0, (now - wardrobe2dLastTs) / 1000));
+    wardrobe2dLastTs = now;
+    wardrobe2dPhase = (wardrobe2dPhase + dt) % 628;
+    wardrobeAccMod.drawAccessories2D(ctx, engine, lo, wardrobe2dPhase, hasParts, false);
+  }
+};
 
 function syncObsAgentBubbleLayout(): void {
   if (!agentBubbleEl) return;
@@ -144,7 +659,7 @@ function syncObsAgentBubbleLayout(): void {
     keyboardLayout: overrideLayout || normalizeKeyboardLayout(currentSettings.keyboardLayout),
     headphonesOn: computeObsHeadphonesOn(activeCat),
     catBreed: breedId,
-    headwear: isObsSantaHatActive() ? 'hat' : 'none',
+    headwear: getActiveObsBubbleHeadwearTier(breedId),
   });
   const visible =
     !agentBubbleEl.classList.contains('hidden') && obsAgentCompanion.getActiveSessionCount() > 0;
@@ -287,6 +802,18 @@ function applyObsKnittingState(raw: unknown): void {
   obsKnittingState = mergeKnittingPersisted(obsKnittingState, raw);
   engine3d?.setKnittingState(getEffectiveObsKnittingState());
   engine.setSantaHatVisible(isObsSantaHatActive());
+  if (active3d && engine3d && wardrobeAcc3d) {
+    const breedId = getActiveObsBreedId();
+    const activeCat = catList.find((c) => c.id === breedId) ?? catList[0];
+    const isOpenChar = isObsOpenCharacter(breedId);
+    const effectiveAcc = isOpenChar
+      ? createEmptyLoadout()
+      : filterObsWardrobeLoadoutForBreed(breedId, getRenderObsWardrobeLoadout(breedId));
+    wardrobeAcc3d.apply({
+      ...effectiveAcc,
+      headset: isNonCatBreedId(breedId) || isOpenChar ? false : computeObsHeadphonesOn(activeCat),
+    });
+  }
   requestAnimationFrame(syncObsAgentBubbleLayout);
 }
 
@@ -421,7 +948,7 @@ function setupLiveModeUI(): void {
 }
 
 function computeObsHeadphonesOn(activeCat: CatSkinConfig | undefined): boolean {
-  if (isNonCatBreedId(activeCat?.id)) return false;
+  if (isNonCatBreedId(activeCat?.id) || isObsOpenCharacter(activeCat?.id)) return false;
   const hm: ObsHeadphoneMode =
     overrideHeadphones ||
     (currentSettings.headphoneMode === 'auto' || currentSettings.headphoneMode === 'on'
@@ -459,6 +986,20 @@ function computeObsGamepadOn(activeCat: CatSkinConfig | undefined): boolean {
 function wantsObs3D(activeCat: CatSkinConfig | undefined, mode: ObsRenderMode): boolean {
   if (webglBlocked || activeCat?.id === 'dafeiyu') return false;
   if (activeCat?.model3d?.modelFile || activeCat?.id === 'naiwa') return true;
+  const activeImported = activeCat
+    ? (wardrobeState.importedSkins || []).find((s) => s.id === activeCat.id)
+    : undefined;
+  if (activeImported?.hasSprite2D || activeImported?.characterKind === 'sprite_2d') {
+    return false;
+  }
+  if (
+    activeImported?.hasProcedural3D ||
+    activeImported?.hasGlb3D ||
+    activeImported?.characterKind === 'procedural_3d' ||
+    activeImported?.characterKind === 'glb_3d'
+  ) {
+    return true;
+  }
   return mode === '3d';
 }
 
@@ -475,6 +1016,7 @@ function syncObs3D(
 ): void {
   if (!wantsObs3D(activeCat, mode)) {
     if (active3d) {
+      engine3d?.setThinkingMode(false);
       engine3d?.stop();
       canvas3d.classList.add('hidden');
       canvas.classList.remove('hidden');
@@ -482,17 +1024,43 @@ function syncObs3D(
       engine.resize();
       engine.start();
       active3d = false;
+      obsAgentCompanion.syncExternalActivityState();
     }
     return;
   }
 
   if (engine3d) {
+    const activeBreedId = activeCat?.id || getActiveObsBreedId();
     engine3d.showKeyBubbles = showBubbles;
     engine3d.setRenderStyle('3d');
     if (activeCat && !engine3d.isHandoverActive()) engine3d.setCatSkin(activeCat);
-    engine3d.setCollar(isNonCatBreedId(activeCat?.id) ? 'none' : collar);
-    engine3d.setNameTag(nameTagCfg);
-    engine3d.setHeadphones(computeObsHeadphonesOn(activeCat));
+    const plaza3d = isNonCatBreedId(activeBreedId) ? null : getActiveObsPlaza3DCharacter(activeBreedId);
+    engine3d.setPlazaCustomCharacter(plaza3d);
+    const isOpenChar = Boolean(plaza3d) || isObsOpenCharacter(activeBreedId);
+    const isNonCat = isNonCatBreedId(activeBreedId) || isOpenChar;
+    if (activeCat && wardrobeParts3d) {
+      void wardrobeParts3d.apply(isNonCat ? null : getActiveObsCustomParts3D(activeBreedId), activeCat);
+    }
+    const effectiveAcc = isOpenChar
+      ? createEmptyLoadout()
+      : filterObsWardrobeLoadoutForBreed(activeBreedId, getRenderObsWardrobeLoadout(activeBreedId));
+    const hasPlazaNeck = Boolean(
+      effectiveAcc.neck ||
+        effectiveAcc.customSlotAccessories?.neck?.dataUrl ||
+        effectiveAcc.communitySlotAccessories?.neck?.spec ||
+        effectiveAcc.communitySlotMeta?.neck,
+    );
+    const headphonesOn = isNonCat ? false : computeObsHeadphonesOn(activeCat);
+    if (wardrobeAcc3d) {
+      wardrobeAcc3d.apply({
+        ...effectiveAcc,
+        headset: headphonesOn,
+      });
+    } else {
+      engine3d.setHeadphones(headphonesOn);
+    }
+    engine3d.setCollar(isNonCat || hasPlazaNeck ? 'none' : collar);
+    engine3d.setNameTag(isNonCat || hasPlazaNeck ? { enabled: false, name: '' } : nameTagCfg);
     engine3d.setTabletActive(computeObsTabletOn(activeCat));
     engine3d.setGamepadActive(computeObsGamepadOn(activeCat));
     if (!currentSettings.trackpadEnabled) lastPadPoints = [];
@@ -508,20 +1076,29 @@ function syncObs3D(
     engine3d.setChromaKeyBg(getActiveChromaHex());
     engine3d.setKnittingState(getEffectiveObsKnittingState());
     if (!active3d) {
+      engine.setThinkingMode(false);
       engine.stop();
       canvas.classList.add('hidden');
       canvas3d.classList.remove('hidden');
       engine3d.resize();
       engine3d.start();
       active3d = true;
+      obsAgentCompanion.syncExternalActivityState();
     }
     return;
   }
 
   if (!loading3d) {
-    loading3d = import('./catEngine3d')
-      .then(({ KuroCatEngine3D }) => {
-        engine3d = new KuroCatEngine3D(canvas3d, { embedded: false });
+    loading3d = Promise.all([
+      import('./catEngine3d'),
+      loadWardrobeAccModule(),
+      import('./wardrobeParts3d'),
+    ])
+      .then(([{ KuroCatEngine3D }, accMod, parts3dMod]) => {
+        const created = new KuroCatEngine3D(canvas3d, { embedded: false });
+        engine3d = created;
+        wardrobeAcc3d = new accMod.AccessoryStage3D(created);
+        wardrobeParts3d = new parts3dMod.CustomParts3DStage(created);
         engine3d.setChromaKeyBg(getActiveChromaHex());
         engine3d.setKnittingState(getEffectiveObsKnittingState());
         window.addEventListener('resize', () => engine3d?.resize());
@@ -594,7 +1171,18 @@ function applyState(): void {
   const allowObsHandover = currentSettings.laoWuHandover !== false && !privacyActive;
 
   engine.setCatAppearance(nextObsId, activeCat);
-  if (!allowObsHandover || mode !== '3d' || isNonCatBreedId(nextObsId) || webglBlocked) {
+  ensureObsWardrobeAssetsLoaded(nextObsId);
+  const plazaSprite2d = isNonCatBreedId(nextObsId) ? null : getActiveObsPlazaSprite2D(nextObsId);
+  engine.setPlazaSprite2D(plazaSprite2d);
+  const isOpenObs = Boolean(plazaSprite2d) || isObsOpenCharacter(nextObsId);
+  const wasOpenObs = Boolean(prevObsId && isObsOpenCharacter(prevObsId));
+  if (
+    !allowObsHandover ||
+    !wantsObs3D(activeCat, mode) ||
+    isNonCatBreedId(nextObsId) ||
+    isOpenObs ||
+    webglBlocked
+  ) {
     engine3d?.cancelHandover();
   } else if (
     obsBreedChanged &&
@@ -602,6 +1190,7 @@ function applyState(): void {
     engine3d &&
     !engine3d.isContextLost() &&
     !isNonCatBreedId(prevObsId) &&
+    !wasOpenObs &&
     activeCat
   ) {
     engine3d.transitionToSkin(activeCat, prevObsSkin ?? undefined);
@@ -609,9 +1198,28 @@ function applyState(): void {
   appliedObsCatId = nextObsId;
   appliedObsCatSkin = activeCat ? { ...activeCat } : null;
 
-  engine.setHeadphones(computeObsHeadphonesOn(activeCat));
+  const effectiveAcc2d = isOpenObs
+    ? createEmptyLoadout()
+    : filterObsWardrobeLoadoutForBreed(nextObsId, getRenderObsWardrobeLoadout(nextObsId));
+  const hasParts2d = Boolean(getActiveObsCustomParts2D(nextObsId));
+  const hasPlazaNeck2d = Boolean(
+    effectiveAcc2d.neck ||
+      effectiveAcc2d.customSlotAccessories?.neck?.dataUrl ||
+      effectiveAcc2d.communitySlotAccessories?.neck?.spec ||
+      effectiveAcc2d.communitySlotMeta?.neck,
+  );
+  const rawHeadphonesOn = computeObsHeadphonesOn(activeCat);
+  const useNative2dHeadset = isOpenObs
+    ? false
+    : wardrobeAccMod
+      ? wardrobeAccMod.shouldUseNative2DHeadset(
+          { ...effectiveAcc2d, headset: rawHeadphonesOn },
+          hasParts2d,
+        )
+      : rawHeadphonesOn && !hasParts2d;
+  engine.setHeadphones(useNative2dHeadset);
   engine.setSantaHatVisible(isObsSantaHatActive());
-  engine.setNameTag(nameTagCfg);
+  engine.setNameTag(isOpenObs || hasPlazaNeck2d ? { enabled: false, name: '' } : nameTagCfg);
   engine.setTabletActive(computeObsTabletOn(activeCat));
   engine.setGamepadActive(computeObsGamepadOn(activeCat));
   if (!currentSettings.trackpadEnabled) lastPadPoints = [];
@@ -645,6 +1253,11 @@ function handleInput(p: InputEvent): void {
       else engine.onKeyUp(p.vk);
       break;
     case 'mouseMove': {
+      const moveNow = performance.now();
+      if (moveNow - lastObsAgentMouseInputAt >= 180) {
+        lastObsAgentMouseInputAt = moveNow;
+        obsAgentCompanion.notifyRealUserInput();
+      }
       lastObsMouseNX = p.nx;
       lastObsMouseNY = p.ny;
       const anchoredRel = mapScreenCursorToAnchoredRel(
@@ -667,6 +1280,7 @@ function handleInput(p: InputEvent): void {
       else engine.onTrackpad(p.points);
       break;
     case 'mouseDown':
+      obsAgentCompanion.notifyRealUserInput();
       if (active3d && engine3d) engine3d.onMouseDown(p.button, p.point);
       else engine.onMouseDown(p.button, p.point);
       break;
@@ -675,6 +1289,7 @@ function handleInput(p: InputEvent): void {
       else engine.onMouseUp(p.button);
       break;
     case 'mouseWheel':
+      obsAgentCompanion.notifyRealUserInput();
       if (active3d && engine3d) engine3d.onMouseWheel(p.delta);
       else engine.onMouseWheel(p.delta);
       break;
@@ -708,6 +1323,7 @@ async function connectTauriLive(): Promise<void> {
     const [
       loadedSettings,
       loadedCats,
+      loadedWardrobe,
       loadedGameActive,
       loadedTabletActive,
       loadedGamepadActive,
@@ -715,6 +1331,7 @@ async function connectTauriLive(): Promise<void> {
     ] = await Promise.all([
       invoke<ObsAppSettings & Record<string, unknown>>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
+      invoke<WardrobeState>('get_wardrobe_state').catch(() => null),
       invoke<boolean>('get_game_active').catch(() => false),
       invoke<boolean>('get_tablet_active').catch(() => false),
       invoke<boolean>('get_gamepad_active').catch(() => false),
@@ -737,6 +1354,9 @@ async function connectTauriLive(): Promise<void> {
     }
     if (Array.isArray(loadedCats) && loadedCats.length > 0) {
       catList = loadedCats;
+    }
+    if (loadedWardrobe && typeof loadedWardrobe === 'object') {
+      applyIncomingWardrobeState(loadedWardrobe, false);
     }
     gameActive = Boolean(loadedGameActive);
     tabletActive = Boolean(loadedTabletActive);
@@ -766,6 +1386,11 @@ async function connectTauriLive(): Promise<void> {
           applyState();
         }
       }),
+      listen<WardrobeState>('kuro-wardrobe', (ev) => {
+        if (ev.payload && typeof ev.payload === 'object') {
+          applyIncomingWardrobeState(ev.payload, true);
+        }
+      }),
       listen<boolean>('kuro-privacy', (ev) => {
         privacyActive = Boolean(ev.payload);
         engine.setPrivacyMode(privacyActive);
@@ -792,6 +1417,7 @@ async function connectTauriLive(): Promise<void> {
         const breedId = overrideBreed || currentSettings.catBreed || 'black';
         const activeCat = catList.find((c) => c.id === breedId) ?? catList[0];
         if (computeObsGamepadOn(activeCat)) {
+          obsAgentCompanion.notifyRealUserInput();
           if (active3d && engine3d) engine3d.onGamepadState(p);
           else engine.onGamepadState(p);
         }
@@ -816,10 +1442,7 @@ async function connectTauriLive(): Promise<void> {
 
 function connectStream(): void {
   if (typeof EventSource === 'undefined') return;
-  const obsToken =
-    document
-      .querySelector<HTMLMetaElement>('meta[name="kuro-obs-token"]')
-      ?.content?.trim() ?? '';
+  const obsToken = getObsSessionToken();
   const eventsUrl = obsToken
     ? `/obs/events?token=${encodeURIComponent(obsToken)}`
     : '/obs/events';
@@ -872,6 +1495,9 @@ function connectStream(): void {
           if (savedColor) activeChromaColor = savedColor;
         }
       }
+      if (snap.wardrobe && typeof snap.wardrobe === 'object') {
+        applyIncomingWardrobeState(snap.wardrobe, false);
+      }
       if (typeof snap.privacy === 'boolean') {
         privacyActive = snap.privacy;
       }
@@ -911,6 +1537,15 @@ function connectStream(): void {
       if (Array.isArray(next) && next.length > 0) {
         catList = next;
         applyState();
+      }
+    } catch {}
+  });
+
+  es.addEventListener('wardrobe', (ev) => {
+    try {
+      const next = JSON.parse((ev as MessageEvent).data) as WardrobeState;
+      if (next && typeof next === 'object') {
+        applyIncomingWardrobeState(next, true);
       }
     } catch {}
   });
@@ -970,6 +1605,7 @@ function connectStream(): void {
       const breedId = overrideBreed || currentSettings.catBreed || 'black';
       const activeCat = catList.find((c) => c.id === breedId) ?? catList[0];
       if (computeObsGamepadOn(activeCat)) {
+        obsAgentCompanion.notifyRealUserInput();
         if (active3d && engine3d) engine3d.onGamepadState(parsed);
         else engine.onGamepadState(parsed);
       }

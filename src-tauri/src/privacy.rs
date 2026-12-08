@@ -3665,7 +3665,7 @@ mod tests {
     #[test]
     fn windows_classic_edit_es_password_and_em_probe_work_on_real_hwnds() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetWindowLongPtrW, SendMessageW, GWL_STYLE,
+            CreateWindowExW, DestroyWindow, SendMessageW, GWL_STYLE,
         };
         const ES_MULTILINE_STYLE: u32 = 0x0004;
         const ES_PASSWORD_STYLE: u32 = 0x0020;
@@ -3692,7 +3692,7 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!h_pwd.is_null(), "CreateWindowExW(ES_PASSWORD) failed");
-            let style_pwd = GetWindowLongPtrW(h_pwd, GWL_STYLE);
+            let style_pwd = crate::win_get_window_long_ptr_w(h_pwd, GWL_STYLE);
             assert_ne!(style_pwd & (ES_PASSWORD_STYLE as isize), 0);
             assert!(super::win_impl::test_probe_em_password_char(&mut det, h_pwd));
             let _ = DestroyWindow(h_pwd);
@@ -3754,7 +3754,7 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!h_multi.is_null(), "CreateWindowExW(multiline EDIT) failed");
-            let style_multi = GetWindowLongPtrW(h_multi, GWL_STYLE);
+            let style_multi = crate::win_get_window_long_ptr_w(h_multi, GWL_STYLE);
             assert_ne!(style_multi & (ES_MULTILINE_STYLE as isize), 0);
             assert!(!super::win_impl::test_probe_em_password_char(&mut det, h_multi));
             let _ = DestroyWindow(h_multi);

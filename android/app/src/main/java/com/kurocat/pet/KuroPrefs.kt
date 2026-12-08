@@ -2,6 +2,11 @@ package com.kurocat.pet
 
 import android.content.Context
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 data class KuroSkinOption(
     val id: String,
@@ -61,10 +66,23 @@ data class KuroKnittingState(
 object KuroPrefs {
     private const val PREF_NAME = "kurocat_prefs"
     private const val KEY_FISHING_STATE = "fishing_state_v1"
+    private const val KEY_FISHING_STATE_BAK = "fishing_state_v1_bak"
     private const val KEY_KNITTING_STATE = "knitting_state_v1"
+    private const val KEY_KNITTING_STATE_BAK = "knitting_state_v1_bak"
+    private const val PROGRESS_DIR_NAME = "kurocat_progress"
+    private const val FISHING_FILE_NAME = "fishing.json"
+    private const val KNITTING_FILE_NAME = "knitting.json"
     const val KEYS_PER_FISHING_CAST = 500
     const val INITIAL_FISHING_CASTS = 5
     const val KNITTING_TARGET_SECONDS = 5400.0
+
+    private val progressLock = Any()
+    private val progressWriteSeq = AtomicInteger(0)
+    private var fishingFileHydrated = false
+    private var knittingFileHydrated = false
+    private val progressIoExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "kuro-progress-io").apply { isDaemon = true }
+    }
 
     val SKINS = listOf(
         KuroSkinOption("black", "🐈‍⬛", "小黑猫", 0xFFC8F538.toInt()),
@@ -208,7 +226,111 @@ object KuroPrefs {
         sp(ctx).edit().putString("treat_flavor", norm).apply()
     }
 
-    // ---- 3D & 2D Sailboat Fishing Persistent State (Desktop V5.1.9 Schema Parity) ----
+    // ---- Durable Progress File Mirror Helpers (Issue #243 Parity with Desktop progress.rs) ----
+
+    private fun progressFile(ctx: Context, fileName: String): File =
+        File(File(ctx.applicationContext.filesDir, PROGRESS_DIR_NAME), fileName)
+
+    private fun parseValidJsonObj(raw: String?, validator: (JSONObject) -> Boolean): JSONObject? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trimStart('\uFEFF').trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val obj = JSONObject(trimmed)
+            if (validator(obj)) obj else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readValidJsonFromFile(file: File, validator: (JSONObject) -> Boolean): JSONObject? {
+        if (!file.isFile) return null
+        return try {
+            val text = file.readText(Charsets.UTF_8)
+            parseValidJsonObj(text, validator)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readValidJsonFromFileWithBackup(
+        primary: File,
+        validator: (JSONObject) -> Boolean
+    ): JSONObject? {
+        readValidJsonFromFile(primary, validator)?.let { return it }
+        val bak = File(primary.parentFile, "${primary.name}.bak")
+        return readValidJsonFromFile(bak, validator)
+    }
+
+    private fun atomicWriteBytes(target: File, bytes: ByteArray) {
+        val parent = target.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val seq = progressWriteSeq.incrementAndGet()
+        val tmp = File(parent, "${target.name}.$seq.tmp")
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                runCatching { fos.fd.sync() }
+            }
+            if (tmp.renameTo(target)) {
+                return
+            }
+            if (target.exists()) {
+                target.delete()
+                if (tmp.renameTo(target)) {
+                    return
+                }
+            }
+            FileOutputStream(target).use { fos ->
+                fos.write(bytes)
+                runCatching { fos.fd.sync() }
+            }
+        } catch (_: Throwable) {
+            // Best-effort secondary mirror; SharedPreferences remains primary durable store
+        } finally {
+            if (tmp.exists()) {
+                runCatching { tmp.delete() }
+            }
+        }
+    }
+
+    private fun writeProgressFileAsync(
+        appCtx: Context,
+        fileName: String,
+        json: String,
+        validator: (JSONObject) -> Boolean
+    ) {
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        progressIoExecutor.execute {
+            try {
+                val primary = progressFile(appCtx, fileName)
+                val bak = File(primary.parentFile, "$fileName.bak")
+                if (readValidJsonFromFile(primary, validator) != null) {
+                    val prevBytes = runCatching { primary.readBytes() }.getOrNull()
+                    if (prevBytes != null && prevBytes.isNotEmpty() && !prevBytes.contentEquals(bytes)) {
+                        atomicWriteBytes(bak, prevBytes)
+                    }
+                }
+                atomicWriteBytes(primary, bytes)
+                if (readValidJsonFromFile(bak, validator) == null) {
+                    atomicWriteBytes(bak, bytes)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    // ---- 3D & 2D Sailboat Fishing Persistent State (Desktop V5.2.2 Monotonic Parity, #243) ----
+
+    private fun isValidFishingJsonObj(obj: JSONObject): Boolean =
+        obj.has("dexCounts") ||
+            obj.has("crownUnlocked") ||
+            obj.has("caughtCount") ||
+            obj.has("goldRodUnlocked") ||
+            obj.has("treatBag") ||
+            obj.has("typingTotalKeys")
 
     private fun normalizeFishingRuleMode(raw: String?, legacyTypingEnabled: Boolean = false): String =
         when (raw) {
@@ -216,8 +338,32 @@ object KuroPrefs {
             else -> "casual"
         }
 
+    fun hasFishingProgress(state: KuroFishingState): Boolean =
+        state.caughtCount > 0 ||
+            state.perfectCount > 0 ||
+            state.typingTotalKeys > 0 ||
+            state.typingProgress > 0 ||
+            state.crownUnlocked ||
+            state.goldRodUnlocked ||
+            state.dexDrumstick > 0 ||
+            state.dexSalmon > 0 ||
+            state.dexLobster > 0 ||
+            state.dexCrown > 0
+
+    private fun hasStrictFishingGain(merged: KuroFishingState, baseline: KuroFishingState): Boolean =
+        merged.caughtCount > baseline.caughtCount ||
+            merged.perfectCount > baseline.perfectCount ||
+            merged.typingTotalKeys > baseline.typingTotalKeys ||
+            (merged.crownUnlocked && !baseline.crownUnlocked) ||
+            (merged.goldRodUnlocked && !baseline.goldRodUnlocked) ||
+            merged.dexDrumstick > baseline.dexDrumstick ||
+            merged.dexSalmon > baseline.dexSalmon ||
+            merged.dexLobster > baseline.dexLobster ||
+            merged.dexCrown > baseline.dexCrown
+
     private fun sanitizeFishingState(state: KuroFishingState): KuroFishingState {
-        val crownUnlocked = state.crownUnlocked
+        val dexCrown = state.dexCrown.coerceAtLeast(0)
+        val crownUnlocked = state.crownUnlocked || dexCrown > 0
         val goldRodUnlocked = state.goldRodUnlocked || crownUnlocked
         val ruleMode = normalizeFishingRuleMode(state.ruleMode, state.typingCountEnabled)
         return state.copy(
@@ -243,63 +389,154 @@ object KuroPrefs {
             dexDrumstick = state.dexDrumstick.coerceAtLeast(0),
             dexSalmon = state.dexSalmon.coerceAtLeast(0),
             dexLobster = state.dexLobster.coerceAtLeast(0),
-            dexCrown = state.dexCrown.coerceAtLeast(0),
+            dexCrown = dexCrown,
+        )
+    }
+
+    private fun parseFishingStateFromObj(
+        obj: JSONObject,
+        fallback: KuroFishingState = KuroFishingState()
+    ): KuroFishingState {
+        val bag = obj.optJSONObject("treatBag")
+        val ing = obj.optJSONObject("ingredients")
+        val dex = obj.optJSONObject("dexCounts")
+        val legacyIngChicken = (ing?.optInt("chicken", 0) ?: 0).coerceAtLeast(0)
+        val legacyIngSalmon = (ing?.optInt("salmon", 0) ?: 0).coerceAtLeast(0)
+        val legacyIngLobster = (ing?.optInt("lobster", 0) ?: 0).coerceAtLeast(0)
+        val dexDrumstick = (dex?.optInt("drumstick", fallback.dexDrumstick) ?: fallback.dexDrumstick).coerceAtLeast(0)
+        val dexSalmon = (dex?.optInt("salmon", fallback.dexSalmon) ?: fallback.dexSalmon).coerceAtLeast(0)
+        val dexLobster = (dex?.optInt("lobster", fallback.dexLobster) ?: fallback.dexLobster).coerceAtLeast(0)
+        val dexCrown = (dex?.optInt("crown", fallback.dexCrown) ?: fallback.dexCrown).coerceAtLeast(0)
+        val explicitCrown = obj.optBoolean("crownUnlocked", fallback.crownUnlocked)
+        val crownUnlocked = explicitCrown || dexCrown > 0
+        val explicitGoldRod = obj.optBoolean("goldRodUnlocked", fallback.goldRodUnlocked) || explicitCrown
+        val goldRodUnlocked = explicitGoldRod || crownUnlocked
+        val useGoldRod = if (goldRodUnlocked) {
+            if (obj.has("useGoldRod") && (explicitGoldRod || obj.optBoolean("useGoldRod", false))) {
+                obj.optBoolean("useGoldRod", true)
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+        val parsedRuleMode = if (obj.has("ruleMode")) {
+            normalizeFishingRuleMode(obj.optString("ruleMode", ""))
+        } else {
+            normalizeFishingRuleMode(fallback.ruleMode)
+        }
+        return sanitizeFishingState(
+            KuroFishingState(
+                active = obj.optBoolean("active", false),
+                ruleMode = parsedRuleMode,
+                playMode = obj.optString("playMode", fallback.playMode),
+                reelMode = "bar",
+                sceneId = "boat",
+                typingCountEnabled = parsedRuleMode == "focus",
+                keysPerCast = KEYS_PER_FISHING_CAST,
+                typingProgress = obj.optInt("typingProgress", fallback.typingProgress),
+                typingTotalKeys = obj.optInt("typingTotalKeys", fallback.typingTotalKeys),
+                fishingCasts = obj.optInt("fishingCasts", fallback.fishingCasts),
+                caughtCount = obj.optInt("caughtCount", fallback.caughtCount),
+                perfectCount = obj.optInt("perfectCount", fallback.perfectCount),
+                luckyCastsLeft = obj.optInt("luckyCastsLeft", fallback.luckyCastsLeft),
+                treatChicken = (bag?.optInt("chicken", fallback.treatChicken) ?: fallback.treatChicken) + legacyIngChicken,
+                treatSalmon = (bag?.optInt("salmon", fallback.treatSalmon) ?: fallback.treatSalmon) + legacyIngSalmon,
+                treatLobster = (bag?.optInt("lobster", fallback.treatLobster) ?: fallback.treatLobster) + legacyIngLobster,
+                crownUnlocked = crownUnlocked,
+                wearCrown = crownUnlocked && obj.optBoolean("wearCrown", fallback.wearCrown),
+                goldRodUnlocked = goldRodUnlocked,
+                useGoldRod = useGoldRod,
+                dexDrumstick = dexDrumstick,
+                dexSalmon = dexSalmon,
+                dexLobster = dexLobster,
+                dexCrown = dexCrown,
+            )
         )
     }
 
     fun parseFishingStateJson(raw: String?, fallback: KuroFishingState = KuroFishingState()): KuroFishingState {
         if (raw.isNullOrBlank()) return sanitizeFishingState(fallback)
         return try {
-            val obj = JSONObject(raw)
-            val bag = obj.optJSONObject("treatBag")
-            val ing = obj.optJSONObject("ingredients")
-            val dex = obj.optJSONObject("dexCounts")
-            val legacyIngChicken = (ing?.optInt("chicken", 0) ?: 0).coerceAtLeast(0)
-            val legacyIngSalmon = (ing?.optInt("salmon", 0) ?: 0).coerceAtLeast(0)
-            val legacyIngLobster = (ing?.optInt("lobster", 0) ?: 0).coerceAtLeast(0)
-            val crownUnlocked = obj.optBoolean("crownUnlocked", fallback.crownUnlocked)
-            val goldRodUnlocked = obj.optBoolean("goldRodUnlocked", fallback.goldRodUnlocked) || crownUnlocked
-            val useGoldRod = if (goldRodUnlocked) {
-                if (obj.has("useGoldRod")) obj.optBoolean("useGoldRod", true) else true
-            } else {
-                false
-            }
-            val parsedRuleMode = if (obj.has("ruleMode")) {
-                normalizeFishingRuleMode(obj.optString("ruleMode", ""))
-            } else {
-                normalizeFishingRuleMode(fallback.ruleMode)
-            }
-            sanitizeFishingState(
-                KuroFishingState(
-                    active = obj.optBoolean("active", false),
-                    ruleMode = parsedRuleMode,
-                    playMode = obj.optString("playMode", fallback.playMode),
-                    reelMode = "bar",
-                    sceneId = "boat",
-                    typingCountEnabled = parsedRuleMode == "focus",
-                    keysPerCast = KEYS_PER_FISHING_CAST,
-                    typingProgress = obj.optInt("typingProgress", fallback.typingProgress),
-                    typingTotalKeys = obj.optInt("typingTotalKeys", fallback.typingTotalKeys),
-                    fishingCasts = obj.optInt("fishingCasts", fallback.fishingCasts),
-                    caughtCount = obj.optInt("caughtCount", fallback.caughtCount),
-                    perfectCount = obj.optInt("perfectCount", fallback.perfectCount),
-                    luckyCastsLeft = obj.optInt("luckyCastsLeft", fallback.luckyCastsLeft),
-                    treatChicken = (bag?.optInt("chicken", fallback.treatChicken) ?: fallback.treatChicken) + legacyIngChicken,
-                    treatSalmon = (bag?.optInt("salmon", fallback.treatSalmon) ?: fallback.treatSalmon) + legacyIngSalmon,
-                    treatLobster = (bag?.optInt("lobster", fallback.treatLobster) ?: fallback.treatLobster) + legacyIngLobster,
-                    crownUnlocked = crownUnlocked,
-                    wearCrown = crownUnlocked && obj.optBoolean("wearCrown", fallback.wearCrown),
-                    goldRodUnlocked = goldRodUnlocked,
-                    useGoldRod = useGoldRod,
-                    dexDrumstick = dex?.optInt("drumstick", fallback.dexDrumstick) ?: fallback.dexDrumstick,
-                    dexSalmon = dex?.optInt("salmon", fallback.dexSalmon) ?: fallback.dexSalmon,
-                    dexLobster = dex?.optInt("lobster", fallback.dexLobster) ?: fallback.dexLobster,
-                    dexCrown = dex?.optInt("crown", fallback.dexCrown) ?: fallback.dexCrown,
-                )
-            )
+            parseFishingStateFromObj(JSONObject(raw), fallback)
         } catch (_: Throwable) {
             sanitizeFishingState(fallback)
         }
+    }
+
+    /**
+     * Monotonically merges `existing` (saved durable progress) with `incoming` (newer update):
+     * - Sticky unlocks (`crownUnlocked`, `goldRodUnlocked`, also inferred when `dexCrown > 0`)
+     * - Monotonic counters (`caughtCount`, `perfectCount`, `typingTotalKeys`, `dex*`)
+     * - Mutable prefs/bags take `incoming` UNLESS `incoming` is an unhydrated empty-progress
+     *   default while `existing` already has real progress.
+     */
+    fun mergeFishingStates(
+        existing: KuroFishingState,
+        incoming: KuroFishingState,
+        incomingHasExplicitCrown: Boolean = incoming.crownUnlocked,
+        incomingHasExplicitGoldRod: Boolean = incoming.goldRodUnlocked || incoming.crownUnlocked,
+    ): KuroFishingState {
+        val cur = sanitizeFishingState(existing)
+        val inc = sanitizeFishingState(incoming)
+        val existingHasProgress = hasFishingProgress(cur)
+        val incomingHasProgress = hasFishingProgress(inc)
+        val preferExistingMutable = existingHasProgress && !incomingHasProgress
+        val auth = if (preferExistingMutable) cur else inc
+
+        val dexDrumstick = maxOf(cur.dexDrumstick, inc.dexDrumstick)
+        val dexSalmon = maxOf(cur.dexSalmon, inc.dexSalmon)
+        val dexLobster = maxOf(cur.dexLobster, inc.dexLobster)
+        val dexCrown = maxOf(cur.dexCrown, inc.dexCrown)
+
+        val crownUnlocked = cur.crownUnlocked || inc.crownUnlocked || dexCrown > 0
+        val goldRodUnlocked = cur.goldRodUnlocked || inc.goldRodUnlocked || crownUnlocked
+
+        val wearCrown = when {
+            !crownUnlocked -> false
+            preferExistingMutable -> cur.wearCrown
+            incomingHasExplicitCrown -> inc.wearCrown
+            cur.crownUnlocked -> cur.wearCrown
+            else -> inc.wearCrown || cur.wearCrown
+        }
+
+        val useGoldRod = when {
+            !goldRodUnlocked -> false
+            preferExistingMutable -> if (cur.goldRodUnlocked) cur.useGoldRod else true
+            incomingHasExplicitGoldRod -> inc.useGoldRod
+            cur.goldRodUnlocked -> cur.useGoldRod
+            else -> true
+        }
+
+        val ruleMode = normalizeFishingRuleMode(auth.ruleMode, auth.typingCountEnabled)
+        return sanitizeFishingState(
+            KuroFishingState(
+                active = incoming.active,
+                ruleMode = ruleMode,
+                playMode = auth.playMode,
+                reelMode = "bar",
+                sceneId = "boat",
+                typingCountEnabled = ruleMode == "focus",
+                keysPerCast = KEYS_PER_FISHING_CAST,
+                typingProgress = auth.typingProgress,
+                typingTotalKeys = maxOf(cur.typingTotalKeys, inc.typingTotalKeys),
+                fishingCasts = auth.fishingCasts,
+                caughtCount = maxOf(cur.caughtCount, inc.caughtCount),
+                perfectCount = maxOf(cur.perfectCount, inc.perfectCount),
+                luckyCastsLeft = auth.luckyCastsLeft,
+                treatChicken = auth.treatChicken,
+                treatSalmon = auth.treatSalmon,
+                treatLobster = auth.treatLobster,
+                crownUnlocked = crownUnlocked,
+                wearCrown = wearCrown,
+                goldRodUnlocked = goldRodUnlocked,
+                useGoldRod = useGoldRod,
+                dexDrumstick = dexDrumstick,
+                dexSalmon = dexSalmon,
+                dexLobster = dexLobster,
+                dexCrown = dexCrown,
+            )
+        ).copy(active = incoming.active)
     }
 
     fun fishingStateToJson(state: KuroFishingState, forceInactive: Boolean = false): JSONObject {
@@ -341,84 +578,193 @@ object KuroPrefs {
         }
     }
 
-    fun getFishingState(ctx: Context): KuroFishingState {
-        val raw = sp(ctx).getString(KEY_FISHING_STATE, null)
-        return parseFishingStateJson(raw, KuroFishingState()).copy(active = false)
+    private fun persistFishingLocked(
+        ctx: Context,
+        state: KuroFishingState,
+        mirrorToFile: Boolean = true
+    ) {
+        val clean = sanitizeFishingState(state).copy(active = false)
+        val json = fishingStateToJson(clean, forceInactive = true).toString()
+        val prefs = sp(ctx)
+        val prevRaw = prefs.getString(KEY_FISHING_STATE, null)
+        val prevValid = parseValidJsonObj(prevRaw, ::isValidFishingJsonObj) != null
+        val hasBak = parseValidJsonObj(prefs.getString(KEY_FISHING_STATE_BAK, null), ::isValidFishingJsonObj) != null
+        prefs.edit().apply {
+            if (prevValid && prevRaw != null && prevRaw != json) {
+                putString(KEY_FISHING_STATE_BAK, prevRaw)
+            } else if (!hasBak) {
+                putString(KEY_FISHING_STATE_BAK, json)
+            }
+            putString(KEY_FISHING_STATE, json)
+        }.apply()
+        if (mirrorToFile) {
+            writeProgressFileAsync(ctx.applicationContext, FISHING_FILE_NAME, json, ::isValidFishingJsonObj)
+        }
     }
 
-    fun saveFishingState(ctx: Context, state: KuroFishingState) {
-        val json = fishingStateToJson(state, forceInactive = true).toString()
-        sp(ctx).edit().putString(KEY_FISHING_STATE, json).apply()
-    }
+    private fun getFishingStateLocked(ctx: Context): KuroFishingState {
+        val prefs = sp(ctx)
+        val spPrimary = parseValidJsonObj(prefs.getString(KEY_FISHING_STATE, null), ::isValidFishingJsonObj)
+        val spBackup = if (spPrimary == null) {
+            parseValidJsonObj(prefs.getString(KEY_FISHING_STATE_BAK, null), ::isValidFishingJsonObj)
+        } else {
+            null
+        }
+        val spObj = spPrimary ?: spBackup
+        val spState = spObj?.let { parseFishingStateFromObj(it, KuroFishingState()) }
+        var state = spState ?: KuroFishingState()
 
-    fun mergeFishingStateFromJson(ctx: Context, jsonStr: String): KuroFishingState {
-        val cur = getFishingState(ctx)
-        val parsed = parseFishingStateJson(jsonStr, cur)
-        saveFishingState(ctx, parsed)
-        if (parsed.wearCrown && !cur.wearCrown) {
-            val curKnitting = getKnittingState(ctx)
-            if (curKnitting.wearSantaHat) {
-                saveKnittingState(ctx, curKnitting.copy(wearSantaHat = false))
+        if (!fishingFileHydrated || spObj == null) {
+            val fileObj = readValidJsonFromFileWithBackup(
+                progressFile(ctx, FISHING_FILE_NAME),
+                ::isValidFishingJsonObj
+            )
+            fishingFileHydrated = true
+            if (fileObj != null) {
+                val fileState = parseFishingStateFromObj(fileObj, KuroFishingState())
+                val merged = if (spObj != null && spState != null) {
+                    val spCrown = spObj.optBoolean("crownUnlocked", false)
+                    val spGold = spObj.optBoolean("goldRodUnlocked", false) || spCrown
+                    mergeFishingStates(
+                        existing = fileState,
+                        incoming = spState,
+                        incomingHasExplicitCrown = spCrown,
+                        incomingHasExplicitGoldRod = spGold,
+                    )
+                } else {
+                    fileState
+                }
+                state = merged
+                if (spState == null || hasStrictFishingGain(merged, spState)) {
+                    persistFishingLocked(ctx, merged, mirrorToFile = false)
+                }
             }
         }
-        return parsed
+        return sanitizeFishingState(state).copy(active = false)
     }
 
-    fun setFishingPlayMode(ctx: Context, mode: String): KuroFishingState {
-        val next = getFishingState(ctx).copy(playMode = if (mode == "manual") "manual" else "companion")
-        saveFishingState(ctx, next)
-        return next
+    fun getFishingState(ctx: Context): KuroFishingState = synchronized(progressLock) {
+        getFishingStateLocked(ctx)
     }
 
-    fun setFishingRuleMode(ctx: Context, mode: String): KuroFishingState {
+    fun saveFishingState(ctx: Context, state: KuroFishingState) = synchronized(progressLock) {
+        val cur = getFishingStateLocked(ctx)
+        val merged = mergeFishingStates(cur, state).copy(active = false)
+        persistFishingLocked(ctx, merged, mirrorToFile = true)
+    }
+
+    fun mergeFishingStateFromJson(ctx: Context, jsonStr: String): KuroFishingState = synchronized(progressLock) {
+        val cur = getFishingStateLocked(ctx)
+        val obj = parseValidJsonObj(jsonStr, ::isValidFishingJsonObj) ?: return@synchronized cur
+        val incCrownExplicit = obj.optBoolean("crownUnlocked", false)
+        val incGoldExplicit = obj.optBoolean("goldRodUnlocked", false) || incCrownExplicit
+        val parsed = parseFishingStateFromObj(obj, KuroFishingState())
+        // Preserve `cur` defaults for omitted optional fields when incoming is partial
+        val incoming = parsed.copy(
+            ruleMode = if (obj.has("ruleMode")) parsed.ruleMode else cur.ruleMode,
+            playMode = if (obj.has("playMode")) parsed.playMode else cur.playMode,
+            wearCrown = if (obj.has("wearCrown")) parsed.wearCrown else cur.wearCrown,
+            useGoldRod = if (obj.has("useGoldRod")) parsed.useGoldRod else cur.useGoldRod,
+        )
+        val merged = mergeFishingStates(
+            existing = cur,
+            incoming = incoming,
+            incomingHasExplicitCrown = incCrownExplicit,
+            incomingHasExplicitGoldRod = incGoldExplicit,
+        )
+        persistFishingLocked(ctx, merged, mirrorToFile = true)
+        if (merged.wearCrown && !cur.wearCrown) {
+            val curKnitting = getKnittingStateLocked(ctx)
+            if (curKnitting.wearSantaHat) {
+                persistKnittingLocked(ctx, curKnitting.copy(wearSantaHat = false), mirrorToFile = true)
+            }
+        }
+        merged
+    }
+
+    fun setFishingPlayMode(ctx: Context, mode: String): KuroFishingState = synchronized(progressLock) {
+        val next = getFishingStateLocked(ctx).copy(playMode = if (mode == "manual") "manual" else "companion")
+        persistFishingLocked(ctx, next, mirrorToFile = true)
+        next
+    }
+
+    fun setFishingRuleMode(ctx: Context, mode: String): KuroFishingState = synchronized(progressLock) {
         val normalized = normalizeFishingRuleMode(mode, false)
-        val next = getFishingState(ctx).copy(
+        val next = getFishingStateLocked(ctx).copy(
             ruleMode = normalized,
             typingCountEnabled = normalized == "focus"
         )
-        saveFishingState(ctx, next)
-        return next
+        persistFishingLocked(ctx, next, mirrorToFile = true)
+        next
     }
 
     fun setFishingTypingCountEnabled(ctx: Context, enabled: Boolean): KuroFishingState =
         setFishingRuleMode(ctx, if (enabled) "focus" else "casual")
 
-    fun setFishingWearCrown(ctx: Context, wear: Boolean): KuroFishingState {
-        val cur = getFishingState(ctx)
+    fun setFishingWearCrown(ctx: Context, wear: Boolean): KuroFishingState = synchronized(progressLock) {
+        val cur = getFishingStateLocked(ctx)
         val next = if (cur.crownUnlocked) cur.copy(wearCrown = wear) else cur.copy(wearCrown = false)
-        saveFishingState(ctx, next)
+        persistFishingLocked(ctx, next, mirrorToFile = true)
         if (next.wearCrown) {
-            val curKnitting = getKnittingState(ctx)
+            val curKnitting = getKnittingStateLocked(ctx)
             if (curKnitting.wearSantaHat) {
-                saveKnittingState(ctx, curKnitting.copy(wearSantaHat = false))
+                persistKnittingLocked(ctx, curKnitting.copy(wearSantaHat = false), mirrorToFile = true)
             }
         }
-        return next
+        next
     }
 
-    fun setFishingUseGoldRod(ctx: Context, use: Boolean): KuroFishingState {
-        val cur = getFishingState(ctx)
+    fun setFishingUseGoldRod(ctx: Context, use: Boolean): KuroFishingState = synchronized(progressLock) {
+        val cur = getFishingStateLocked(ctx)
         val next = if (cur.goldRodUnlocked) cur.copy(useGoldRod = use) else cur.copy(useGoldRod = false)
-        saveFishingState(ctx, next)
-        return next
+        persistFishingLocked(ctx, next, mirrorToFile = true)
+        next
     }
 
-    fun consumeTreatForFeeding(ctx: Context, flavor: String): Pair<Boolean, KuroFishingState> {
+    fun consumeTreatForFeeding(ctx: Context, flavor: String): Pair<Boolean, KuroFishingState> = synchronized(progressLock) {
         val norm = normalizeTreatFlavor(flavor)
-        val cur = getFishingState(ctx)
+        val cur = getFishingStateLocked(ctx)
         if (cur.treatStock(norm) < 1) {
-            return false to cur
+            return@synchronized false to cur
         }
         val next = when (norm) {
             "salmon" -> cur.copy(treatSalmon = (cur.treatSalmon - 1).coerceAtLeast(0))
             "lobster" -> cur.copy(treatLobster = (cur.treatLobster - 1).coerceAtLeast(0))
             else -> cur.copy(treatChicken = (cur.treatChicken - 1).coerceAtLeast(0))
         }
-        saveFishingState(ctx, next)
-        return true to next
+        persistFishingLocked(ctx, next, mirrorToFile = true)
+        true to next
     }
 
-    // ---- Rest-Time 1.5h Knitted Santa Hat Persistent State (Desktop Schema Parity) ----
+    // ---- Rest-Time 1.5h Knitted Santa Hat Persistent State (Desktop V5.2.2 Monotonic Parity, #243) ----
+
+    private fun isValidKnittingJsonObj(obj: JSONObject): Boolean =
+        obj.has("totalSeconds") ||
+            obj.has("progressSeconds") ||
+            obj.has("santaHatUnlocked") ||
+            obj.has("sessionsCount")
+
+    private fun extractKnittingSeconds(obj: JSONObject): Double {
+        val rawTotal = if (obj.has("totalSeconds")) obj.optDouble("totalSeconds", 0.0) else 0.0
+        val total = if (rawTotal.isFinite() && rawTotal > 0.0) {
+            rawTotal.coerceAtMost(KNITTING_TARGET_SECONDS * 99.0)
+        } else {
+            0.0
+        }
+        val rawProg = if (obj.has("progressSeconds")) obj.optDouble("progressSeconds", 0.0) else 0.0
+        val prog = if (rawProg.isFinite() && rawProg > 0.0) {
+            rawProg.coerceAtMost(KNITTING_TARGET_SECONDS * 99.0)
+        } else {
+            0.0
+        }
+        return maxOf(total, prog)
+    }
+
+    private fun hasStrictKnittingGain(merged: KuroKnittingState, baseline: KuroKnittingState): Boolean =
+        merged.totalSeconds > baseline.totalSeconds + 0.01 ||
+            merged.sessionsCount > baseline.sessionsCount ||
+            (merged.santaHatUnlocked && !baseline.santaHatUnlocked) ||
+            (merged.santaHatBubbleDismissed && !baseline.santaHatBubbleDismissed)
 
     private fun sanitizeKnittingState(state: KuroKnittingState): KuroKnittingState {
         val cleanSeconds = if (state.totalSeconds.isFinite() && state.totalSeconds > 0.0) {
@@ -439,53 +785,79 @@ object KuroPrefs {
         )
     }
 
+    private fun mergeKnittingObjIntoState(
+        existing: KuroKnittingState,
+        obj: JSONObject
+    ): KuroKnittingState {
+        val cur = sanitizeKnittingState(existing)
+        val incSec = extractKnittingSeconds(obj)
+        val totalSeconds = maxOf(cur.totalSeconds, incSec).coerceAtMost(KNITTING_TARGET_SECONDS * 99.0)
+        val incSessions = if (obj.has("sessionsCount")) obj.optInt("sessionsCount", 0).coerceAtLeast(0) else 0
+        val sessionsCount = maxOf(cur.sessionsCount, incSessions)
+        val incUnlocked = obj.optBoolean("santaHatUnlocked", false) || incSec >= KNITTING_TARGET_SECONDS
+        val santaHatUnlocked = cur.santaHatUnlocked || incUnlocked || totalSeconds >= KNITTING_TARGET_SECONDS
+        val santaHatBubbleDismissed =
+            santaHatUnlocked && (cur.santaHatBubbleDismissed || obj.optBoolean("santaHatBubbleDismissed", false))
+
+        val curHasProgress = cur.totalSeconds > 0.0 || cur.santaHatUnlocked || cur.sessionsCount > 0
+        val hasProgressKeys =
+            obj.length() == 0 ||
+                obj.has("totalSeconds") ||
+                obj.has("progressSeconds") ||
+                obj.has("santaHatUnlocked") ||
+                obj.has("sessionsCount")
+        val incWearExplicitTrue = obj.has("wearSantaHat") && obj.optBoolean("wearSantaHat", false)
+        val incDismissedExplicitTrue =
+            obj.has("santaHatBubbleDismissed") && obj.optBoolean("santaHatBubbleDismissed", false)
+        val incEnabledExplicitFalse = obj.has("enabled") && !obj.optBoolean("enabled", true)
+        val incomingIsUnhydratedDefault =
+            hasProgressKeys &&
+                incSec == 0.0 &&
+                !incUnlocked &&
+                incSessions == 0 &&
+                !incWearExplicitTrue &&
+                !incDismissedExplicitTrue &&
+                !incEnabledExplicitFalse
+        val preferCurMutable = curHasProgress && incomingIsUnhydratedDefault
+
+        val incExplicitlyLocked =
+            obj.has("santaHatUnlocked") && !obj.optBoolean("santaHatUnlocked", false) && !incUnlocked
+        val wearSantaHat = when {
+            !santaHatUnlocked -> false
+            preferCurMutable || (incExplicitlyLocked && cur.santaHatUnlocked) -> cur.wearSantaHat
+            obj.has("wearSantaHat") -> obj.optBoolean("wearSantaHat", cur.wearSantaHat)
+            else -> cur.wearSantaHat
+        }
+        val enabled = when {
+            preferCurMutable -> cur.enabled
+            obj.has("enabled") -> obj.optBoolean("enabled", cur.enabled)
+            else -> cur.enabled
+        }
+
+        return sanitizeKnittingState(
+            KuroKnittingState(
+                enabled = enabled,
+                totalSeconds = totalSeconds,
+                santaHatUnlocked = santaHatUnlocked,
+                wearSantaHat = wearSantaHat,
+                santaHatBubbleDismissed = santaHatBubbleDismissed,
+                sessionsCount = sessionsCount,
+            )
+        )
+    }
+
+    fun mergeKnittingStates(
+        existing: KuroKnittingState,
+        incoming: KuroKnittingState,
+    ): KuroKnittingState = mergeKnittingObjIntoState(existing, knittingStateToJson(incoming))
+
     fun parseKnittingStateJson(
         raw: String?,
         fallback: KuroKnittingState = KuroKnittingState()
     ): KuroKnittingState {
         if (raw.isNullOrBlank()) return sanitizeKnittingState(fallback)
         return try {
-            val obj = JSONObject(raw)
-            val enabled = if (obj.has("enabled")) {
-                obj.optBoolean("enabled", fallback.enabled)
-            } else {
-                fallback.enabled
-            }
-            val parsedSecRaw = if (obj.has("totalSeconds")) {
-                obj.optDouble("totalSeconds", fallback.totalSeconds)
-            } else {
-                fallback.totalSeconds
-            }
-            val parsedSec = if (parsedSecRaw.isFinite() && parsedSecRaw > 0.0) parsedSecRaw else 0.0
-            val totalSeconds = maxOf(fallback.totalSeconds, parsedSec)
-            val santaHatUnlocked =
-                fallback.santaHatUnlocked ||
-                obj.optBoolean("santaHatUnlocked", false) ||
-                totalSeconds >= KNITTING_TARGET_SECONDS
-            val wearSantaHat = if (obj.has("wearSantaHat")) {
-                obj.optBoolean("wearSantaHat", fallback.wearSantaHat)
-            } else {
-                fallback.wearSantaHat
-            }
-            val santaHatBubbleDismissed =
-                fallback.santaHatBubbleDismissed ||
-                obj.optBoolean("santaHatBubbleDismissed", false)
-            val parsedSessions = if (obj.has("sessionsCount")) {
-                obj.optInt("sessionsCount", fallback.sessionsCount).coerceAtLeast(0)
-            } else {
-                fallback.sessionsCount
-            }
-            val sessionsCount = maxOf(fallback.sessionsCount, parsedSessions)
-            sanitizeKnittingState(
-                KuroKnittingState(
-                    enabled = enabled,
-                    totalSeconds = totalSeconds,
-                    santaHatUnlocked = santaHatUnlocked,
-                    wearSantaHat = wearSantaHat,
-                    santaHatBubbleDismissed = santaHatBubbleDismissed,
-                    sessionsCount = sessionsCount,
-                )
-            )
+            mergeKnittingObjIntoState(fallback, JSONObject(raw))
         } catch (_: Throwable) {
             sanitizeKnittingState(fallback)
         }
@@ -503,40 +875,99 @@ object KuroPrefs {
         }
     }
 
-    fun getKnittingState(ctx: Context): KuroKnittingState {
-        val raw = sp(ctx).getString(KEY_KNITTING_STATE, null)
-        return parseKnittingStateJson(raw, KuroKnittingState())
+    private fun persistKnittingLocked(
+        ctx: Context,
+        state: KuroKnittingState,
+        mirrorToFile: Boolean = true
+    ) {
+        val clean = sanitizeKnittingState(state)
+        val json = knittingStateToJson(clean).toString()
+        val prefs = sp(ctx)
+        val prevRaw = prefs.getString(KEY_KNITTING_STATE, null)
+        val prevValid = parseValidJsonObj(prevRaw, ::isValidKnittingJsonObj) != null
+        val hasBak = parseValidJsonObj(prefs.getString(KEY_KNITTING_STATE_BAK, null), ::isValidKnittingJsonObj) != null
+        prefs.edit().apply {
+            if (prevValid && prevRaw != null && prevRaw != json) {
+                putString(KEY_KNITTING_STATE_BAK, prevRaw)
+            } else if (!hasBak) {
+                putString(KEY_KNITTING_STATE_BAK, json)
+            }
+            putString(KEY_KNITTING_STATE, json)
+        }.apply()
+        if (mirrorToFile) {
+            writeProgressFileAsync(ctx.applicationContext, KNITTING_FILE_NAME, json, ::isValidKnittingJsonObj)
+        }
     }
 
-    fun saveKnittingState(ctx: Context, state: KuroKnittingState) {
-        val json = knittingStateToJson(state).toString()
-        sp(ctx).edit().putString(KEY_KNITTING_STATE, json).apply()
-    }
+    private fun getKnittingStateLocked(ctx: Context): KuroKnittingState {
+        val prefs = sp(ctx)
+        val spPrimary = parseValidJsonObj(prefs.getString(KEY_KNITTING_STATE, null), ::isValidKnittingJsonObj)
+        val spBackup = if (spPrimary == null) {
+            parseValidJsonObj(prefs.getString(KEY_KNITTING_STATE_BAK, null), ::isValidKnittingJsonObj)
+        } else {
+            null
+        }
+        val spObj = spPrimary ?: spBackup
+        val spState = spObj?.let { mergeKnittingObjIntoState(KuroKnittingState(), it) }
+        var state = spState ?: KuroKnittingState()
 
-    fun mergeKnittingStateFromJson(ctx: Context, rawJson: String): KuroKnittingState {
-        val cur = getKnittingState(ctx)
-        val parsed = parseKnittingStateJson(rawJson, cur)
-        saveKnittingState(ctx, parsed)
-        if (parsed.wearSantaHat) {
-            val curFishing = getFishingState(ctx)
-            if (curFishing.wearCrown) {
-                saveFishingState(ctx, curFishing.copy(wearCrown = false))
+        if (!knittingFileHydrated || spObj == null) {
+            val fileObj = readValidJsonFromFileWithBackup(
+                progressFile(ctx, KNITTING_FILE_NAME),
+                ::isValidKnittingJsonObj
+            )
+            knittingFileHydrated = true
+            if (fileObj != null) {
+                val fileState = mergeKnittingObjIntoState(KuroKnittingState(), fileObj)
+                val merged = if (spObj != null) {
+                    mergeKnittingObjIntoState(fileState, spObj)
+                } else {
+                    fileState
+                }
+                state = merged
+                if (spState == null || hasStrictKnittingGain(merged, spState)) {
+                    persistKnittingLocked(ctx, merged, mirrorToFile = false)
+                }
             }
         }
-        return parsed
+        return sanitizeKnittingState(state)
     }
 
-    fun setKnittingWearSantaHat(ctx: Context, wear: Boolean): KuroKnittingState {
-        val cur = getKnittingState(ctx)
+    fun getKnittingState(ctx: Context): KuroKnittingState = synchronized(progressLock) {
+        getKnittingStateLocked(ctx)
+    }
+
+    fun saveKnittingState(ctx: Context, state: KuroKnittingState) = synchronized(progressLock) {
+        val cur = getKnittingStateLocked(ctx)
+        val merged = mergeKnittingStates(cur, state)
+        persistKnittingLocked(ctx, merged, mirrorToFile = true)
+    }
+
+    fun mergeKnittingStateFromJson(ctx: Context, rawJson: String): KuroKnittingState = synchronized(progressLock) {
+        val cur = getKnittingStateLocked(ctx)
+        val obj = parseValidJsonObj(rawJson, ::isValidKnittingJsonObj) ?: return@synchronized cur
+        val merged = mergeKnittingObjIntoState(cur, obj)
+        persistKnittingLocked(ctx, merged, mirrorToFile = true)
+        if (merged.wearSantaHat && !cur.wearSantaHat) {
+            val curFishing = getFishingStateLocked(ctx)
+            if (curFishing.wearCrown) {
+                persistFishingLocked(ctx, curFishing.copy(wearCrown = false), mirrorToFile = true)
+            }
+        }
+        merged
+    }
+
+    fun setKnittingWearSantaHat(ctx: Context, wear: Boolean): KuroKnittingState = synchronized(progressLock) {
+        val cur = getKnittingStateLocked(ctx)
         val next = if (cur.santaHatUnlocked) cur.copy(wearSantaHat = wear) else cur.copy(wearSantaHat = false)
-        saveKnittingState(ctx, next)
+        persistKnittingLocked(ctx, next, mirrorToFile = true)
         if (next.wearSantaHat) {
-            val curFishing = getFishingState(ctx)
+            val curFishing = getFishingStateLocked(ctx)
             if (curFishing.wearCrown) {
-                saveFishingState(ctx, curFishing.copy(wearCrown = false))
+                persistFishingLocked(ctx, curFishing.copy(wearCrown = false), mirrorToFile = true)
             }
         }
-        return next
+        next
     }
 
     fun getLayout(ctx: Context): String =

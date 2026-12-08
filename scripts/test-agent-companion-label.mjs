@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isOpaqueSessionId, resolveDisplayLabel } from '../src/agentCompanionLabel.ts';
+import {
+  formatAgentUsageMeta,
+  isOpaqueSessionId,
+  resolveDisplayLabel,
+} from '../src/agentCompanionLabel.ts';
 
 // Same key derivation as AgentCompanionController.handleEvent().
 const labelFor = (session, source) =>
@@ -50,4 +54,67 @@ test('agent companion label: custom session names are still shown verbatim', () 
   assert.equal(labelFor('', 'ZCode'), 'ZCode');
   assert.equal(labelFor('frontend', ''), 'frontend');
   assert.equal(labelFor('', ''), 'AI');
+});
+
+test('agent usage meta: formats currency, cost precision, cache hit %, and token counts', () => {
+  // Full 3-segment example (default CNY -> ¥)
+  assert.equal(
+    formatAgentUsageMeta({
+      cost: 0.0012,
+      inputTokens: 10_000,
+      outputTokens: 800,
+      cacheReadTokens: 50_000,
+      cacheWriteTokens: 10_000,
+    }),
+    '¥0.0012 · 缓存 83% · 70.8k tok',
+  );
+
+  // Custom localized cache label & USD currency
+  assert.equal(
+    formatAgentUsageMeta(
+      {
+        cost: 0.045,
+        currency: 'USD',
+        inputTokens: 200,
+        outputTokens: 642,
+      },
+      'cache',
+    ),
+    '$0.045 · 842 tok',
+  );
+
+  // Cost precision tiers: 0, <0.01 (4dp), <10 (2..3dp trimming 3rd trailing zero), >=10 (2dp)
+  assert.equal(formatAgentUsageMeta({ cost: 0 }), '¥0');
+  assert.equal(formatAgentUsageMeta({ cost: 0, currency: 'USD' }), '$0');
+  assert.equal(formatAgentUsageMeta({ cost: 0.0005, currency: 'EUR' }), '€0.0005');
+  assert.equal(formatAgentUsageMeta({ cost: 0.04, currency: 'GBP' }), '£0.04');
+  assert.equal(formatAgentUsageMeta({ cost: 1.25, currency: 'RMB' }), '¥1.25');
+  assert.equal(formatAgentUsageMeta({ cost: 1.254, currency: 'JPY' }), '¥1.254');
+  assert.equal(formatAgentUsageMeta({ cost: 12.5, currency: 'CNY' }), '¥12.50');
+  assert.equal(formatAgentUsageMeta({ cost: 12.5, currency: 'HKD' }), 'HKD 12.50');
+
+  // Token scaling tiers: raw / k / M
+  assert.equal(formatAgentUsageMeta({ inputTokens: 842 }), '842 tok');
+  assert.equal(formatAgentUsageMeta({ inputTokens: 70_800 }), '70.8k tok');
+  assert.equal(formatAgentUsageMeta({ inputTokens: 1_000_000, outputTokens: 200_000 }), '1.2M tok');
+  assert.equal(formatAgentUsageMeta({ inputTokens: 999_999 }), '1M tok');
+
+  // Cache hit rate requires cacheReadTokens > 0; 100% when inputTokens omitted
+  assert.equal(
+    formatAgentUsageMeta({ cacheReadTokens: 5_000, outputTokens: 500 }, '缓存'),
+    '缓存 100% · 5.5k tok',
+  );
+  assert.equal(
+    formatAgentUsageMeta({ inputTokens: 5_000, cacheReadTokens: 0, outputTokens: 500 }),
+    '5.5k tok',
+  );
+
+  // Empty / invalid inputs return ''
+  assert.equal(formatAgentUsageMeta(null), '');
+  assert.equal(formatAgentUsageMeta(undefined), '');
+  assert.equal(formatAgentUsageMeta({}), '');
+  assert.equal(formatAgentUsageMeta({ currency: 'USD' }), '');
+  assert.equal(formatAgentUsageMeta({ cost: -1, inputTokens: 0, outputTokens: 0 }), '');
+  assert.equal(formatAgentUsageMeta({ cost: Number.NaN }), '');
+  assert.equal(formatAgentUsageMeta({ cost: Number.POSITIVE_INFINITY }), '');
 });

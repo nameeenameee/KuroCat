@@ -291,7 +291,8 @@
     "inline_acc_empty": "Import hats, glasses & bowties from Skin Plaza",
     "inline_noncat_gear_note": "Cat collars & accessories aren't available for this character",
     "section_gear_acc": "Gear & Accessories",
-    "section_display_size": "Display & Size"
+    "section_display_size": "Display & Size",
+    "update_changelog_title": "View v{ver} release notes"
   },
   "privacy": {
     "keys_hidden": "🔒 Password entry · keys hidden",
@@ -327,7 +328,11 @@
     "treat_hint_track": "Hold click at mouth to squeeze · Right-click/Esc to stop",
     "treat_hint_licking": "Licking happily {pct}% 😋",
     "treat_hint_impatient": "💢 Squeeze it! Hold left click",
-    "treat_hint_afterglow": "✨ All gone! So happy 💛"
+    "treat_hint_afterglow": "✨ All gone! So happy 💛",
+    "btn_changelog": "What's New ↗",
+    "changelog_title": "View full release notes",
+    "btn_details": "Details",
+    "btn_details_collapse": "Hide"
   },
   "tray": {
     "tooltip": "KuroCat",
@@ -511,5 +516,8 @@
   "knitting": {
     "unlock_bubble": "While you rested, I knitted a Santa hat myself!",
     "close_title": "Dismiss"
+  },
+  "agent": {
+    "cache_hit": "cache"
   }
 }

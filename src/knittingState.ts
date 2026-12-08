@@ -52,14 +52,21 @@ export function resolveKnittingStage(progress: number, unlocked: boolean): Knitt
   return 0;
 }
 
+function extractKnittingSeconds(obj: Record<string, unknown>): number {
+  const rawTotal = Number(obj.totalSeconds);
+  const total = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.min(KNITTING_TARGET_SECONDS * 99, rawTotal) : 0;
+  const rawProg = Number(obj.progressSeconds);
+  const prog = Number.isFinite(rawProg) && rawProg > 0 ? Math.min(KNITTING_TARGET_SECONDS * 99, rawProg) : 0;
+  return Math.max(total, prog);
+}
+
 export function normalizeKnittingPersisted(raw: unknown): KnittingPersistedState {
   if (!raw || typeof raw !== 'object') {
     return { ...DEFAULT_KNITTING_PERSISTED };
   }
   const obj = raw as Record<string, unknown>;
   const enabled = obj.enabled === undefined ? true : Boolean(obj.enabled);
-  const rawSec = Number(obj.totalSeconds);
-  const totalSeconds = Number.isFinite(rawSec) && rawSec > 0 ? Math.min(KNITTING_TARGET_SECONDS * 99, rawSec) : 0;
+  const totalSeconds = extractKnittingSeconds(obj);
   const santaHatUnlocked = Boolean(obj.santaHatUnlocked) || totalSeconds >= KNITTING_TARGET_SECONDS;
   const wearSantaHat = santaHatUnlocked && Boolean(obj.wearSantaHat);
   const santaHatBubbleDismissed = santaHatUnlocked && Boolean(obj.santaHatBubbleDismissed);
@@ -80,7 +87,9 @@ export function normalizeKnittingPersisted(raw: unknown): KnittingPersistedState
  * - `totalSeconds` & `sessionsCount` never regress backwards
  * - `santaHatUnlocked` is sticky true once unlocked
  * - `santaHatBubbleDismissed` is one-time sticky true once dismissed
- * - `wearSantaHat` & `enabled` honor explicit incoming updates (gated by unlock)
+ * - `wearSantaHat` & `enabled` honor explicit incoming updates (gated by unlock),
+ *   while guarding against an unhydrated zero-progress default or stale pre-unlock
+ *   profile wiping an already-worn Santa Hat or user preference.
  */
 export function mergeKnittingPersisted(
   base: KnittingPersistedState,
@@ -91,19 +100,46 @@ export function mergeKnittingPersisted(
     return cur;
   }
   const obj = incoming as Record<string, unknown>;
-  const rawSec = Number(obj.totalSeconds);
-  const incSec = Number.isFinite(rawSec) && rawSec > 0 ? Math.min(KNITTING_TARGET_SECONDS * 99, rawSec) : 0;
+  const incSec = extractKnittingSeconds(obj);
   const totalSeconds = Math.max(cur.totalSeconds, incSec);
   const rawSessions = Number(obj.sessionsCount);
   const incSessions = Number.isFinite(rawSessions) && rawSessions > 0 ? Math.floor(rawSessions) : 0;
   const sessionsCount = Math.max(cur.sessionsCount, incSessions);
-  const santaHatUnlocked =
-    cur.santaHatUnlocked || Boolean(obj.santaHatUnlocked) || totalSeconds >= KNITTING_TARGET_SECONDS;
+  const incUnlocked = Boolean(obj.santaHatUnlocked) || incSec >= KNITTING_TARGET_SECONDS;
+  const santaHatUnlocked = cur.santaHatUnlocked || incUnlocked || totalSeconds >= KNITTING_TARGET_SECONDS;
   const santaHatBubbleDismissed =
     santaHatUnlocked && (cur.santaHatBubbleDismissed || Boolean(obj.santaHatBubbleDismissed));
-  const wearSantaHat =
-    santaHatUnlocked && (obj.wearSantaHat !== undefined ? Boolean(obj.wearSantaHat) : cur.wearSantaHat);
-  const enabled = obj.enabled !== undefined ? Boolean(obj.enabled) : cur.enabled;
+
+  const curHasProgress = cur.totalSeconds > 0 || cur.santaHatUnlocked || cur.sessionsCount > 0;
+  const hasProgressKeys =
+    'totalSeconds' in obj ||
+    'progressSeconds' in obj ||
+    'santaHatUnlocked' in obj ||
+    'sessionsCount' in obj ||
+    Object.keys(obj).length === 0;
+  const incomingIsUnhydratedDefault =
+    hasProgressKeys &&
+    incSec === 0 &&
+    !incUnlocked &&
+    incSessions === 0 &&
+    obj.wearSantaHat !== true &&
+    obj.santaHatBubbleDismissed !== true &&
+    obj.enabled !== false;
+  const preferCurMutable = curHasProgress && incomingIsUnhydratedDefault;
+
+  const incExplicitlyLocked = obj.santaHatUnlocked === false && !incUnlocked;
+  const wearSantaHat = santaHatUnlocked
+    ? preferCurMutable || (incExplicitlyLocked && cur.santaHatUnlocked)
+      ? cur.wearSantaHat
+      : obj.wearSantaHat !== undefined
+        ? Boolean(obj.wearSantaHat)
+        : cur.wearSantaHat
+    : false;
+  const enabled = preferCurMutable
+    ? cur.enabled
+    : obj.enabled !== undefined
+      ? Boolean(obj.enabled)
+      : cur.enabled;
   return {
     enabled,
     totalSeconds,

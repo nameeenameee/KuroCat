@@ -64,7 +64,10 @@ import {
 import {
   createEmptyLoadout,
   type AccessoryLoadout,
+  type AccessoryPackageSpec,
+  type AccessorySlot,
   type AccessoryTabSlot,
+  type CommunitySlotAccessory,
   type CustomCatParts2D,
   type CustomSlotAccessory,
   type Sprite2DSpec,
@@ -76,12 +79,15 @@ import type { PlazaCharacter3DInput } from './plazaCharacter3d';
 import type { DesktopFishingController } from './fishingDesktop';
 import type { DesktopFishingController2D } from './fishingDesktop2d';
 import {
+  FISHING_STORAGE_KEY,
   cloneFishingSnapshot,
   consumeFishingTreatOnSnapshot,
   hasFishingTreatStock,
   isModifierVk,
   loadFishingSnapshot,
+  mergeFishingSnapshots,
   normalizeFishingRuleMode,
+  normalizeFishingSnapshot,
   normalizeFishingTreatFlavor,
   recordTypingKeyOnSnapshot,
   saveFishingSnapshot,
@@ -201,12 +207,14 @@ interface UpdateInfo {
   latestVersion: string;
   hasUpdate: boolean;
   releaseUrl: string;
+  changelogUrl?: string;
   assetName: string | null;
   downloadUrl: string | null;
   assetSha256: string | null;
   assetSize: number | null;
   installKind: string;
   notesSummary: string;
+  releaseNotes?: string[];
 }
 
 interface UpdateProgressEvent {
@@ -335,7 +343,11 @@ let volumeValueEl: HTMLButtonElement | null = null;
 let btnVolumeMuteEl: HTMLButtonElement | null = null;
 const updateToastEl = document.getElementById('update-toast') as HTMLDivElement;
 const updateToastTextEl = document.getElementById('update-toast-text') as HTMLSpanElement;
+const updateToastDrawerEl = document.getElementById('update-toast-drawer') as HTMLDivElement | null;
+const updateToastNotesEl = document.getElementById('update-toast-notes') as HTMLUListElement | null;
 const btnToastInstallEl = document.getElementById('btn-toast-install') as HTMLButtonElement;
+const btnToastDetailsEl = document.getElementById('btn-toast-details') as HTMLButtonElement | null;
+const btnToastChangelogLinkEl = document.getElementById('btn-toast-changelog-link') as HTMLButtonElement | null;
 const btnToastUnlockEl = document.getElementById('btn-toast-unlock') as HTMLButtonElement;
 const btnToastAdminEl = document.getElementById('btn-toast-admin') as HTMLButtonElement | null;
 const btnToastOpenEl = document.getElementById('btn-toast-open') as HTMLButtonElement;
@@ -461,6 +473,9 @@ let wardrobeState: WardrobeState = {
 const wardrobeAssetsCache = new Map<string, WardrobeSkinAssets>();
 const wardrobeSkinTimestamps = new Map<string, number>();
 const wardrobeAssetsPending = new Set<string>();
+const wardrobeCommunityAccCache = new Map<string, AccessoryPackageSpec | null>();
+const wardrobeCommunityAccTimestamps = new Map<string, number>();
+const wardrobeCommunityAccPending = new Set<string>();
 let wardrobeAcc3d: AccessoryStage3D | null = null;
 let wardrobeParts3d: CustomParts3DStage | null = null;
 let wardrobeAccMod: typeof import('./wardrobeAccessories') | null = null;
@@ -499,6 +514,25 @@ function getEffectiveWardrobeLoadout(): AccessoryLoadout {
   if (cachedAssets?.customSticker?.dataUrl) {
     base.customSticker = cachedAssets.customSticker;
   }
+  if (base.communitySlotMeta) {
+    const activeCommunity: Partial<Record<AccessorySlot, CommunitySlotAccessory | null>> = {};
+    for (const slot of ['headTop', 'face', 'neck'] as const) {
+      const meta = base.communitySlotMeta[slot];
+      if (!meta?.id) continue;
+      const spec = wardrobeCommunityAccCache.get(meta.id);
+      if (spec) {
+        activeCommunity[slot] = {
+          id: meta.id,
+          shortCode: meta.shortCode,
+          name: meta.name,
+          spec,
+        };
+      }
+    }
+    if (Object.keys(activeCommunity).length > 0) {
+      base.communitySlotAccessories = activeCommunity;
+    }
+  }
   return base;
 }
 
@@ -506,7 +540,9 @@ function hasPlazaHeadTop(lo: AccessoryLoadout): boolean {
   return Boolean(
     lo.headTop ||
       lo.customSlotAccessories?.headTop?.dataUrl ||
-      lo.customSlotMeta?.headTop,
+      lo.customSlotMeta?.headTop ||
+      lo.communitySlotAccessories?.headTop?.spec ||
+      lo.communitySlotMeta?.headTop,
   );
 }
 
@@ -515,11 +551,14 @@ function getPlazaHeadTopSignature(state: WardrobeState): string {
   if (!acc) return '';
   const customMeta = acc.customSlotMeta?.headTop;
   const customKey = customMeta ? `${customMeta.name || 'custom'}:${state.activeAssetSkinId || ''}` : '';
-  return `${acc.headTop || ''}|${customKey}`;
+  const communityMeta = acc.communitySlotMeta?.headTop;
+  const communityKey = communityMeta ? `${communityMeta.id}:${communityMeta.shortCode || ''}` : '';
+  return `${acc.headTop || ''}|${customKey}|${communityKey}`;
 }
 
 let knittingPersisted: KnittingPersistedState = loadKnittingPersisted();
 let lastKnittingSaveMs = 0;
+let progressHydrated = false;
 const knittingChannel: BroadcastChannel | null =
   typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('kurocat-knitting-v1') : null;
 
@@ -528,6 +567,9 @@ function persistKnittingState(force = false): void {
   if (!force && now - lastKnittingSaveMs < 15_000) return;
   lastKnittingSaveMs = now;
   saveKnittingPersisted(knittingPersisted);
+  if (isTauriRuntime && progressHydrated) {
+    void invoke('sync_knitting_state', { snapshot: knittingPersisted }).catch(() => {});
+  }
   try {
     knittingChannel?.postMessage({ type: 'set-state', state: knittingPersisted });
   } catch {
@@ -540,7 +582,21 @@ function syncTopInteractiveBannerState(): void {
   const santaBubbleOpen = Boolean(
     santaHatBubbleEl && !santaHatBubbleEl.classList.contains('hidden'),
   );
-  void invoke('set_update_banner_open', { open: toastOpen }).catch(() => {});
+  if (toastOpen) {
+    requestAnimationFrame(() => {
+      const stillOpen = Boolean(updateToastEl && !updateToastEl.classList.contains('hidden'));
+      if (!stillOpen) {
+        void invoke('set_update_banner_open', { open: false, heightLog: 54 }).catch(() => {});
+        return;
+      }
+      const rect = updateToastEl.getBoundingClientRect();
+      const rawH = Math.ceil(rect.bottom - appliedBubbleHeadroomLog + 8);
+      const heightLog = Math.max(54, Math.min(240, Number.isFinite(rawH) ? rawH : 54));
+      void invoke('set_update_banner_open', { open: true, heightLog }).catch(() => {});
+    });
+  } else {
+    void invoke('set_update_banner_open', { open: false, heightLog: 54 }).catch(() => {});
+  }
   void invoke('set_headroom_banner_open', { open: santaBubbleOpen }).catch(() => {});
 }
 
@@ -721,6 +777,16 @@ function getRenderWardrobeLoadout(): AccessoryLoadout {
     delete restSlots.headTop;
     next.customSlotAccessories = restSlots;
   }
+  if (lo.communitySlotAccessories?.headTop) {
+    const restCommunity = { ...lo.communitySlotAccessories };
+    delete restCommunity.headTop;
+    next.communitySlotAccessories = restCommunity;
+  }
+  if (lo.communitySlotMeta?.headTop) {
+    const restMeta = { ...lo.communitySlotMeta };
+    delete restMeta.headTop;
+    next.communitySlotMeta = Object.keys(restMeta).length > 0 ? restMeta : undefined;
+  }
   return next;
 }
 
@@ -767,6 +833,26 @@ function filterWardrobeLoadoutForBreed(
     if (Object.keys(filteredMeta).length > 0) next.customSlotMeta = filteredMeta;
   }
 
+  if (lo.communitySlotAccessories) {
+    const filteredCommunity: Partial<Record<AccessorySlot, CommunitySlotAccessory | null>> = {};
+    for (const slot of ['headTop', 'face', 'neck'] as const) {
+      if (lo.communitySlotAccessories[slot] && isPlazaAccessorySlotSupportedForBreed(breedId, slot)) {
+        filteredCommunity[slot] = lo.communitySlotAccessories[slot];
+      }
+    }
+    if (Object.keys(filteredCommunity).length > 0) next.communitySlotAccessories = filteredCommunity;
+  }
+
+  if (lo.communitySlotMeta) {
+    const filteredCMeta: NonNullable<AccessoryLoadout['communitySlotMeta']> = {};
+    for (const slot of ['headTop', 'face', 'neck'] as const) {
+      if (lo.communitySlotMeta[slot] && isPlazaAccessorySlotSupportedForBreed(breedId, slot)) {
+        filteredCMeta[slot] = lo.communitySlotMeta[slot];
+      }
+    }
+    if (Object.keys(filteredCMeta).length > 0) next.communitySlotMeta = filteredCMeta;
+  }
+
   if (lo.transforms) {
     const filteredTf: NonNullable<AccessoryLoadout['transforms']> = {};
     for (const slot of Object.keys(lo.transforms) as AccessoryTabSlot[]) {
@@ -784,7 +870,11 @@ function hasAnyActiveWardrobeAccessory(lo: AccessoryLoadout): boolean {
   const hasCustomSlot = Boolean(
     lo.customSlotAccessories && Object.values(lo.customSlotAccessories).some((x) => Boolean(x?.dataUrl)),
   );
-  return Boolean(lo.headTop || lo.face || lo.neck || hasCustomSlot || lo.customSticker?.dataUrl);
+  const hasCommunitySlot = Boolean(
+    (lo.communitySlotAccessories && Object.values(lo.communitySlotAccessories).some((x) => Boolean(x?.spec))) ||
+      (lo.communitySlotMeta && Object.keys(lo.communitySlotMeta).length > 0),
+  );
+  return Boolean(lo.headTop || lo.face || lo.neck || hasCustomSlot || hasCommunitySlot || lo.customSticker?.dataUrl);
 }
 
 function getActiveCustomParts2D(): CustomCatParts2D | null {
@@ -882,13 +972,28 @@ function maybeAutoHealLegacyOpenSkin(curSkin: WardrobeState['importedSkins'][num
 }
 
 function pruneUnusedWardrobeAssets(): void {
-  if (wardrobeAssetsCache.size === 0) return;
-  const keep = new Set<string>();
-  if (settings.catBreed) keep.add(settings.catBreed);
-  if (wardrobeState.activeAssetSkinId) keep.add(wardrobeState.activeAssetSkinId);
-  for (const key of Array.from(wardrobeAssetsCache.keys())) {
-    if (!keep.has(key)) {
-      wardrobeAssetsCache.delete(key);
+  if (wardrobeAssetsCache.size > 0) {
+    const keep = new Set<string>();
+    if (settings.catBreed) keep.add(settings.catBreed);
+    if (wardrobeState.activeAssetSkinId) keep.add(wardrobeState.activeAssetSkinId);
+    for (const key of Array.from(wardrobeAssetsCache.keys())) {
+      if (!keep.has(key)) {
+        wardrobeAssetsCache.delete(key);
+      }
+    }
+  }
+  if (wardrobeCommunityAccCache.size > 0) {
+    const keepAcc = new Set<string>();
+    const cmeta = wardrobeState.activeAccessories?.communitySlotMeta;
+    if (cmeta) {
+      for (const m of Object.values(cmeta)) {
+        if (m?.id) keepAcc.add(m.id);
+      }
+    }
+    for (const key of Array.from(wardrobeCommunityAccCache.keys())) {
+      if (!keepAcc.has(key)) {
+        wardrobeCommunityAccCache.delete(key);
+      }
     }
   }
 }
@@ -926,6 +1031,28 @@ function ensureWardrobeAssetsLoaded(): void {
       .finally(() => {
         wardrobeAssetsPending.delete(id);
       });
+  }
+
+  const cmeta = wardrobeState.activeAccessories?.communitySlotMeta;
+  if (cmeta) {
+    for (const m of Object.values(cmeta)) {
+      const cid = m?.id;
+      if (!cid || wardrobeCommunityAccCache.has(cid) || wardrobeCommunityAccPending.has(cid)) continue;
+      wardrobeCommunityAccPending.add(cid);
+      void invoke<AccessoryPackageSpec | null>('get_wardrobe_accessory_spec', { id: cid })
+        .then((spec) => {
+          wardrobeCommunityAccCache.set(cid, spec && typeof spec === 'object' ? spec : null);
+          if (active3d && engine3d) {
+            syncEngine3DState();
+          } else if (engine) {
+            syncEngine2DState();
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          wardrobeCommunityAccPending.delete(cid);
+        });
+    }
   }
 
   const lo = getEffectiveWardrobeLoadout();
@@ -1277,6 +1404,7 @@ function scheduleFishingIdleDispose(): void {
 }
 
 function syncFishingSnapshotToBackend(immediate = false): void {
+  if (isTauriRuntime && !progressHydrated) return;
   const payload = cloneFishingSnapshot(fishingSnapshot);
   if (isTauriRuntime) {
     void invoke('sync_fishing_state', { snapshot: payload }).catch(() => {});
@@ -1905,7 +2033,13 @@ function getActiveBubbleHeadwearTier(): AgentBubbleHeadwearTier {
     const headId = lo.headTop;
     const headTf = lo.transforms?.headTop;
     const boosted = Boolean(headTf && ((headTf.scale ?? 1) > 1.25 || (headTf.y ?? 0) > 0.25));
-    if (headId === 'witch-hat' || headId === 'chef-hat' || headId === 'halo') {
+    if (
+      headId === 'witch-hat' ||
+      headId === 'chef-hat' ||
+      headId === 'halo' ||
+      lo.communitySlotAccessories?.headTop?.spec ||
+      lo.communitySlotMeta?.headTop
+    ) {
       return 'tall';
     }
     if (headId || lo.customSlotAccessories?.headTop?.dataUrl || lo.customSlotMeta?.headTop) {
@@ -2135,6 +2269,13 @@ function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
 
 function syncAgentBubbleLayout(): void {
   const { neededHeadroomLog, neededHorizLog, visible } = applyAgentBubbleStackPosition();
+  if (isWin7Ulw) {
+    // Win7 ULW keeps a fixed-size presenter window (bubble_headroom is a no-op on Win7);
+    // skip headroom IPC/stage-lock churn and immediately refresh the clipped overlay HRGN
+    // for single-line / two-line `[data-has-meta='1']` agent bubbles & Santa bubble.
+    syncWin7OverlayFn?.(false);
+    return;
+  }
   const currentTop = Math.round(appliedBubbleHeadroomLog);
   const currentHoriz = Math.round(appliedBubbleLeftLog + appliedBubbleRightLog);
 
@@ -2680,6 +2821,7 @@ function activateRenderEngine(): void {
         engine3d?.stopTreatMode();
         suppressTreatEndSync = false;
       }
+      engine3d?.setThinkingMode(false);
       engine3d?.stop();
       canvas3d.classList.remove('webgl-probe-init');
       canvas3d.classList.add('hidden');
@@ -2690,6 +2832,7 @@ function activateRenderEngine(): void {
     if (engine) {
       syncEngine2DState();
       engine.start();
+      agentCompanion.syncExternalActivityState();
       scheduleAgentBubbleLayout();
       if (treatModeActive) {
         suppressTreatEndSync = true;
@@ -2713,6 +2856,7 @@ function activateRenderEngine(): void {
         canvas.classList.remove('hidden');
         syncEngine2DState();
         loaded.start();
+        agentCompanion.syncExternalActivityState();
         scheduleAgentBubbleLayout();
         if (treatModeActive) {
           suppressTreatEndSync = true;
@@ -2755,6 +2899,7 @@ function activateRenderEngine(): void {
           engine.stopTreatMode();
           suppressTreatEndSync = false;
         }
+        engine.setThinkingMode(false);
         engine.stop();
         engine.releaseCachedResources();
         canvas.width = 1;
@@ -2767,6 +2912,7 @@ function activateRenderEngine(): void {
         engine3d.start();
       }
       active3d = true;
+      agentCompanion.syncExternalActivityState();
       scheduleAgentBubbleLayout();
       if (treatModeActive) {
         suppressTreatEndSync = true;
@@ -3736,6 +3882,77 @@ async function copyTextToClipboard(text: string): Promise<void> {
   document.body.removeChild(ta);
 }
 
+function getUpdateNotesList(info: UpdateInfo | null): string[] {
+  if (!info) return [];
+  if (Array.isArray(info.releaseNotes) && info.releaseNotes.length > 0) {
+    return info.releaseNotes.filter((line) => typeof line === 'string' && line.trim().length > 0).slice(0, 4);
+  }
+  const summary = (info.notesSummary || '').trim();
+  return summary ? [summary] : [];
+}
+
+let updateToastDetailsExpanded = false;
+let updateToastHasNotes = false;
+
+let updateToastDomBound = false;
+
+function openUpdateChangelogUrl(): void {
+  const url =
+    latestUpdateInfo?.changelogUrl ||
+    latestUpdateInfo?.releaseUrl ||
+    'https://github.com/qianyiai/KuroCat/releases/latest';
+  if (isTauriRuntime) {
+    void invoke('open_release_page', { url });
+  } else {
+    window.open(url, '_blank', 'noopener');
+  }
+}
+
+function bindUpdateToastDetailsAndCloseListeners(): void {
+  if (updateToastDomBound) return;
+  updateToastDomBound = true;
+  btnToastDetailsEl?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setUpdateToastDetailsExpanded(!updateToastDetailsExpanded);
+  });
+  btnToastChangelogLinkEl?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openUpdateChangelogUrl();
+  });
+  btnToastCloseEl.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (currentToastKind === 'update' && latestUpdateInfo?.hasUpdate) {
+      dismissedVersion = latestUpdateInfo.latestVersion;
+      saveDismissedVersion(latestUpdateInfo.latestVersion);
+      hideUpdateToast(false);
+    } else if (currentToastKind === 'admin') {
+      saveAdminHintDismissed();
+      hideUpdateToast(true);
+    } else if (currentToastKind === 'wayland') {
+      saveWaylandHintDismissed();
+      hideUpdateToast(true);
+    } else {
+      hideUpdateToast(true);
+    }
+  });
+}
+
+function setUpdateToastDetailsExpanded(expanded: boolean): void {
+  const next = Boolean(expanded && updateToastHasNotes);
+  updateToastDetailsExpanded = next;
+  updateToastDrawerEl?.classList.toggle('hidden', !next);
+  updateToastEl.classList.toggle('has-notes', next);
+  if (btnToastDetailsEl) {
+    btnToastDetailsEl.setAttribute('aria-expanded', next ? 'true' : 'false');
+    btnToastDetailsEl.textContent = next
+      ? `${t('toast.btn_details_collapse')} ▴`
+      : `${t('toast.btn_details')} ▾`;
+  }
+  syncTopInteractiveBannerState();
+  syncWin7OverlayFn?.(false);
+  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+}
+
 function showPendingUpdateToast(): boolean {
   if (
     updateBusy ||
@@ -3744,9 +3961,13 @@ function showPendingUpdateToast(): boolean {
   ) {
     return false;
   }
+  const hasDownload = Boolean(latestUpdateInfo.downloadUrl);
+  const notes = getUpdateNotesList(latestUpdateInfo);
   showUpdateToast(formatAvailableUpdateText(latestUpdateInfo.latestVersion), {
-    showInstall: Boolean(latestUpdateInfo.downloadUrl),
-    showOpen: !latestUpdateInfo.downloadUrl,
+    showInstall: hasDownload,
+    showOpen: !hasDownload || notes.length === 0,
+    openLabel: hasDownload ? t('toast.btn_changelog') : t('toast.btn_open'),
+    notes,
     kind: 'update',
   });
   return true;
@@ -3768,6 +3989,11 @@ function hideUpdateToast(restorePendingUpdate = false): void {
   }
   if (!updateToastEl.classList.contains('hidden')) {
     updateToastEl.classList.add('hidden');
+    updateToastHasNotes = false;
+    updateToastDetailsExpanded = false;
+    updateToastEl.classList.remove('has-notes');
+    updateToastDrawerEl?.classList.add('hidden');
+    btnToastDetailsEl?.classList.add('hidden');
     syncTopInteractiveBannerState();
     syncWin7OverlayFn?.(false);
   }
@@ -3781,6 +4007,8 @@ function showUpdateToast(
     showAdmin?: boolean;
     adminLabel?: string;
     showOpen?: boolean;
+    openLabel?: string;
+    notes?: string[];
     autoHideMs?: number;
     busy?: boolean;
     kind?: 'update' | 'admin' | 'wayland' | 'transient';
@@ -3799,7 +4027,36 @@ function showUpdateToast(
     btnToastAdminEl.textContent = options.adminLabel ?? t('toast.btn_admin');
     btnToastAdminEl.classList.toggle('hidden', !options.showAdmin);
   }
+  btnToastOpenEl.textContent = options.openLabel ?? t('toast.btn_open');
+  btnToastOpenEl.title = options.kind === 'update' ? t('toast.changelog_title') : '';
   btnToastOpenEl.classList.toggle('hidden', !options.showOpen);
+
+  const cleanNotes =
+    options.kind === 'update' && Array.isArray(options.notes)
+      ? options.notes.map((s) => s.trim()).filter(Boolean).slice(0, 4)
+      : [];
+  updateToastHasNotes = cleanNotes.length > 0;
+  updateToastDetailsExpanded = false;
+  if (updateToastNotesEl) {
+    updateToastNotesEl.textContent = '';
+    for (const line of cleanNotes) {
+      const li = document.createElement('li');
+      li.textContent = line;
+      updateToastNotesEl.appendChild(li);
+    }
+  }
+  if (btnToastDetailsEl) {
+    btnToastDetailsEl.classList.toggle('hidden', !updateToastHasNotes);
+    btnToastDetailsEl.setAttribute('aria-expanded', 'false');
+    btnToastDetailsEl.textContent = `${t('toast.btn_details')} ▾`;
+    btnToastDetailsEl.title = t('toast.changelog_title');
+  }
+  if (btnToastChangelogLinkEl) {
+    btnToastChangelogLinkEl.textContent = `${t('toast.changelog_title')} ↗`;
+  }
+  updateToastDrawerEl?.classList.add('hidden');
+  updateToastEl.classList.remove('has-notes');
+
   updateToastEl.classList.remove('hidden');
   syncTopInteractiveBannerState();
   requestAnimationFrame(() => syncWin7OverlayFn?.(false));
@@ -3829,9 +4086,13 @@ function handleUpdateProgressEvent(ev: UpdateProgressEvent, fromManual = false):
         const ver = latestUpdateInfo.latestVersion;
         setUpdateHint(`⬆ v${ver}`, 'ready');
         if (fromManual || dismissedVersion !== ver) {
+          const hasDownload = Boolean(latestUpdateInfo.downloadUrl);
+          const notes = getUpdateNotesList(latestUpdateInfo);
           showUpdateToast(formatAvailableUpdateText(ver), {
-            showInstall: Boolean(latestUpdateInfo.downloadUrl),
-            showOpen: !latestUpdateInfo.downloadUrl,
+            showInstall: hasDownload,
+            showOpen: !hasDownload || notes.length === 0,
+            openLabel: hasDownload ? t('toast.btn_changelog') : t('toast.btn_open'),
+            notes,
             kind: 'update',
           });
         }
@@ -3908,7 +4169,16 @@ async function triggerManualUpdateCheck(): Promise<void> {
 
 async function bootstrap(): Promise<void> {
   try {
-    const [loadedSettings, loadedCats, loadedWardrobe, loadedVer, resolvedLoc, loadedAdmin] = await Promise.all([
+    const [
+      loadedSettings,
+      loadedCats,
+      loadedWardrobe,
+      loadedVer,
+      resolvedLoc,
+      loadedAdmin,
+      loadedFishing,
+      loadedKnitting,
+    ] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
       invoke<WardrobeState>('get_wardrobe_state').catch(() => wardrobeState),
@@ -3918,11 +4188,59 @@ async function bootstrap(): Promise<void> {
         supported: false,
         elevated: false,
       })),
+      invoke<unknown>('get_fishing_state').catch(() => null),
+      invoke<unknown>('get_knitting_state').catch(() => null),
     ]);
     wardrobeState = loadedWardrobe;
     settings = loadedSettings;
     adminStatus = loadedAdmin;
     lastKnownLockState = settings.clickThroughLocked;
+    // Preload active open-character assets (e.g. sprite_2d / animeChibi) before first render so frame 0 has zero fallback flash
+    const bootSkin = (wardrobeState.importedSkins || []).find((s) => s.id === settings.catBreed);
+    if (
+      bootSkin &&
+      (bootSkin.hasSprite2D ||
+        bootSkin.hasProcedural3D ||
+        bootSkin.hasGlb3D ||
+        bootSkin.hasCustomParts2D ||
+        bootSkin.hasCustomParts3D)
+    ) {
+      const bootAssets = await invoke<WardrobeSkinAssets>('get_wardrobe_skin_assets', {
+        id: bootSkin.id,
+      }).catch(() => null);
+      if (bootAssets) {
+        wardrobeAssetsCache.set(bootSkin.id, bootAssets);
+      }
+    }
+    if (loadedFishing && typeof loadedFishing === 'object') {
+      let hasLocalFishing = false;
+      try {
+        hasLocalFishing = Boolean(window.localStorage.getItem(FISHING_STORAGE_KEY));
+      } catch {
+        hasLocalFishing = false;
+      }
+      fishingSnapshot = hasLocalFishing
+        ? mergeFishingSnapshots(normalizeFishingSnapshot(loadedFishing), fishingSnapshot)
+        : normalizeFishingSnapshot(loadedFishing);
+    }
+    if (loadedKnitting && typeof loadedKnitting === 'object') {
+      let hasLocalKnitting = false;
+      try {
+        hasLocalKnitting = Boolean(window.localStorage.getItem(KNITTING_STORAGE_KEY));
+      } catch {
+        hasLocalKnitting = false;
+      }
+      knittingPersisted = hasLocalKnitting
+        ? mergeKnittingPersisted(normalizeKnittingPersisted(loadedKnitting), knittingPersisted)
+        : normalizeKnittingPersisted(loadedKnitting);
+    }
+    progressHydrated = true;
+    saveFishingSnapshot(fishingSnapshot);
+    saveKnittingPersisted(knittingPersisted);
+    if (isTauriRuntime) {
+      void invoke('sync_fishing_state', { snapshot: cloneFishingSnapshot(fishingSnapshot) }).catch(() => {});
+      void invoke('sync_knitting_state', { snapshot: knittingPersisted }).catch(() => {});
+    }
     const filterRemovedBuiltins = (list: CatSkinConfig[]) =>
       list.filter(
         (c) =>
@@ -3945,6 +4263,7 @@ async function bootstrap(): Promise<void> {
     });
     syncMenuUI();
   } catch (err) {
+    progressHydrated = true;
     if (import.meta.env.DEV && !('__TAURI_INTERNALS__' in window)) {
       const q = new URLSearchParams(window.location.search);
       const qCat = q.get('cat')?.trim();
@@ -3973,24 +4292,26 @@ async function bootstrap(): Promise<void> {
         const vk = mapCodeToVk(e);
         if (vk && engine3d) engine3d.onKeyUp(vk);
       });
+      const isInsideOverlayUi = (target: EventTarget | null): boolean =>
+        Boolean(target instanceof HTMLElement && target.closest('#update-toast'));
       window.addEventListener('pointermove', (e) => {
-        if (!engine3d) return;
+        if (!engine3d || isInsideOverlayUi(e.target)) return;
         const nx = e.clientX / Math.max(1, window.innerWidth);
         const ny = e.clientY / Math.max(1, window.innerHeight);
         engine3d.onGlobalMouseMove(nx, ny);
       });
       window.addEventListener('mousedown', (e) => {
-        if (!engine3d) return;
+        if (!engine3d || isInsideOverlayUi(e.target)) return;
         if (e.button === 0) engine3d.onMouseDown('left');
         if (e.button === 2) engine3d.onMouseDown('right');
       });
       window.addEventListener('mouseup', (e) => {
-        if (!engine3d) return;
+        if (!engine3d || isInsideOverlayUi(e.target)) return;
         if (e.button === 0) engine3d.onMouseUp('left');
         if (e.button === 2) engine3d.onMouseUp('right');
       });
       window.addEventListener('click', (e) => {
-        if (!engine3d || fishingSnapshot.active) return;
+        if (!engine3d || fishingSnapshot.active || isInsideOverlayUi(e.target)) return;
         engine3d.onCatTapAtClientPoint(e.clientX, e.clientY);
       });
       if (q.get('fishing') === '1') {
@@ -4025,6 +4346,7 @@ async function bootstrap(): Promise<void> {
       } else {
         syncSantaHatBubbleUI();
       }
+      bindUpdateToastDetailsAndCloseListeners();
       return;
     }
     console.error('Failed to load settings or cats:', err);
@@ -4034,6 +4356,8 @@ async function bootstrap(): Promise<void> {
     });
     syncMenuUI();
   }
+
+  bindUpdateToastDetailsAndCloseListeners();
 
   await listen<UpdateProgressEvent>('kuro-update-status', (ev) => {
     handleUpdateProgressEvent(ev.payload, false);
@@ -4066,25 +4390,7 @@ async function bootstrap(): Promise<void> {
 
   btnToastOpenEl.addEventListener('click', (e) => {
     e.stopPropagation();
-    const url = latestUpdateInfo?.releaseUrl || 'https://github.com/qianyiai/KuroCat/releases/latest';
-    void invoke('open_release_page', { url });
-  });
-
-  btnToastCloseEl.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (currentToastKind === 'update' && latestUpdateInfo?.hasUpdate) {
-      dismissedVersion = latestUpdateInfo.latestVersion;
-      saveDismissedVersion(latestUpdateInfo.latestVersion);
-      hideUpdateToast(false);
-    } else if (currentToastKind === 'admin') {
-      saveAdminHintDismissed();
-      hideUpdateToast(true);
-    } else if (currentToastKind === 'wayland') {
-      saveWaylandHintDismissed();
-      hideUpdateToast(true);
-    } else {
-      hideUpdateToast(true);
-    }
+    openUpdateChangelogUrl();
   });
 
   // On Linux Wayland without readable `/dev/input/event*` (#178), show a one-time dismissible
@@ -4284,7 +4590,9 @@ async function bootstrap(): Promise<void> {
       wardrobeState = ev.payload;
       const nextHeadSig = getPlazaHeadTopSignature(wardrobeState);
       const nextHasHead = Boolean(
-        wardrobeState.activeAccessories?.headTop || wardrobeState.activeAccessories?.customSlotMeta?.headTop,
+        wardrobeState.activeAccessories?.headTop ||
+          wardrobeState.activeAccessories?.customSlotMeta?.headTop ||
+          wardrobeState.activeAccessories?.communitySlotMeta?.headTop,
       );
       // If user actively equips/changes a Plaza headTop hat while wearing the Fishing Golden Crown,
       // yield wearCrown cleanly (keeping crownUnlocked in bag) so the newly chosen hat displays with zero overlap!
@@ -4325,6 +4633,14 @@ async function bootstrap(): Promise<void> {
           wardrobeAssetsCache.delete(s.id);
         }
         wardrobeSkinTimestamps.set(s.id, s.importedAt);
+      }
+      for (const a of wardrobeState.importedAccessories || []) {
+        if (!a.hasCommunitySpec) continue;
+        const prevTs = wardrobeCommunityAccTimestamps.get(a.accessoryId);
+        if (prevTs !== undefined && prevTs !== a.importedAt) {
+          wardrobeCommunityAccCache.delete(a.accessoryId);
+        }
+        wardrobeCommunityAccTimestamps.set(a.accessoryId, a.importedAt);
       }
       ensureWardrobeAssetsLoaded();
       syncMenuUI();
@@ -6033,17 +6349,26 @@ async function bootstrap(): Promise<void> {
         const physH = Math.max(1, Math.round(window.innerHeight * dpr));
         const rects: number[] = [];
 
+        const pushElementOverlayRect = (el: HTMLElement, fallbackLogicalRadius: number) => {
+          const r = el.getBoundingClientRect();
+          if (r.width <= 2 || r.height <= 2) return;
+          const left = Math.max(0, Math.floor(r.left * dpr));
+          const top = Math.max(0, Math.floor(r.top * dpr));
+          const right = Math.min(physW, Math.ceil(r.right * dpr));
+          const bot = Math.min(physH, Math.ceil(r.bottom * dpr));
+          if (right <= left || bot <= top) return;
+          const cssRad = parseFloat(window.getComputedStyle(el).borderTopLeftRadius);
+          const logicalRad = Number.isFinite(cssRad) && cssRad > 0 ? cssRad : fallbackLogicalRadius;
+          const halfMin = Math.max(1, Math.round(Math.min(right - left, bot - top) / 2));
+          const radPx =
+            logicalRad >= 200
+              ? Math.max(8, halfMin)
+              : Math.min(halfMin, Math.round(logicalRad * dpr));
+          rects.push(left, top, right, bot, radPx);
+        };
+
         if (menuEl && !menuEl.classList.contains('hidden')) {
-          const r = menuEl.getBoundingClientRect();
-          if (r.width > 2 && r.height > 2) {
-            rects.push(
-              Math.max(0, Math.floor(r.left * dpr)),
-              Math.max(0, Math.floor(r.top * dpr)),
-              Math.min(physW, Math.ceil(r.right * dpr)),
-              Math.min(physH, Math.ceil(r.bottom * dpr)),
-              Math.round(12 * dpr),
-            );
-          }
+          pushElementOverlayRect(menuEl, 12);
         }
         if (tailPickerBarEl && !tailPickerBarEl.classList.contains('hidden')) {
           const toolbar = tailPickerBarEl.getBoundingClientRect();
@@ -6064,62 +6389,33 @@ async function bootstrap(): Promise<void> {
           }
         }
         if (updateToastEl && !updateToastEl.classList.contains('hidden')) {
-          const r = updateToastEl.getBoundingClientRect();
-          if (r.width > 2 && r.height > 2) {
-            const top = Math.max(0, Math.floor(r.top * dpr));
-            const bot = Math.min(physH, Math.ceil(r.bottom * dpr));
-            rects.push(
-              Math.max(0, Math.floor(r.left * dpr)),
-              top,
-              Math.min(physW, Math.ceil(r.right * dpr)),
-              bot,
-              Math.max(8, Math.round((bot - top) / 2)),
-            );
+          const isCard = updateToastEl.classList.contains('has-notes');
+          pushElementOverlayRect(updateToastEl, isCard ? 14 : 999);
+        }
+        if (agentBubbleEl && !agentBubbleEl.classList.contains('hidden')) {
+          const pills = agentBubbleEl.querySelectorAll<HTMLElement>('.agent-bubble');
+          for (const pill of Array.from(pills)) {
+            if (pill.classList.contains('hidden') || pill.classList.contains('leaving')) continue;
+            pushElementOverlayRect(pill, pill.dataset.hasMeta === '1' ? 14 : 999);
           }
         }
         if (santaHatBubbleEl && !santaHatBubbleEl.classList.contains('hidden')) {
-          const r = santaHatBubbleEl.getBoundingClientRect();
-          if (r.width > 2 && r.height > 2) {
-            const top = Math.max(0, Math.floor(r.top * dpr));
-            const bot = Math.min(physH, Math.ceil(r.bottom * dpr));
-            rects.push(
-              Math.max(0, Math.floor(r.left * dpr)),
-              top,
-              Math.min(physW, Math.ceil(r.right * dpr)),
-              bot,
-              Math.round(14 * dpr),
-            );
-          }
+          pushElementOverlayRect(santaHatBubbleEl, 14);
         }
         if (treatHudPillEl && !treatHudPillEl.classList.contains('hidden')) {
-          const r = treatHudPillEl.getBoundingClientRect();
-          if (r.width > 2 && r.height > 2) {
-            const top = Math.max(0, Math.floor(r.top * dpr));
-            const bot = Math.min(physH, Math.ceil(r.bottom * dpr));
-            rects.push(
-              Math.max(0, Math.floor(r.left * dpr)),
-              top,
-              Math.min(physW, Math.ceil(r.right * dpr)),
-              bot,
-              Math.max(8, Math.round((bot - top) / 2)),
-            );
+          pushElementOverlayRect(treatHudPillEl, 999);
+        }
+        if (fishingTopBarEl && !fishingTopBarEl.classList.contains('hidden')) {
+          const inner = fishingTopBarEl.querySelector<HTMLElement>('.kc-fish-topbar-inner');
+          pushElementOverlayRect(inner || fishingTopBarEl, 999);
+          const testMenu = fishingTopBarEl.querySelector<HTMLElement>('.kc-fish-test-menu');
+          if (testMenu && !testMenu.classList.contains('hidden')) {
+            pushElementOverlayRect(testMenu, 12);
           }
         }
-        for (const el of [fishingTopBarEl, fishingCrownChoiceEl]) {
-          if (el && !el.classList.contains('hidden')) {
-            const r = el.getBoundingClientRect();
-            if (r.width > 2 && r.height > 2) {
-              const top = Math.max(0, Math.floor(r.top * dpr));
-              const bot = Math.min(physH, Math.ceil(r.bottom * dpr));
-              rects.push(
-                Math.max(0, Math.floor(r.left * dpr)),
-                top,
-                Math.min(physW, Math.ceil(r.right * dpr)),
-                bot,
-                Math.max(8, Math.round((bot - top) / 2)),
-              );
-            }
-          }
+        if (fishingCrownChoiceEl && !fishingCrownChoiceEl.classList.contains('hidden')) {
+          const inner = fishingCrownChoiceEl.querySelector<HTMLElement>('.kc-crown-choice-inner');
+          pushElementOverlayRect(inner || fishingCrownChoiceEl, 12);
         }
 
         const key = rects.join(',');
@@ -6128,6 +6424,12 @@ async function bootstrap(): Promise<void> {
         void invoke('win7_sync_overlay', { rects, focusMenu });
       };
       syncWin7OverlayFn = syncWin7Overlay;
+      updateToastEl?.addEventListener('animationend', () => syncWin7Overlay(false));
+      agentBubbleEl?.addEventListener('animationend', () => syncWin7Overlay(false));
+      santaHatBubbleEl?.addEventListener('animationend', () => syncWin7Overlay(false));
+      window.addEventListener('resize', () => {
+        requestAnimationFrame(() => syncWin7Overlay(false));
+      });
 
       await listen<{ x: number; y: number }>('kuro-win7-contextmenu', (ev) => {
         if (treatModeActive) {
