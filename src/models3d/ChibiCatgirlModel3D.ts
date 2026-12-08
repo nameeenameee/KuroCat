@@ -176,13 +176,13 @@ export class ChibiCatgirlModel3D extends HumanoidModel3D {
         flickHair(-1.8, 0.3);
         break;
       case 'boop':
-        flickHair(2.2, 0.9);
+        flickHair(1.1, 0.45);
         break;
       case 'tailPoke':
-        flickHair(3.2, 1.4);
+        flickHair(1.6, 0.65);
         break;
       case 'happy':
-        flickHair(1.8, 0.7);
+        flickHair(0.6, 0.22);
         break;
     }
   }
@@ -331,9 +331,9 @@ export class ChibiCatgirlModel3D extends HumanoidModel3D {
         const bounceLagY = -this.sHop.v * 0.03;
         const hairSwayScale = 1 - sleep * 0.85;
         const mixVal = (a: number, b: number, t: number) => a + (b - a) * t;
-        const joyWag = (happy * 0.14 + chin * 0.08) * Math.sin(elapsed * 5.8 + phase);
-        const joyLift = happy * 0.08 + chin * 0.05 + boop * 0.14 + tailPoke * 0.18;
-        const curiousSpread = curious * 0.08 - thinking * 0.06;
+        const joyWag = (happy * 0.045 + chin * 0.035) * Math.sin(elapsed * 2.4 + phase);
+        const joyLift = happy * 0.04 + chin * 0.03 + boop * 0.07 + tailPoke * 0.09;
+        const curiousSpread = curious * 0.05 - thinking * 0.04;
 
         goal.set(
           rootW.x + chain.side * (mixVal(1.02, 0.85, sleep) + curiousSpread) + Math.sin(elapsed * 1.7 + phase) * 0.045 * hairSwayScale + joyWag + scruffTrailX,

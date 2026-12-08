@@ -107,6 +107,7 @@ export abstract class BaseModel3D {
   protected readonly sPeekSlip = new Spring1D(0, 3.3, 0.34);
   protected readonly sIdlePose = new Spring1D(1, 2.5, 0.70);
   protected readonly sIdleBounce = new Spring1D(0, 3.5, 0.56);
+  protected readonly sHappy = new Spring1D(0, 4.2, 0.88);
 
   protected now = 0;
   protected pickupAt = -100;
@@ -364,7 +365,8 @@ export abstract class BaseModel3D {
     const dizzyPhase = s.dizzyPhase ?? elapsed * 7.2;
     const boop = clamp(s.boop ?? 0, 0, 1) * (1 - privacy) * (1 - scruff);
     const chin = clamp(s.chin ?? 0, 0, 1) * (1 - privacy) * (1 - scruff) * (1 - peek);
-    const happy = clamp(s.happy ?? 0, 0, 1) * (1 - privacy) * (1 - scruff);
+    const happyRaw = clamp(s.happy ?? 0, 0, 1) * (1 - privacy) * (1 - scruff);
+    const happy = clamp(this.sHappy.step(happyRaw, dt), 0, 1);
     const curious = clamp(s.curious ?? 0, 0, 1) * (1 - privacy) * (1 - scruff) * (1 - peek);
     const tailPoke = clamp(s.tailPoke ?? 0, 0, 1) * (1 - privacy) * (1 - scruff);
     const thinking = clamp(s.thinking ?? 0, 0, 1) * (1 - privacy) * (1 - scruff) * (1 - peek) * (1 - sleep);

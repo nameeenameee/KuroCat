@@ -190,12 +190,14 @@ export class MintModel3D extends HumanoidModel3D {
   constructor(...args: ConstructorParameters<typeof HumanoidModel3D>) {
     super(...args);
     if (!this.config.baseOffset) {
-      this.basePos.set(0.20, -1.24, 0.36);
+      // Desk-ready height & depth: shoulders sit right above the keyboard so elbows bend naturally (~90-115°)
+      this.basePos.set(0.20, -1.42, 0.54);
       this.root.position.copy(this.basePos);
     }
-    this.maxShiftX = 0.56;
+    this.maxShiftX = 1.15;
+    this.elbowOutBias = 0.22;
     this.useHandBackOrientation = false;
-    this.pressDropY = 0.045;
+    this.pressDropY = 0.04;
   }
 
   protected override getBoneMap(): HumanoidBoneMap {
@@ -278,14 +280,14 @@ export class MintModel3D extends HumanoidModel3D {
         const b1 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}1`);
         const b2 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}2`);
         const bEnd = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}2_end`);
-        // Pull splayed outer fingers gently inward toward middle finger direction
+        // Pull splayed outer fingers neatly inward toward middle finger direction
         if (idx !== 2 && b0 && b1) {
-          curlBoneToward(scene, b0, b1, midDir, 0.52);
+          curlBoneToward(scene, b0, b1, midDir, 0.72);
         }
-        // Natural relaxed anime finger curl toward palm
-        curlBoneToward(scene, b0, b1, palmInward, 0.24 + idx * 0.03);
-        curlBoneToward(scene, b1, b2, palmInward, 0.42 + idx * 0.04);
-        curlBoneToward(scene, b2, bEnd, palmInward, 0.38 + idx * 0.03);
+        // Soft, graceful anime finger curl toward palm
+        curlBoneToward(scene, b0, b1, palmInward, 0.34 + idx * 0.03);
+        curlBoneToward(scene, b1, b2, palmInward, 0.52 + idx * 0.04);
+        curlBoneToward(scene, b2, bEnd, palmInward, 0.44 + idx * 0.03);
       }
       const thumb0 = findBoneByPrefix(scene, `Bip001-${side}-Finger0`);
       const thumb1 = findBoneByPrefix(scene, `Bip001-${side}-Finger01`);
@@ -610,10 +612,7 @@ export class MintModel3D extends HumanoidModel3D {
     if (this.hasSlotActive(this.armSlot.R, s.elapsed, 0.42) && this.armSlot.R.keyId) {
       out.screenRightTarget = s.desk.keyTopWorld(this.armSlot.R.keyId, this.tmpTargetR);
       out.screenRightPress = this.armSlot.R.down;
-    } else if (this.isPointerActive(s)) {
-      // Body shifts left toward mouse, so rest free hand on the closer home key instead of stretching right
-      out.screenRightTarget = s.restLeft;
-    } else if (typingBurst) {
+    } else if (typingBurst && !this.isPointerActive(s)) {
       out.screenRightTarget = s.restRight;
     }
   }
@@ -626,17 +625,18 @@ export class MintModel3D extends HumanoidModel3D {
     this.handBackL.set(0, 1 - facePalmBlend * 0.65, 0.25 + facePalmBlend * 0.75).normalize();
     this.handBackR.set(0, 1 - facePalmBlend * 0.65, 0.25 + facePalmBlend * 0.75).normalize();
 
-    // Subtle upper-body weight shift & forward lean into typing / mousing
+    // Dynamic upper-body weight shift & forward lean into typing / mousing (works across 65%, 98%, and 108% layouts!)
     if (this.isPointerActive(s) && frame.peek < 0.08 && frame.scruff < 0.2 && frame.privacy < 0.4) {
-      // Glide smoothly left toward the mouse so Mint's arm lands directly on the mouse with a bent elbow
-      frame.wantShiftX -= 0.52;
-      frame.wantLean += 0.22;
+      const mW = s.desk.mouseTopWorld(this.tmpMouseTarget);
+      // Shift smoothly so her right shoulder sits just behind the mouse (works on 65%, 98%, 108%!)
+      frame.wantShiftX += clamp(mW.x + 0.26 - this.basePos.x, -this.maxShiftX, 0);
+      frame.wantLean += 0.14;
     } else if (frame.typingAmt > 0.01 && frame.scruff < 0.2 && frame.privacy < 0.4) {
-      frame.wantLean += 0.14 * frame.typingAmt;
+      frame.wantLean += 0.10 * frame.typingAmt;
       const targetL = this.hasSlotActive(this.armSlot.L, s.elapsed, 0.42) ? this.tmpTargetL.x : this.basePos.x;
       const targetR = this.hasSlotActive(this.armSlot.R, s.elapsed, 0.42) ? this.tmpTargetR.x : this.basePos.x;
       const avgX = (targetL + targetR) * 0.5;
-      frame.wantShiftX += clamp((avgX - this.basePos.x) * 0.22, -0.12, 0.12) * frame.typingAmt;
+      frame.wantShiftX += clamp((avgX - this.basePos.x) * 0.28, -0.22, 0.22) * frame.typingAmt;
     }
   }
 

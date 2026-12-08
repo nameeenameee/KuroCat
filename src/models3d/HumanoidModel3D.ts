@@ -157,6 +157,8 @@ export abstract class HumanoidModel3D extends BaseModel3D {
    * (e.g. a mage using floating magical items), keeping arms relaxed/expressive.
    */
   protected armMode: 'ik' | 'idle-only' = 'ik';
+  /** Outward X weight on the two-bone IK elbow pole during normal typing/mousing. */
+  protected elbowOutBias = 0.65;
 
   protected readonly goalL = new THREE.Vector3();
   protected readonly goalR = new THREE.Vector3();
@@ -1023,14 +1025,15 @@ export abstract class HumanoidModel3D extends BaseModel3D {
 
     // Two-bone IK arms (skipped for typing when armMode === 'idle-only', still active for special states)
     const breathe = Math.sin(elapsed * 2.0) * 0.006;
-    const armTyping = this.armMode === 'ik' ? typingAmt : 0;
+    const armTypingL = this.armMode === 'ik' && this.armGoalsOut.screenRightTarget !== null ? typingAmt : 0;
+    const armTypingR = this.armMode === 'ik' && this.armGoalsOut.screenLeftTarget !== null ? typingAmt : 0;
     const ikBlendL = clamp(
-      Math.max(armTyping, privacy, peek, scruff, crossBlend, yawn, stretch, sleep, groom, knead, boop * 0.8),
+      Math.max(armTypingL, privacy, peek, scruff, crossBlend, yawn, stretch, sleep, groom, knead, boop * 0.8),
       0,
       1,
     );
     const ikBlendR = clamp(
-      Math.max(armTyping, privacy, peek, scruff, crossBlend, stretch, sleep, thinking, knead, boop * 0.8),
+      Math.max(armTypingR, privacy, peek, scruff, crossBlend, stretch, sleep, thinking, knead, boop * 0.8),
       0,
       1,
     );
@@ -1058,9 +1061,9 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       fd.y -= press * 0.35 * (1 - privacy);
       fd.normalize();
       const pole = TMP_POLE.set(
-        mix(arm.side * mix(0.65, 0.96, Math.max(crossBlend, stretch, sleep)) * (1 - privacy * 0.45), s.peekSign * 0.55, peek),
-        mix(mix(mix(mix(-0.45, -0.85, privacy), 0.25, stretch), -0.08, sleep), -0.35, peek),
-        mix(mix(mix(mix(-0.6, 0.35, crossBlend), 0.45, stretch), 0.15, sleep), -0.75, peek),
+        mix(arm.side * mix(this.elbowOutBias, 0.96, Math.max(crossBlend, stretch, sleep)) * (1 - privacy * 0.45), s.peekSign * 0.55, peek),
+        mix(mix(mix(mix(-0.62, -0.85, privacy), 0.25, stretch), -0.08, sleep), -0.35, peek),
+        mix(mix(mix(mix(-0.72, 0.35, crossBlend), 0.45, stretch), 0.15, sleep), -0.75, peek),
       ).normalize();
       solveTwoBoneIK(arm, w, pole, fd, this.useHandBackOrientation ? handBack : undefined);
       if (armIdleRest > 0.001) {
