@@ -45,6 +45,14 @@ export interface BaseFrameContext {
   huff: 1 | -1;
   dizzy: number;
   dizzyPhase: number;
+  boop: number;
+  chin: number;
+  happy: number;
+  curious: number;
+  tailPoke: number;
+  thinking: number;
+  groom: number;
+  knead: number;
   calm: number;
   idleBreath: number;
   idlePoseRaw: number;
@@ -86,6 +94,7 @@ export abstract class BaseModel3D {
 
   protected readonly basePos = new THREE.Vector3(0.20, -1.12, 0.10);
   protected headLocalY = 2.02;
+  protected maxShiftX = 0.12;
 
   // ---- Shared root & weight springs ----
   protected readonly sBodyX = new Spring1D(0, 2.8, 0.52);
@@ -249,6 +258,8 @@ export abstract class BaseModel3D {
     scene.position.z -= scaledCenter.z;
     scene.position.y -= scaledBox.min.y;
 
+    this.onPostNormalizeScene(scene);
+
     this.modelHolder.add(scene);
     this.root.updateMatrixWorld(true);
 
@@ -308,6 +319,20 @@ export abstract class BaseModel3D {
       case 'fallAsleep':
         this.sSquash.kick(1.4);
         break;
+      case 'boop':
+        this.sSquash.kick(2.4);
+        this.sHop.kick(0.9);
+        this.sWobble.kick((Math.random() < 0.5 ? -1 : 1) * 1.1);
+        break;
+      case 'tailPoke':
+        this.sHop.kick(2.4);
+        this.sSquash.kick(-2.2);
+        this.sWobble.kick(sgn * 1.3);
+        break;
+      case 'happy':
+        this.sHop.kick(1.6);
+        this.sSquash.kick(-1.5);
+        break;
     }
     this.onImpulse(kind, sgn);
   }
@@ -337,6 +362,14 @@ export abstract class BaseModel3D {
     const huff: 1 | -1 = (s.huffDir ?? this.huffDir) < 0 ? -1 : 1;
     const dizzy = clamp(s.dizzy ?? 0, 0, 1) * (1 - privacy);
     const dizzyPhase = s.dizzyPhase ?? elapsed * 7.2;
+    const boop = clamp(s.boop ?? 0, 0, 1) * (1 - privacy) * (1 - scruff);
+    const chin = clamp(s.chin ?? 0, 0, 1) * (1 - privacy) * (1 - scruff) * (1 - peek);
+    const happy = clamp(s.happy ?? 0, 0, 1) * (1 - privacy) * (1 - scruff);
+    const curious = clamp(s.curious ?? 0, 0, 1) * (1 - privacy) * (1 - scruff) * (1 - peek);
+    const tailPoke = clamp(s.tailPoke ?? 0, 0, 1) * (1 - privacy) * (1 - scruff);
+    const thinking = clamp(s.thinking ?? 0, 0, 1) * (1 - privacy) * (1 - scruff) * (1 - peek) * (1 - sleep);
+    const groom = clamp(s.groom ?? 0, 0, 1) * (1 - privacy) * (1 - scruff) * (1 - peek) * (1 - sleep);
+    const knead = clamp(s.knead ?? 0, 0, 1) * (1 - privacy) * (1 - scruff) * (1 - peek) * (1 - sleep);
 
     const calm = (1 - peek) * (1 - scruff * 0.85);
     const idleBreath = Math.sin(elapsed * 2.0) * 0.015;
@@ -445,6 +478,14 @@ export abstract class BaseModel3D {
       huff,
       dizzy,
       dizzyPhase,
+      boop,
+      chin,
+      happy,
+      curious,
+      tailPoke,
+      thinking,
+      groom,
+      knead,
       calm,
       idleBreath,
       idlePoseRaw,
@@ -467,18 +508,25 @@ export abstract class BaseModel3D {
 
     this.onUpdatePreRoot(s, frame);
 
-    const wantShiftX = clamp(frame.wantShiftX, -0.12, 0.12) * calm * activePose;
+    const wantShiftX = clamp(frame.wantShiftX, -this.maxShiftX, this.maxShiftX) * calm * activePose;
     const bodyX = this.sBodyX.step(wantShiftX, dt);
     const targetLean =
       clamp(frame.wantLean, 0, 0.38) * calm +
       sleep * 0.42 * calm +
       drowsy * 0.11 * calm +
-      dozeNod * 0.14 * calm -
+      dozeNod * 0.14 * calm +
+      curious * 0.10 * calm +
+      knead * 0.14 * calm -
       yawn * 0.10 * calm -
       stretch * 0.16 * calm -
+      boop * 0.12 * calm -
+      chin * 0.06 * calm -
       cross * 0.06 * calm * (1 - typingAmt);
     const lean = this.sLean.step(targetLean, dt);
-    const targetBodyYaw = clamp(-bodyX * 0.65, -0.18, 0.18) * calm + huff * 0.26 * cross * (1 - typingAmt);
+    const targetBodyYaw =
+      clamp(-bodyX * 0.65, -0.22, 0.22) * calm +
+      huff * 0.26 * cross * (1 - typingAmt) +
+      tailPoke * 0.18 * calm;
     const bodyYaw = this.sBodyYaw.step(targetBodyYaw, dt);
     const bounceY = this.sIdleBounce.step(0, dt) * calm;
 
@@ -486,11 +534,13 @@ export abstract class BaseModel3D {
       -scruff * 0.12 +
       scruff * scruffBob * 0.10 +
       sleep * 0.06 +
-      drowsy * 0.03 -
+      drowsy * 0.03 +
+      boop * 0.08 -
       stretch * 0.08 +
+      happy * 0.045 * Math.sin(elapsed * 7.5) +
       cross * 0.03 * Math.sin(elapsed * 8.5);
     const squash = clamp(this.sSquash.step(targetSquash, dt), -0.38, 0.42);
-    const hopY = this.sHop.step(0, dt) * 0.11;
+    const hopY = this.sHop.step(0, dt) * 0.11 + Math.abs(Math.sin(elapsed * 5.2)) * 0.025 * happy * calm;
     const wobble = this.sWobble.step(0, dt);
 
     frame.bodyX = bodyX;
@@ -613,6 +663,7 @@ export abstract class BaseModel3D {
 
   // ---- Subclass hooks ----
   protected onPreSetupScene(_scene: THREE.Group): void {}
+  protected onPostNormalizeScene(_scene: THREE.Group): void {}
   protected abstract onSetupRig(scene: THREE.Group): void;
   protected onImpulse(_kind: CustomModelImpulse, _dir: 1 | -1): void {}
   protected onDozeStartle(): void {}

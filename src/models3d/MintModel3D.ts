@@ -63,8 +63,8 @@ const MINT_BONE_MAP: HumanoidBoneMap = {
   shinR: 'Bip001-R-Calf',
   irisBonePattern: /^Bon_eyeball_[LR]/i,
   irisMeshPattern: /mint_(eyes|gaoguang)/i,
-  eyelidScale: 0.45,
-  eyelidForwardOffset: 0.025,
+  eyelidScale: 0.64,
+  eyelidForwardOffset: 0.022,
   eyeRange: { x: 0.010, y: 0.007 },
   headHit: { offsetY: 0.16, radius: 0.30 },
 };
@@ -105,6 +105,43 @@ function swingToWorldDir(
   swingBoneWorld(bone, p1.sub(p0), TMP_V3.set(tx, ty, tz));
 }
 
+function drapeChain(
+  scene: THREE.Object3D,
+  bones: THREE.Object3D[],
+  dirForIndex: (idx: number, curDir: THREE.Vector3) => THREE.Vector3 | null,
+): void {
+  for (let i = 0; i < bones.length - 1; i++) {
+    scene.updateMatrixWorld(true);
+    const p0 = bones[i].getWorldPosition(TMP_V1);
+    const p1 = bones[i + 1].getWorldPosition(TMP_V2);
+    const cur = p1.sub(p0);
+    if (cur.lengthSq() < 1e-10) continue;
+    cur.normalize();
+    const target = dirForIndex(i, cur);
+    if (target) {
+      swingBoneWorld(bones[i], cur, target);
+    }
+  }
+}
+
+function curlBoneToward(
+  scene: THREE.Object3D,
+  bone: THREE.Object3D | null,
+  child: THREE.Object3D | null,
+  towardDir: THREE.Vector3,
+  blend: number,
+): void {
+  if (!bone || !child) return;
+  scene.updateMatrixWorld(true);
+  const p0 = bone.getWorldPosition(TMP_V1);
+  const p1 = child.getWorldPosition(TMP_V2);
+  const cur = p1.sub(p0);
+  if (cur.lengthSq() < 1e-10) return;
+  cur.normalize();
+  TMP_V3.copy(cur).lerp(towardDir, blend).normalize();
+  swingBoneWorld(bone, cur, TMP_V3);
+}
+
 function parseChainDepth(name: string): number {
   const m = /_0(\d{2})_/.exec(name);
   return m ? Math.max(0, parseInt(m[1], 10) - 1) : 0;
@@ -124,8 +161,8 @@ export class MintModel3D extends HumanoidModel3D {
 
   private readonly hairBones: SecondaryBone[] = [];
   private readonly skirtBones: SecondaryBone[] = [];
-  private readonly fingerTapL: Array<{ bone: THREE.Object3D; rest: THREE.Quaternion }> = [];
-  private readonly fingerTapR: Array<{ bone: THREE.Object3D; rest: THREE.Quaternion }> = [];
+  private readonly fingerTapL: Array<{ bone: THREE.Object3D; rest: THREE.Quaternion; curlAxis: THREE.Vector3 }> = [];
+  private readonly fingerTapR: Array<{ bone: THREE.Object3D; rest: THREE.Quaternion; curlAxis: THREE.Vector3 }> = [];
 
   private readonly sHairLagX = new Spring1D(0, 4.2, 0.42);
   private readonly sHairLagY = new Spring1D(0, 4.8, 0.44);
@@ -152,7 +189,12 @@ export class MintModel3D extends HumanoidModel3D {
 
   constructor(...args: ConstructorParameters<typeof HumanoidModel3D>) {
     super(...args);
-    this.useHandBackOrientation = true;
+    if (!this.config.baseOffset) {
+      this.basePos.set(0.20, -1.24, 0.36);
+      this.root.position.copy(this.basePos);
+    }
+    this.maxShiftX = 0.56;
+    this.useHandBackOrientation = false;
     this.pressDropY = 0.045;
   }
 
@@ -210,32 +252,105 @@ export class MintModel3D extends HumanoidModel3D {
     const haR = findBoneByPrefix(scene, 'Bip001-R-Hand');
     const f2R = findBoneByPrefix(scene, 'Bip001-R-Finger2');
 
-    // Relaxed symmetric A-pose with gentle forward elbow bend & inward-facing palms
-    swingToWorldDir(scene, upL, foL, 0.24, -0.97, 0.08);
-    swingToWorldDir(scene, foL, haL, 0.10, -0.90, 0.42);
-    swingToWorldDir(scene, haL, f2L, -0.06, -0.96, 0.25);
+    // Relaxed, natural anime resting pose: arms softly down with gentle forward elbow bend & inward-angled hands
+    swingToWorldDir(scene, upL, foL, 0.14, -0.98, 0.12);
+    swingToWorldDir(scene, foL, haL, -0.06, -0.82, 0.56);
+    swingToWorldDir(scene, haL, f2L, -0.10, -0.80, 0.58);
 
-    swingToWorldDir(scene, upR, foR, -0.24, -0.97, 0.08);
-    swingToWorldDir(scene, foR, haR, -0.10, -0.90, 0.42);
-    swingToWorldDir(scene, haR, f2R, 0.06, -0.96, 0.25);
+    swingToWorldDir(scene, upR, foR, -0.14, -0.98, 0.12);
+    swingToWorldDir(scene, foR, haR, 0.06, -0.82, 0.56);
+    swingToWorldDir(scene, haR, f2R, 0.10, -0.80, 0.58);
 
-    // Soften splayed fingers into a natural typing-ready curl
+    // Gracefully adduct splayed fingers and curl them inward toward the palm (guaranteed inward on both L & R)
     for (const side of ['L', 'R'] as const) {
+      const sgn = side === 'L' ? 1 : -1;
+      const palmInward = new THREE.Vector3(-sgn * 0.72, -0.62, -0.30).normalize();
+      const midF = findBoneByPrefix(scene, `Bip001-${side}-Finger2`);
+      const midF1 = findBoneByPrefix(scene, `Bip001-${side}-Finger21`);
+      scene.updateMatrixWorld(true);
+      const midDir =
+        midF && midF1
+          ? midF1.getWorldPosition(new THREE.Vector3()).sub(midF.getWorldPosition(new THREE.Vector3())).normalize()
+          : new THREE.Vector3(-sgn * 0.10, -0.80, 0.58).normalize();
+
       for (const idx of [1, 2, 3, 4]) {
         const b0 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}`);
         const b1 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}1`);
         const b2 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}2`);
-        if (b0) b0.rotateZ(-0.32);
-        if (b1) b1.rotateZ(-0.48);
-        if (b2) b2.rotateZ(-0.38);
+        const bEnd = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}2_end`);
+        // Pull splayed outer fingers gently inward toward middle finger direction
+        if (idx !== 2 && b0 && b1) {
+          curlBoneToward(scene, b0, b1, midDir, 0.52);
+        }
+        // Natural relaxed anime finger curl toward palm
+        curlBoneToward(scene, b0, b1, palmInward, 0.24 + idx * 0.03);
+        curlBoneToward(scene, b1, b2, palmInward, 0.42 + idx * 0.04);
+        curlBoneToward(scene, b2, bEnd, palmInward, 0.38 + idx * 0.03);
       }
+      const thumb0 = findBoneByPrefix(scene, `Bip001-${side}-Finger0`);
       const thumb1 = findBoneByPrefix(scene, `Bip001-${side}-Finger01`);
       const thumb2 = findBoneByPrefix(scene, `Bip001-${side}-Finger02`);
-      if (thumb1) thumb1.rotateZ(-0.24);
-      if (thumb2) thumb2.rotateZ(-0.26);
+      const thumbEnd = findBoneByPrefix(scene, `Bip001-${side}-Finger02_end`);
+      curlBoneToward(scene, thumb0, thumb1, midDir, 0.35);
+      curlBoneToward(scene, thumb1, thumb2, palmInward, 0.28);
+      curlBoneToward(scene, thumb2, thumbEnd, palmInward, 0.32);
+    }
+
+    // Drape wind-blown long hair chains & spiky back tie ribbons gracefully downward
+    const chains = new Map<string, Array<{ idx: number; bone: THREE.Object3D }>>();
+    scene.traverse((obj) => {
+      const m = /^(Bn_[lrm]_(?:hair[A-Z]*|tie[A-Z]*))_0(\d{2})_/i.exec(obj.name);
+      if (!m) return;
+      const key = m[1];
+      const idx = parseInt(m[2], 10);
+      let list = chains.get(key);
+      if (!list) {
+        list = [];
+        chains.set(key, list);
+      }
+      list.push({ idx, bone: obj });
+    });
+
+    const targetDir = new THREE.Vector3();
+    for (const [key, list] of chains.entries()) {
+      list.sort((a, b) => a.idx - b.idx);
+      const bones = list.map((e) => e.bone);
+      if (bones.length < 2) continue;
+      const side = key.includes('_l_') ? 1 : key.includes('_r_') ? -1 : 0;
+      const isBackLongHair = /hair(BA|BB|BC|BD|BG|BH)$/i.test(key) || /^Bn_m_hair$/i.test(key);
+      const isTie = /_tie/i.test(key);
+      if (isBackLongHair) {
+        drapeChain(scene, bones, (depth) => {
+          return targetDir.set(side * (0.14 + depth * 0.015), -0.95, -0.24 - depth * 0.015).normalize();
+        });
+      } else if (isTie) {
+        drapeChain(scene, bones, () => {
+          return targetDir.set(side * 0.08, -0.96, -0.26).normalize();
+        });
+      } else {
+        // Front/side hair locks: only tame strands sticking sharply sideways
+        drapeChain(scene, bones, (_depth, cur) => {
+          if (Math.abs(cur.x) > 0.42 || cur.y > 0.1) {
+            return targetDir.set(side * 0.14, -0.97, 0.06).normalize();
+          }
+          return null;
+        });
+      }
     }
 
     scene.updateMatrixWorld(true);
+  }
+
+  protected override onPostNormalizeScene(scene: THREE.Group): void {
+    // Center X and Z on Mint's pelvis instead of hair/tail bounding box so she stands right behind the keyboard
+    const pelvis = findBoneByPrefix(scene, 'Bip001-Pelvis');
+    if (pelvis) {
+      scene.updateMatrixWorld(true);
+      const pWorld = pelvis.getWorldPosition(TMP_V1);
+      scene.position.x -= pWorld.x;
+      scene.position.z -= pWorld.z;
+      scene.updateMatrixWorld(true);
+    }
   }
 
   protected override onSetupAppendages(scene: THREE.Group): void {
@@ -263,16 +378,31 @@ export class MintModel3D extends HumanoidModel3D {
     this.earL = makeBoneRig(findBoneByPrefix(scene, 'Bn_l_ear_001'), this.root);
     this.earR = makeBoneRig(findBoneByPrefix(scene, 'Bn_r_ear_001'), this.root);
 
-    // Collect finger bones for dynamic key-press tap curl
+    // Collect finger bones with their exact local curl axis (perpendicular to finger & palm normal)
     for (const [side, out] of [
       ['L', this.fingerTapL],
       ['R', this.fingerTapR],
     ] as const) {
+      const sgn = side === 'L' ? 1 : -1;
+      const palmInward = new THREE.Vector3(-sgn * 0.72, -0.62, -0.30).normalize();
       for (const idx of [1, 2, 3]) {
         const b0 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}`);
         const b1 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}1`);
-        if (b0) out.push({ bone: b0, rest: b0.quaternion.clone() });
-        if (b1) out.push({ bone: b1, rest: b1.quaternion.clone() });
+        const b2 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}2`);
+        for (const [b, nxt] of [
+          [b0, b1],
+          [b1, b2],
+        ] as const) {
+          if (!b || !nxt) continue;
+          const p0 = b.getWorldPosition(TMP_V1);
+          const p1 = nxt.getWorldPosition(TMP_V2);
+          const worldAxis = TMP_V3.crossVectors(p1.sub(p0).normalize(), palmInward);
+          if (worldAxis.lengthSq() < 1e-6) worldAxis.set(0, 0, 1);
+          else worldAxis.normalize();
+          const boneWorldQ = b.getWorldQuaternion(TMP_Q1);
+          const localAxis = worldAxis.clone().applyQuaternion(boneWorldQ.invert()).normalize();
+          out.push({ bone: b, rest: b.quaternion.clone(), curlAxis: localAxis });
+        }
       }
     }
 
@@ -385,6 +515,18 @@ export class MintModel3D extends HumanoidModel3D {
         this.tailChain.tip.v.y -= 1.8;
         this.tailChain.tip.v.x += 0.3;
         break;
+      case 'boop':
+        this.tailChain.tip.v.y += 2.4;
+        this.tailChain.tip.v.x += 0.8;
+        break;
+      case 'tailPoke':
+        this.tailChain.tip.v.y += 3.6;
+        this.tailChain.tip.v.x += 1.4;
+        break;
+      case 'happy':
+        this.tailChain.tip.v.y += 2.0;
+        this.tailChain.tip.v.x += 0.7;
+        break;
     }
   }
 
@@ -468,6 +610,9 @@ export class MintModel3D extends HumanoidModel3D {
     if (this.hasSlotActive(this.armSlot.R, s.elapsed, 0.42) && this.armSlot.R.keyId) {
       out.screenRightTarget = s.desk.keyTopWorld(this.armSlot.R.keyId, this.tmpTargetR);
       out.screenRightPress = this.armSlot.R.down;
+    } else if (this.isPointerActive(s)) {
+      // Body shifts left toward mouse, so rest free hand on the closer home key instead of stretching right
+      out.screenRightTarget = s.restLeft;
     } else if (typingBurst) {
       out.screenRightTarget = s.restRight;
     }
@@ -481,18 +626,22 @@ export class MintModel3D extends HumanoidModel3D {
     this.handBackL.set(0, 1 - facePalmBlend * 0.65, 0.25 + facePalmBlend * 0.75).normalize();
     this.handBackR.set(0, 1 - facePalmBlend * 0.65, 0.25 + facePalmBlend * 0.75).normalize();
 
-    // Subtle upper-body weight shift & forward lean into typing
-    if (frame.typingAmt > 0.01 && frame.scruff < 0.2 && frame.privacy < 0.4) {
-      frame.wantLean += 0.13 * frame.typingAmt;
+    // Subtle upper-body weight shift & forward lean into typing / mousing
+    if (this.isPointerActive(s) && frame.peek < 0.08 && frame.scruff < 0.2 && frame.privacy < 0.4) {
+      // Glide smoothly left toward the mouse so Mint's arm lands directly on the mouse with a bent elbow
+      frame.wantShiftX -= 0.52;
+      frame.wantLean += 0.22;
+    } else if (frame.typingAmt > 0.01 && frame.scruff < 0.2 && frame.privacy < 0.4) {
+      frame.wantLean += 0.14 * frame.typingAmt;
       const targetL = this.hasSlotActive(this.armSlot.L, s.elapsed, 0.42) ? this.tmpTargetL.x : this.basePos.x;
       const targetR = this.hasSlotActive(this.armSlot.R, s.elapsed, 0.42) ? this.tmpTargetR.x : this.basePos.x;
       const avgX = (targetL + targetR) * 0.5;
-      frame.wantShiftX += clamp((avgX - this.basePos.x) * 0.18, -0.07, 0.07) * frame.typingAmt;
+      frame.wantShiftX += clamp((avgX - this.basePos.x) * 0.22, -0.12, 0.12) * frame.typingAmt;
     }
   }
 
   protected override onUpdatePostHumanoid(s: CustomModelUpdateState, frame: BaseFrameContext): void {
-    const { dt, elapsed, privacy, sleep, drowsy, peek, peekSlip, scruff, scruffSwing, scruffBob, dragVelX, dragVelY, cross } = frame;
+    const { dt, elapsed, privacy, sleep, drowsy, peek, peekSlip, scruff, scruffSwing, scruffBob, dragVelX, dragVelY, cross, happy, chin, boop, curious, tailPoke } = frame;
 
     // Clavicle follow-through when typing/reaching + subtle finger tap curl on press
     const reachL = this.armL ? clamp((this.goalL.y - (this.basePos.y + 1.0)) * 0.35, -0.08, 0.14) * frame.typingAmt : 0;
@@ -504,14 +653,14 @@ export class MintModel3D extends HumanoidModel3D {
       applyBoneAngles(this.shoulderR, -0.06 * frame.typingAmt, -0.06 * frame.typingAmt, -reachR);
     }
 
-    const pressCurlL = (this.armL?.press.x ?? 0) * 0.28 * frame.typingAmt;
-    const pressCurlR = (this.armR?.press.x ?? 0) * 0.28 * frame.typingAmt;
+    const pressCurlL = (this.armL?.press.x ?? 0) * 0.34 * frame.typingAmt;
+    const pressCurlR = (this.armR?.press.x ?? 0) * 0.34 * frame.typingAmt;
     for (const f of this.fingerTapL) {
-      TMP_Q1.setFromAxisAngle(TMP_V1.set(0, 0, 1), -pressCurlL);
+      TMP_Q1.setFromAxisAngle(f.curlAxis, pressCurlL);
       f.bone.quaternion.copy(f.rest).multiply(TMP_Q1);
     }
     for (const f of this.fingerTapR) {
-      TMP_Q1.setFromAxisAngle(TMP_V1.set(0, 0, 1), -pressCurlR);
+      TMP_Q1.setFromAxisAngle(f.curlAxis, pressCurlR);
       f.bone.quaternion.copy(f.rest).multiply(TMP_Q1);
     }
 
@@ -556,10 +705,10 @@ export class MintModel3D extends HumanoidModel3D {
       sb.bone.quaternion.copy(sb.restQuat).multiply(TMP_Q1);
     }
 
-    // Subtle cat-ear expressiveness (perk when petted/cross, droop when drowsy/asleep/held)
-    const earDroop = -sleep * 0.22 - drowsy * 0.12 - scruff * 0.10 + cross * 0.14;
-    const earTwitchL = Math.sin(elapsed * 2.3) * 0.03 * frame.idleLife + Math.sin(elapsed * 9.0) * 0.05 * s.petEnergy;
-    const earTwitchR = Math.cos(elapsed * 2.1 + 0.7) * 0.03 * frame.idleLife + Math.cos(elapsed * 9.0) * 0.05 * s.petEnergy;
+    // Subtle cat-ear expressiveness (perk when petted/curious/happy/cross, droop when drowsy/asleep/held)
+    const earDroop = -sleep * 0.22 - drowsy * 0.12 - scruff * 0.10 - boop * 0.16 + cross * 0.14 + curious * 0.16 + happy * 0.10;
+    const earTwitchL = Math.sin(elapsed * 2.3) * 0.03 * frame.idleLife + Math.sin(elapsed * 9.0) * 0.06 * Math.max(s.petEnergy, happy, chin);
+    const earTwitchR = Math.cos(elapsed * 2.1 + 0.7) * 0.03 * frame.idleLife + Math.cos(elapsed * 9.0) * 0.06 * Math.max(s.petEnergy, happy, chin);
     applyBoneAngles(this.earL, earDroop * 0.4, 0, earDroop + earTwitchL);
     applyBoneAngles(this.earR, earDroop * 0.4, 0, -earDroop - earTwitchR);
 
@@ -600,10 +749,12 @@ export class MintModel3D extends HumanoidModel3D {
       const bounceLagY = -this.sHop.v * 0.03;
       const swayScale = 1 - sleep * 0.85;
       const angryWag = cross * Math.sin(elapsed * 9.0) * 0.16;
+      const joyWag = (happy * 0.16 + chin * 0.10) * Math.sin(elapsed * 6.5);
+      const joyLift = happy * 0.10 + chin * 0.06 + boop * 0.14 + tailPoke * 0.22;
 
       goal.set(
-        rootW.x + 0.62 + Math.sin(elapsed * 2.0) * 0.10 * swayScale + angryWag + scruffTrailX,
-        rootW.y + 0.16 + drowsyDroopY + scruffTrailY + bounceLagY + Math.cos(elapsed * 2.6) * 0.06 * (1 - sleep),
+        rootW.x + 0.62 + Math.sin(elapsed * 2.0) * 0.10 * swayScale + angryWag + joyWag + scruffTrailX,
+        rootW.y + 0.16 + joyLift + drowsyDroopY + scruffTrailY + bounceLagY + Math.cos(elapsed * 2.6) * 0.06 * (1 - sleep),
         rootW.z + 0.18 + Math.sin(elapsed * 1.5) * 0.05 * swayScale,
       );
       if (peek > 0.01) {

@@ -138,6 +138,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
 
   protected readonly irisMeshes: THREE.Mesh[] = [];
   protected readonly closedEyelids = new THREE.Group();
+  protected readonly happyEyelids = new THREE.Group();
   private accessoryFit: Character3DAccessoryFit | null = null;
 
   // Slightly under-damped head springs so quick turns overshoot & settle with weight
@@ -147,7 +148,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
   protected readonly sEyeY = new Spring1D(0, 13, 0.88);
   protected readonly sLegSwing = new Spring1D(0, 1.8, 0.22);
   protected readonly sFlail = new Spring1D(0, 2.6, 0.62);
-  protected readonly sCrossArms = new Spring1D(0, 3.4, 0.62);
+  protected readonly sCrossArms = new Spring1D(0, 4.6, 0.68);
   protected readonly sEyeOpen = new Spring1D(1, 13, 0.78);
   protected readonly sWave = new Spring1D(0, 3.0, 0.72);
 
@@ -474,9 +475,30 @@ export abstract class HumanoidModel3D extends BaseModel3D {
         eyePair.quaternion.copy(rootQ);
         eyePair.scale.setScalar(lidScale);
         this.closedEyelids.add(eyePair);
+
+        // Happy curved-upward smiling eyelids (^ ^) for chin scratch, happy, pet, boop
+        const happyPair = new THREE.Group();
+        const happyCover = new THREE.Mesh(new THREE.CircleGeometry(0.068, 24), skinCoverMat);
+        happyCover.scale.set(1.22, 0.72, 1);
+        happyCover.position.set(0, 0.012, 0);
+        happyPair.add(happyCover);
+        const happyCurve = new THREE.QuadraticBezierCurve3(
+          new THREE.Vector3(-0.064, -0.008, 0),
+          new THREE.Vector3(0, 0.032, 0.010),
+          new THREE.Vector3(0.064, -0.008, 0),
+        );
+        const happyMesh = new THREE.Mesh(new THREE.TubeGeometry(happyCurve, 14, 0.011, 6, false), lidMat);
+        happyMesh.position.set(0, 0, 0.006);
+        happyPair.add(happyMesh);
+        happyPair.position.copy(eyeWorld);
+        happyPair.quaternion.copy(rootQ);
+        happyPair.scale.setScalar(lidScale);
+        this.happyEyelids.add(happyPair);
       }
       headRaw.attach(this.closedEyelids);
       this.closedEyelids.visible = false;
+      headRaw.attach(this.happyEyelids);
+      this.happyEyelids.visible = false;
     }
   }
 
@@ -642,6 +664,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       yawn,
       stretch,
       dozeNod,
+      dozeLid,
       peek,
       peekSlip,
       peekEdgeX,
@@ -656,6 +679,14 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       huff,
       dizzy,
       dizzyPhase,
+      boop,
+      chin,
+      happy,
+      curious,
+      tailPoke,
+      thinking,
+      groom,
+      knead,
       idleBreath,
       activePose,
       idlePose,
@@ -727,13 +758,22 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     const dizzyHeadRoll = Math.cos(dizzyPhase * 0.7) * 0.14 * dizzy;
 
     const goalYaw =
-      (s.lookX * 0.24 + peekLookBias) * (1 - privacy) * (1 - sleep * 0.75) * (1 - crossBlend * 0.85) -
+      (s.lookX * 0.24 + peekLookBias) *
+        (1 - privacy) *
+        (1 - sleep * 0.75) *
+        (1 - crossBlend * 0.85) *
+        (1 - thinking * 0.75) *
+        (1 - tailPoke * 0.8) -
       bodyYaw * 0.6 +
       idleHeadYaw +
       huff * 0.42 * crossBlend +
-      dizzyHeadYaw;
+      dizzyHeadYaw +
+      tailPoke * 0.34 +
+      thinking * (-0.16 + Math.sin(elapsed * 0.9) * 0.06) +
+      Math.sin(elapsed * 2.4) * 0.08 * chin +
+      Math.sin(elapsed * 5.2) * 0.08 * happy;
     const goalPitch =
-      s.lookY * 0.16 * (1 - sleep) * (1 - crossBlend * 0.85) +
+      s.lookY * 0.16 * (1 - sleep) * (1 - crossBlend * 0.85) * (1 - chin * 0.8) +
       lean * 0.55 +
       sleep * 0.48 -
       drowsy * 0.16 -
@@ -743,6 +783,10 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       crossBlend * 0.24 -
       scruff * 0.14 -
       privacy * 0.14 -
+      boop * 0.26 -
+      chin * 0.22 -
+      thinking * 0.12 -
+      curious * 0.08 -
       idleBreath * 0.35 * activePose +
       idleHeadPitch;
     const goalRoll =
@@ -756,16 +800,27 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       huff * 0.12 * crossBlend +
       s.peekSign * 0.12 * (s.peekHover ?? 0) * peek -
       wobble * 0.10 +
-      dizzyHeadRoll;
+      dizzyHeadRoll +
+      curious * 0.24 +
+      thinking * 0.14 +
+      Math.sin(elapsed * 2.8) * 0.10 * chin +
+      Math.sin(elapsed * 4.8) * 0.11 * happy +
+      Math.sin(elapsed * 14.0) * 0.07 * boop +
+      groom * 0.14;
 
     const headYaw = this.sHeadYaw.step(goalYaw, dt);
     const headPitch = this.sHeadPitch.step(goalPitch, dt);
     applyBoneAngles(this.headBone, headPitch, headYaw, goalRoll);
 
     this.sEyeOpen.step(1, dt);
-    const eyesClosed = sleep > 0.45 || privacy > 0.45;
-    for (const m of this.irisMeshes) m.visible = !eyesClosed;
-    this.closedEyelids.visible = eyesClosed;
+    const eyesSleepClosed = sleep > 0.45 || privacy > 0.45 || dozeLid > 0.65;
+    const eyesHappySquint =
+      !eyesSleepClosed &&
+      (chin > 0.35 || happy > 0.40 || boop > 0.35 || s.petEnergy > 0.55 || groom > 0.45 || knead > 0.45);
+    const eyesAnyClosed = eyesSleepClosed || eyesHappySquint;
+    for (const m of this.irisMeshes) m.visible = !eyesAnyClosed;
+    this.closedEyelids.visible = eyesSleepClosed;
+    this.happyEyelids.visible = eyesHappySquint;
 
     const scruffEyeX = scruff > 0.15 ? (Math.cos(elapsed * 8.5) * 0.008 + scruffSwing * 0.006) * scruff : 0;
     const scruffEyeY = scruff > 0.15 ? (Math.sin(elapsed * 8.5) * 0.006 + scruffBob * 0.004) * scruff : 0;
@@ -773,14 +828,22 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     const dizzyEyeY = dizzy > 0.05 ? Math.sin(dizzyPhase) * 0.009 * dizzy : 0;
 
     const rawEyeTargetX =
-      (s.lookX * 0.024 * (1 - crossBlend * 0.85) + peek * -s.peekSign * 0.012 + huff * 0.014 * crossBlend) *
+      (s.lookX * 0.024 * (1 - crossBlend * 0.85) * (1 - thinking * 0.85) +
+        peek * -s.peekSign * 0.012 +
+        huff * 0.014 * crossBlend +
+        thinking * (Math.sin(elapsed * 0.7) * 0.010 - 0.008)) *
         (1 - privacy) *
         (1 - sleep) *
         (1 - scruff) +
       scruffEyeX +
       dizzyEyeX;
     const rawEyeTargetY =
-      (s.lookY * 0.015 * (1 - crossBlend * 0.85) + crossBlend * 0.011) * (1 - privacy) * (1 - sleep) * (1 - scruff) +
+      (s.lookY * 0.015 * (1 - crossBlend * 0.85) * (1 - thinking * 0.85) +
+        crossBlend * 0.011 +
+        thinking * 0.012) *
+        (1 - privacy) *
+        (1 - sleep) *
+        (1 - scruff) +
       scruffEyeY +
       dizzyEyeY;
 
@@ -849,6 +912,39 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       const hw = this.headBone.bone.getWorldPosition(TMP_V2);
       this.goalL.lerp(TMP_V4.set(hw.x + 0.06, hw.y + 0.13, hw.z + 0.25), yawn * 0.92);
       fingerL.lerp(TMP_V4.set(-0.2, 0.9, 0.35).normalize(), yawn).normalize();
+    }
+
+    // Thinking pose: screen-left hand (armR) gently rests near chin in a classic anime "hmm..." pose
+    if (thinking > 0.01 && !recentlyTyping && scruff < 0.1 && peek < 0.1 && this.headBone) {
+      const hw = this.headBone.bone.getWorldPosition(TMP_V2);
+      this.goalR.lerp(TMP_V4.set(hw.x - 0.07, hw.y - 0.01 + Math.sin(elapsed * 1.6) * 0.008, hw.z + 0.24), thinking * 0.92);
+      fingerR.lerp(TMP_V4.set(0.28, 0.88, 0.38).normalize(), thinking).normalize();
+    }
+
+    // Groom pose: screen-right hand (armL) gently preens near cheek/hair
+    if (groom > 0.01 && !recentlyTyping && scruff < 0.1 && peek < 0.1 && this.headBone) {
+      const hw = this.headBone.bone.getWorldPosition(TMP_V2);
+      const rub = Math.sin(elapsed * 5.2);
+      this.goalL.lerp(TMP_V4.set(hw.x + 0.12 + rub * 0.025, hw.y + 0.05 + Math.cos(elapsed * 5.2) * 0.02, hw.z + 0.22), groom * 0.9);
+      fingerL.lerp(TMP_V4.set(-0.35, 0.85, 0.35).normalize(), groom).normalize();
+    }
+
+    // Knead pose: alternating soft patting over home row
+    if (knead > 0.01 && !recentlyTyping && scruff < 0.1 && peek < 0.1) {
+      const kL = Math.max(0, Math.sin(elapsed * 5.5));
+      const kR = Math.max(0, Math.sin(elapsed * 5.5 + Math.PI));
+      this.goalL.lerp(TMP_V4.set(s.restRight.x, s.restRight.y + 0.05 + kL * 0.05, s.restRight.z - 0.08), knead);
+      this.goalR.lerp(TMP_V4.set(s.restLeft.x, s.restLeft.y + 0.05 + kR * 0.05, s.restLeft.z - 0.08), knead);
+    }
+
+    // Boop / Happy gentle hand lift
+    if (boop > 0.05 && !recentlyTyping && scruff < 0.1 && peek < 0.1 && this.armL && this.armR) {
+      const shL = this.armL.upper.getWorldPosition(TMP_V2);
+      const shR = this.armR.upper.getWorldPosition(TMP_V3);
+      this.goalL.lerp(TMP_V4.set(shL.x + 0.08, shL.y - 0.18, shL.z + 0.28), boop * 0.75);
+      this.goalR.lerp(TMP_V4.set(shR.x - 0.08, shR.y - 0.18, shR.z + 0.28), boop * 0.75);
+      fingerL.lerp(TMP_V4.set(-0.15, 0.75, 0.64).normalize(), boop).normalize();
+      fingerR.lerp(TMP_V4.set(0.15, 0.75, 0.64).normalize(), boop).normalize();
     }
 
     if (stretch > 0.01 && !recentlyTyping && scruff < 0.1 && peek < 0.1) {
@@ -928,8 +1024,16 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     // Two-bone IK arms (skipped for typing when armMode === 'idle-only', still active for special states)
     const breathe = Math.sin(elapsed * 2.0) * 0.006;
     const armTyping = this.armMode === 'ik' ? typingAmt : 0;
-    const ikBlendL = clamp(Math.max(armTyping, privacy, peek, scruff, crossBlend, yawn, stretch, sleep), 0, 1);
-    const ikBlendR = clamp(Math.max(armTyping, privacy, peek, scruff, crossBlend, stretch, sleep), 0, 1);
+    const ikBlendL = clamp(
+      Math.max(armTyping, privacy, peek, scruff, crossBlend, yawn, stretch, sleep, groom, knead, boop * 0.8),
+      0,
+      1,
+    );
+    const ikBlendR = clamp(
+      Math.max(armTyping, privacy, peek, scruff, crossBlend, stretch, sleep, thinking, knead, boop * 0.8),
+      0,
+      1,
+    );
     const allowPress = this.armMode === 'ik' && crossBlend < 0.2;
     const pressRight = allowPress && this.armGoalsOut.screenRightPress;
     const pressLeft = allowPress && this.armGoalsOut.screenLeftPress;

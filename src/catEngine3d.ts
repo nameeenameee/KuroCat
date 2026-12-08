@@ -5719,6 +5719,7 @@ export class KuroCatEngine3D {
     this.petting = true;
     this.petUntil = Math.max(this.petUntil, this.elapsed + durSec);
     this.sSquash.kick(0.32);
+    this.customModel?.impulse('happy');
     this.wakeRendering();
   }
 
@@ -6068,6 +6069,7 @@ export class KuroCatEngine3D {
     this.sRoll.kick((Math.random() < 0.5 ? -1 : 1) * 1.2);
     this.sEars.kick(1.8);
     catAudio.playBoopSneeze();
+    this.customModel?.impulse('boop');
     this.wakeRendering();
   }
 
@@ -6100,6 +6102,7 @@ export class KuroCatEngine3D {
     this.tailGlanceUntil = this.elapsed + 1.55;
     this.sSquash.kick(-0.35);
     this.sYaw.kick(1.2);
+    this.customModel?.impulse('tailPoke', 1);
     const tip = this.tailCurve.points[this.tailCurve.points.length - 1];
     this.spawnFx(
       'sparkle',
@@ -8561,6 +8564,21 @@ export class KuroCatEngine3D {
         this.camera.updateMatrixWorld(false);
         peekEdgeX = this.frustumEdgeX(peekEdgeSign, peekHeadY, peekZPlane);
       }
+      const wantThinkCustom =
+        this.agentThinking &&
+        !this.privacyMode &&
+        !this.asleep &&
+        !scruffWanted &&
+        !dizzyActive &&
+        !peekWanted &&
+        !boopActive &&
+        !chinActive &&
+        !this.isCross &&
+        !this.treatActive &&
+        !this.petting;
+      this.thinkAmt += ((wantThinkCustom ? 1 : 0) - this.thinkAmt) * approach(wantThinkCustom ? 5.5 : 8.5, dt);
+      if (this.thinkAmt < 0.002 && !wantThinkCustom) this.thinkAmt = 0;
+
       this.customModel.update({
         dt,
         elapsed: t,
@@ -8604,6 +8622,14 @@ export class KuroCatEngine3D {
         huffDir: this.crossHuffDir,
         dizzy,
         dizzyPhase: this.dizzyPhase,
+        boop: this.boopAmt,
+        chin: this.chinAmt,
+        happy: petActive ? 1 : 0,
+        curious,
+        tailPoke: this.tailGlanceAmt,
+        thinking: this.thinkAmt,
+        groom: this.groomAmt,
+        knead: this.kneadAmt,
       });
       if (this.santaHat3d) {
         const customHeadTopReady = Boolean(

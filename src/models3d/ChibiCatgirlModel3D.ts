@@ -175,6 +175,15 @@ export class ChibiCatgirlModel3D extends HumanoidModel3D {
       case 'peekExit':
         flickHair(-1.8, 0.3);
         break;
+      case 'boop':
+        flickHair(2.2, 0.9);
+        break;
+      case 'tailPoke':
+        flickHair(3.2, 1.4);
+        break;
+      case 'happy':
+        flickHair(1.8, 0.7);
+        break;
     }
   }
 
@@ -256,7 +265,7 @@ export class ChibiCatgirlModel3D extends HumanoidModel3D {
   }
 
   protected override onUpdatePostHumanoid(s: CustomModelUpdateState, frame: BaseFrameContext): void {
-    const { dt, elapsed, privacy, sleep, drowsy, peek, peekSlip, scruff, scruffSwing, scruffBob, dragVelX, dragVelY, idlePose } = frame;
+    const { dt, elapsed, privacy, sleep, drowsy, peek, peekSlip, scruff, scruffSwing, scruffBob, dragVelX, dragVelY, idlePose, happy, chin, boop, curious, tailPoke, thinking } = frame;
 
     if (this.hairChainL?.bones[0]) updateAncestorChainWorld(this.hairChainL.bones[0], this.root);
     if (this.hairChainR?.bones[0]) updateAncestorChainWorld(this.hairChainR.bones[0], this.root);
@@ -322,11 +331,15 @@ export class ChibiCatgirlModel3D extends HumanoidModel3D {
         const bounceLagY = -this.sHop.v * 0.03;
         const hairSwayScale = 1 - sleep * 0.85;
         const mixVal = (a: number, b: number, t: number) => a + (b - a) * t;
+        const joyWag = (happy * 0.14 + chin * 0.08) * Math.sin(elapsed * 5.8 + phase);
+        const joyLift = happy * 0.08 + chin * 0.05 + boop * 0.14 + tailPoke * 0.18;
+        const curiousSpread = curious * 0.08 - thinking * 0.06;
 
         goal.set(
-          rootW.x + chain.side * mixVal(1.02, 0.85, sleep) + Math.sin(elapsed * 1.7 + phase) * 0.045 * hairSwayScale + scruffTrailX,
+          rootW.x + chain.side * (mixVal(1.02, 0.85, sleep) + curiousSpread) + Math.sin(elapsed * 1.7 + phase) * 0.045 * hairSwayScale + joyWag + scruffTrailX,
           rootW.y +
             0.12 +
+            joyLift +
             drowsyDroopY +
             scruffTrailY +
             bounceLagY +

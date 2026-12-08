@@ -11,7 +11,10 @@ export type CustomModelImpulse =
   | 'wakeAngry'
   | 'peekEnter'
   | 'peekExit'
-  | 'fallAsleep';
+  | 'fallAsleep'
+  | 'boop'
+  | 'tailPoke'
+  | 'happy';
 
 export interface KeyRoutingContext {
   elapsed: number;
@@ -97,4 +100,19 @@ export interface CustomModelUpdateState {
   huffDir?: number;
   dizzy?: number;
   dizzyPhase?: number;
+  /** Nose boop recoil 0..1 */
+  boop?: number;
+  /** Chin scratch bliss 0..1 */
+  chin?: number;
+  /** Happy / called-by-name joy 0..1 */
+  happy?: number;
+  /** Curious head-tilt 0..1 */
+  curious?: number;
+  /** Startled tail/twintail poke glance 0..1 */
+  tailPoke?: number;
+  /** AI companion thinking mode 0..1 */
+  thinking?: number;
+  /** Idle vignettes: groom & knead 0..1 */
+  groom?: number;
+  knead?: number;
 }
