@@ -39,6 +39,12 @@ export interface ArmChain {
   wrist: Spring3D;
   press: Spring1D;
   hasWrist: boolean;
+  /** Optional bone-local unit vector pointing from wrist toward fingertips (defaults to +Y). */
+  handFingerLocal?: THREE.Vector3;
+  /** Optional bone-local unit vector pointing outward from the back of the hand. */
+  handBackLocal?: THREE.Vector3;
+  /** Optional max reach fraction of (lenA + lenB) to prevent straight-locked elbows (default 0.992). */
+  maxReachFrac?: number;
 }
 
 /**
@@ -66,6 +72,7 @@ const TMP_Q1 = new THREE.Quaternion();
 const TMP_Q2 = new THREE.Quaternion();
 const TMP_Q3 = new THREE.Quaternion();
 const TMP_M4 = new THREE.Matrix4();
+const TMP_M4_B = new THREE.Matrix4();
 const TMP_V1 = new THREE.Vector3();
 const TMP_V2 = new THREE.Vector3();
 const TMP_V3 = new THREE.Vector3();
@@ -226,7 +233,7 @@ export function solveTwoBoneIK(
 
   const toT = TMP_V2.copy(wristTarget).sub(S);
   const rawDist = toT.length();
-  const dist = clamp(rawDist, Math.abs(a - b) + 1e-4, (a + b) * 0.992);
+  const dist = clamp(rawDist, Math.abs(a - b) + 1e-4, (a + b) * (arm.maxReachFrac ?? 0.992));
   const dir = toT.multiplyScalar(1 / Math.max(rawDist, 1e-6));
   const T = TMP_V3.copy(S).addScaledVector(dir, dist);
 
@@ -246,21 +253,42 @@ export function solveTwoBoneIK(
   swingBoneWorld(arm.fore, W1.sub(E1), TMP_V10.copy(T).sub(E1), arm.hand);
 
   if (handBackDir) {
-    // Orient hand so local +Y = fingerDir and local -X (back of hand) = handBackDir (orthogonalized)
-    const Yw = TMP_V8.copy(fingerDir).normalize();
-    const backOrtho = TMP_V9.copy(handBackDir).addScaledVector(Yw, -handBackDir.dot(Yw));
-    if (backOrtho.lengthSq() < 1e-6) backOrtho.set(0, 1, 0);
-    else backOrtho.normalize();
-    const Xw = backOrtho.negate();
-    const Zw = TMP_V10.crossVectors(Xw, Yw).normalize();
-    TMP_M4.makeBasis(Xw, Yw, Zw);
-    TMP_Q1.setFromRotationMatrix(TMP_M4);
-    const parentQ = arm.hand.parent ? arm.hand.parent.getWorldQuaternion(TMP_Q2) : TMP_Q2.identity();
-    arm.hand.quaternion.copy(parentQ.invert().multiply(TMP_Q1));
-    updateBoneMatrixWorldSelf(arm.hand);
+    if (arm.handFingerLocal && arm.handBackLocal) {
+      // Exact basis alignment for any rig: maps (handFingerLocal, handBackLocal) -> (fingerDir, handBackDir)
+      const Fw = TMP_V8.copy(fingerDir).normalize();
+      const Bw = TMP_V9.copy(handBackDir).addScaledVector(Fw, -handBackDir.dot(Fw));
+      if (Bw.lengthSq() < 1e-6) Bw.set(0, 1, 0);
+      else Bw.normalize();
+      const Sw = TMP_V10.crossVectors(Fw, Bw).normalize();
+      const mWorld = TMP_M4.makeBasis(Fw, Bw, Sw);
+
+      const Fl = TMP_V1.copy(arm.handFingerLocal).normalize();
+      const Bl = TMP_V2.copy(arm.handBackLocal).addScaledVector(Fl, -arm.handBackLocal.dot(Fl)).normalize();
+      const Sl = TMP_V3.crossVectors(Fl, Bl).normalize();
+      const mLocalT = TMP_M4_B.makeBasis(Fl, Bl, Sl).transpose();
+      mWorld.multiply(mLocalT);
+
+      TMP_Q1.setFromRotationMatrix(mWorld);
+      const parentQ = arm.hand.parent ? arm.hand.parent.getWorldQuaternion(TMP_Q2) : TMP_Q2.identity();
+      arm.hand.quaternion.copy(parentQ.invert().multiply(TMP_Q1));
+      updateBoneMatrixWorldSelf(arm.hand);
+    } else {
+      // Orient hand so local +Y = fingerDir and local -X (back of hand) = handBackDir (orthogonalized)
+      const Yw = TMP_V8.copy(fingerDir).normalize();
+      const backOrtho = TMP_V9.copy(handBackDir).addScaledVector(Yw, -handBackDir.dot(Yw));
+      if (backOrtho.lengthSq() < 1e-6) backOrtho.set(0, 1, 0);
+      else backOrtho.normalize();
+      const Xw = backOrtho.negate();
+      const Zw = TMP_V10.crossVectors(Xw, Yw).normalize();
+      TMP_M4.makeBasis(Xw, Yw, Zw);
+      TMP_Q1.setFromRotationMatrix(TMP_M4);
+      const parentQ = arm.hand.parent ? arm.hand.parent.getWorldQuaternion(TMP_Q2) : TMP_Q2.identity();
+      arm.hand.quaternion.copy(parentQ.invert().multiply(TMP_Q1));
+      updateBoneMatrixWorldSelf(arm.hand);
+    }
   } else {
     const handQ = arm.hand.getWorldQuaternion(TMP_Q2);
-    const curFinger = TMP_V8.copy(UP).applyQuaternion(handQ);
+    const curFinger = TMP_V8.copy(arm.handFingerLocal ?? UP).applyQuaternion(handQ);
     swingBoneWorld(arm.hand, curFinger, fingerDir);
   }
 }

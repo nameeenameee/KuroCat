@@ -1790,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "kuro-cat-pet"
-version = "5.2.2-custom.2"
+version = "5.2.2-custom.3"
 dependencies = [
  "block2",
  "cc",

@@ -49,11 +49,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Listener, LogicalSize, Manager, PhysicalPosition, Size, State};
 
-pub const BASE_WIDTH: f64 = 420.0;
+pub const BASE_WIDTH: f64 = 480.0;
 pub const BASE_HEIGHT: f64 = 440.0;
-pub const BASE_WIDTH_98: f64 = 480.0;
+pub const BASE_WIDTH_98: f64 = 560.0;
 pub const BASE_HEIGHT_98: f64 = 450.0;
-pub const BASE_WIDTH_108: f64 = 540.0;
+pub const BASE_WIDTH_108: f64 = 620.0;
 pub const BASE_HEIGHT_108: f64 = 456.0;
 pub const MIN_WINDOW_WIDTH: f64 = 100.0;
 pub const MIN_WINDOW_HEIGHT: f64 = 100.0;
@@ -71,7 +71,12 @@ pub fn base_dimensions(layout: &str) -> (f64, f64) {
 }
 
 pub fn window_dimensions(layout: &str, scale: f64) -> (f64, f64) {
+    window_dimensions_for_breed(layout, scale, "")
+}
+
+pub fn window_dimensions_for_breed(layout: &str, scale: f64, cat_breed: &str) -> (f64, f64) {
     let (bw, bh) = base_dimensions(layout);
+    let bh = bh + custom_model::extra_window_height(cat_breed);
     let s = scale.clamp(0.20, 1.50);
     #[cfg(windows)]
     let (min_w, min_h) = if win_needs_win7_ulw() {
@@ -557,7 +562,13 @@ fn resize_window_anchored_bottom_right(
 ) -> Option<(i32, i32)> {
     handover_stage::cancel(win.app_handle());
     bubble_headroom::collapse_for_resize(win.app_handle());
-    let (new_w, new_h) = window_dimensions(layout, scale);
+    let cat_breed = win
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| s.cat_breed.clone())
+        .unwrap_or_default();
+    let (new_w, new_h) = window_dimensions_for_breed(layout, scale, &cat_breed);
     let active_peek_edge = win
         .state::<AppState>()
         .peek_edge
@@ -1364,6 +1375,7 @@ pub struct AppState {
     pub wardrobe_open: Arc<AtomicBool>,
     pub menu_anchor_tray: Arc<AtomicBool>,
     tail_picker_bounds: Arc<Mutex<Option<TailPickerBounds>>>,
+    custom_model_hit_regions: Arc<Mutex<Option<custom_model::CustomModelHitRegions>>>,
     pub menu_creating: Arc<AtomicBool>,
     pub wardrobe_creating: Arc<AtomicBool>,
     pub wardrobe_keep_open: Arc<AtomicBool>,
@@ -2066,8 +2078,12 @@ async fn update_settings(app: AppHandle, mut patch: AppSettings) -> Result<AppSe
             set_pet_visible(&app, !next_hide_pet);
         }
 
-        let size_changed =
-            (patch.scale - prev_scale).abs() > 0.005 || patch.keyboard_layout != prev_layout;
+        let size_changed = (patch.scale - prev_scale).abs() > 0.005
+            || patch.keyboard_layout != prev_layout
+            || (custom_model::extra_window_height(&patch.cat_breed)
+                - custom_model::extra_window_height(&prev_cat_breed))
+            .abs()
+                > 0.5;
         #[cfg(windows)]
         if win_needs_win7_ulw() {
             win7_layered::set_opacity(patch.opacity);
@@ -2116,6 +2132,9 @@ async fn update_settings(app: AppHandle, mut patch: AppSettings) -> Result<AppSe
         save_settings(&to_save);
 
         let breed_changed = patch.cat_breed != prev_cat_breed;
+        if breed_changed && !custom_model::is_custom_model_breed(&patch.cat_breed) {
+            *state.custom_model_hit_regions.lock().unwrap() = None;
+        }
         let render_mode_changed = patch.render_mode != prev_render_mode;
         let wardrobe_snap = if breed_changed || render_mode_changed {
             let mut w = state.wardrobe.lock().unwrap();
@@ -3806,6 +3825,14 @@ fn set_menu_open(state: State<'_, AppState>, open: bool) {
 #[tauri::command]
 fn set_tail_picker_bounds(state: State<'_, AppState>, bounds: Option<TailPickerBounds>) {
     *state.tail_picker_bounds.lock().unwrap() = bounds;
+}
+
+#[tauri::command]
+fn set_custom_model_hit_regions(
+    state: State<'_, AppState>,
+    regions: Option<custom_model::CustomModelHitRegions>,
+) {
+    *state.custom_model_hit_regions.lock().unwrap() = regions;
 }
 
 #[tauri::command]
@@ -5755,7 +5782,11 @@ pub fn reload_and_emit_all(app: &AppHandle) {
             save_settings(&disk_settings);
         }
         let sc = (s.scale - disk_settings.scale).abs() > 0.01
-            || s.keyboard_layout != disk_settings.keyboard_layout;
+            || s.keyboard_layout != disk_settings.keyboard_layout
+            || (custom_model::extra_window_height(&s.cat_breed)
+                - custom_model::extra_window_height(&disk_settings.cat_breed))
+            .abs()
+                > 0.5;
         let tc = s.always_on_top != disk_settings.always_on_top
             || s.yield_on_fullscreen != disk_settings.yield_on_fullscreen;
         let hpc = should_hide_desktop_pet(&s) != should_hide_desktop_pet(&disk_settings);
@@ -8057,12 +8088,16 @@ fn is_over_interactive_silhouette_for_breed(
     ry: f64,
     layout: &str,
     peek_edge: &str,
-    is_custom_model: bool,
+    cat_breed: &str,
+    live_regions: Option<custom_model::CustomModelHitRegions>,
 ) -> (bool, bool) {
-    if !is_custom_model || peek_edge == "left" || peek_edge == "right" {
+    if !custom_model::is_custom_model_breed(cat_breed)
+        || peek_edge == "left"
+        || peek_edge == "right"
+    {
         return is_over_interactive_silhouette(rx, ry, layout, peek_edge);
     }
-    custom_model::is_over_interactive_silhouette(rx, ry, layout)
+    custom_model::is_over_interactive_silhouette(rx, ry, layout, cat_breed, live_regions)
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
@@ -8289,6 +8324,7 @@ fn start_hit_test_loop(
     paused_guard: Arc<AtomicBool>,
 ) {
     let tail_picker_bounds = app.state::<AppState>().tail_picker_bounds.clone();
+    let custom_model_hit_regions = app.state::<AppState>().custom_model_hit_regions.clone();
     let peek_edge_state = app.state::<AppState>().peek_edge.clone();
     let treat_active = app.state::<AppState>().treat_active.clone();
     let fishing_active = app.state::<AppState>().fishing_active.clone();
@@ -8830,7 +8866,7 @@ fn start_hit_test_loop(
                 cur_scale,
                 is_2d_stage,
                 eye_gaze_is_window,
-                is_custom_model,
+                cur_cat_breed,
             ) = {
                 let s = settings.lock().unwrap();
                 let layout = match s.keyboard_layout.as_str() {
@@ -8846,7 +8882,6 @@ fn start_hit_test_loop(
                 let use_2d = is_win7_ulw
                     || s.cat_breed == "dafeiyu"
                     || (s.render_mode == "2d" && s.cat_breed != "naiwa");
-                let custom_model = custom_model::is_custom_model_breed(&s.cat_breed);
                 (
                     s.click_through_locked,
                     hf_mode,
@@ -8856,7 +8891,7 @@ fn start_hit_test_loop(
                     s.scale.clamp(0.20, 1.50),
                     use_2d,
                     s.eye_gaze_mode == "window",
-                    custom_model,
+                    s.cat_breed.clone(),
                 )
             };
             #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -9221,14 +9256,33 @@ fn start_hit_test_loop(
                 hover_fade_suppressed,
             );
 
+            let live_custom_regions = if custom_model::is_custom_model_breed(&cur_cat_breed) {
+                *custom_model_hit_regions.lock().unwrap()
+            } else {
+                None
+            };
             let (over_interactive, raw_over_cat) = if cur_peek == "left" || cur_peek == "right" {
                 if inside {
-                    is_over_interactive_silhouette_for_breed(rx, ry, layout_str, &cur_peek, is_custom_model)
+                    is_over_interactive_silhouette_for_breed(
+                        rx,
+                        ry,
+                        layout_str,
+                        &cur_peek,
+                        &cur_cat_breed,
+                        live_custom_regions,
+                    )
                 } else {
                     (false, false)
                 }
             } else if inside_pet {
-                is_over_interactive_silhouette_for_breed(pet_rx, pet_ry, layout_str, &cur_peek, is_custom_model)
+                is_over_interactive_silhouette_for_breed(
+                    pet_rx,
+                    pet_ry,
+                    layout_str,
+                    &cur_peek,
+                    &cur_cat_breed,
+                    live_custom_regions,
+                )
             } else {
                 (false, false)
             };
@@ -10569,6 +10623,7 @@ pub fn run() {
             wardrobe_open: Arc::new(AtomicBool::new(false)),
             menu_anchor_tray: Arc::new(AtomicBool::new(false)),
             tail_picker_bounds: Arc::new(Mutex::new(None)),
+            custom_model_hit_regions: Arc::new(Mutex::new(None)),
             menu_creating,
             wardrobe_creating: Arc::new(AtomicBool::new(false)),
             wardrobe_keep_open: Arc::new(AtomicBool::new(false)),
@@ -10641,7 +10696,7 @@ pub fn run() {
                     // down to 100x100 logical px) shrink cleanly without clamping or hitbox drift.
                     let _ = win.set_min_size(Some(Size::Logical(LogicalSize::new(60.0, 60.0))));
                 }
-                let (win_w, win_h) = window_dimensions(&s.keyboard_layout, s.scale);
+                let (win_w, win_h) = window_dimensions_for_breed(&s.keyboard_layout, s.scale, &s.cat_breed);
                 let _ = win.set_size(Size::Logical(LogicalSize::new(win_w, win_h)));
                 #[cfg(not(target_os = "macos"))]
                 let (mut target_x, mut target_y, mut sz) = {
@@ -11128,6 +11183,7 @@ pub fn run() {
             preview_sound_volume,
             set_menu_open,
             set_tail_picker_bounds,
+            set_custom_model_hit_regions,
             save_tail_picker_selection,
             set_dragging,
             set_peek_edge,

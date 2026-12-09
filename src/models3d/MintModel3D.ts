@@ -1,18 +1,19 @@
 import * as THREE from 'three';
-import { Spring1D, clamp } from '../keyboard3d';
+import type { Character3DFishingState } from '../customCharacterTypes';
+import { Spring1D, Spring3D, clamp, mix } from '../keyboard3d';
 import type { BaseFrameContext } from './BaseModel3D';
 import { HumanoidModel3D, type ArmGoalsResult, type HumanoidBoneMap } from './HumanoidModel3D';
 import {
   applyBoneAngles,
-  buildRibbonChain,
+  evalCubicBezier,
   findBoneByPrefix,
   makeBoneRig,
-  solveBezierRibbon,
   swingBoneWorld,
   updateAncestorChainWorld,
+  updateBoneMatrixWorldSelf,
   type BoneRig,
-  type RibbonChain,
 } from './rigUtils';
+import { SpringBoneSolver, type SpringBoxCollider } from './springPhysics';
 import type {
   CustomModelDevice,
   CustomModelHitZone,
@@ -20,6 +21,7 @@ import type {
   CustomModelUpdateState,
   KeyRouteResult,
   KeyRoutingContext,
+  ProjectedCustomModelHitRegions,
 } from './types';
 
 interface KeySlot {
@@ -28,18 +30,121 @@ interface KeySlot {
   lastActive: number;
 }
 
-interface SecondaryBone {
-  bone: THREE.Object3D;
-  restQuat: THREE.Quaternion;
+interface SecondaryRig {
+  rig: BoneRig;
   depth: number;
   side: number;
+  phase: number;
 }
+
+interface FaceBone {
+  bone: THREE.Object3D;
+  restPos: THREE.Vector3;
+  axisRight: THREE.Vector3;
+  axisUp: THREE.Vector3;
+  axisFwd: THREE.Vector3;
+}
+
+interface FingerJoint {
+  bone: THREE.Object3D;
+  rest: THREE.Quaternion;
+  /** Mirrored open-hand rest pose (from left hand) used when right hand is actively typing/mousing. */
+  openRest?: THREE.Quaternion;
+  curlAxis: THREE.Vector3;
+  /** Bone-local axis pointing out the back of the hand (+Y when hand is flat), for thumb abduction/wrap. */
+  backAxis: THREE.Vector3;
+  fingerIdx: number;
+  segIdx: number;
+}
+
+interface NteAnimBone {
+  bone: THREE.Object3D;
+  restQuat: THREE.Quaternion;
+  restPos: THREE.Vector3;
+  nteQuat: THREE.Quaternion;
+  ntePos: THREE.Vector3;
+  hasPosTrack: boolean;
+  isRootBip: boolean;
+  isTail: boolean;
+}
+
+interface BindBoneSnapshot {
+  bone: THREE.Object3D;
+  bindQuat: THREE.Quaternion;
+  bindPos: THREE.Vector3;
+}
+
+interface ArmCorrectiveRig {
+  side: 1 | -1;
+  upper: BindBoneSnapshot;
+  fore: BindBoneSnapshot;
+  hand: BindBoneSnapshot;
+  upperTwist: BindBoneSnapshot | null;
+  upperTwist1: BindBoneSnapshot | null;
+  foreTwist: BindBoneSnapshot | null;
+  foreTwist1: BindBoneSnapshot | null;
+  elbowAvg: BindBoneSnapshot | null;
+  elbowPush: BindBoneSnapshot | null;
+}
+
+interface LegCorrectiveRig {
+  side: 1 | -1;
+  thigh: BindBoneSnapshot;
+  calf: BindBoneSnapshot;
+  foot: BindBoneSnapshot;
+  thighTwist: BindBoneSnapshot | null;
+  thighTwist1: BindBoneSnapshot | null;
+  calfTwist: BindBoneSnapshot | null;
+  calfTwist1: BindBoneSnapshot | null;
+  kneeAvg: BindBoneSnapshot | null;
+  kneePush: BindBoneSnapshot | null;
+}
+
+const AX_X = new THREE.Vector3(1, 0, 0);
+const AX_Y = new THREE.Vector3(0, 1, 0);
+const AX_Z = new THREE.Vector3(0, 0, 1);
 
 const TMP_V1 = new THREE.Vector3();
 const TMP_V2 = new THREE.Vector3();
 const TMP_V3 = new THREE.Vector3();
 const TMP_V4 = new THREE.Vector3();
+const TMP_V5 = new THREE.Vector3();
 const TMP_Q1 = new THREE.Quaternion();
+const TMP_Q2 = new THREE.Quaternion();
+const TMP_Q3 = new THREE.Quaternion();
+const TMP_TAIL_P0 = new THREE.Vector3();
+const TMP_TAIL_C1 = new THREE.Vector3();
+const TMP_TAIL_C2 = new THREE.Vector3();
+const TMP_TAIL_P3 = new THREE.Vector3();
+const TMP_TAIL_FORE_L = new THREE.Vector3();
+const TMP_TAIL_HAND_L = new THREE.Vector3();
+const TMP_TAIL_FORE_R = new THREE.Vector3();
+const TMP_TAIL_HAND_R = new THREE.Vector3();
+const TMP_TAIL_SEG = new THREE.Vector3();
+const TMP_TAIL_DIFF = new THREE.Vector3();
+const TAIL_ARC_SAMPLES = 20;
+const TAIL_ARC_PTS = Array.from({ length: TAIL_ARC_SAMPLES + 1 }, () => new THREE.Vector3());
+const TAIL_ARC_CUM = new Float32Array(TAIL_ARC_SAMPLES + 1);
+
+/** Static face bone tracks stripped from `char_mint_stand_show_1` so live blinking, eye gaze, and expressions run cleanly. */
+const FACE_TRACK_RE =
+  /^(?:Bon_eyeball|BON_eyelid|BON_eyeCo|Bon_eyebrow|Bon_uplip|Bon_Lolip|Bon_colip|Bon_zuiba|Bon_lianjia|Bon_yachi|mouth_|Bone_head_)/i;
+
+/** Exact swing-twist decomposition: returns the signed twist angle in [-pi, pi] of `relQ` around unit `axis`. */
+function extractTwistAngle(relQ: THREE.Quaternion, axis: THREE.Vector3): number {
+  const dot = relQ.x * axis.x + relQ.y * axis.y + relQ.z * axis.z;
+  const tx = axis.x * dot;
+  const ty = axis.y * dot;
+  const tz = axis.z * dot;
+  const tw = relQ.w;
+  const norm = Math.hypot(tx, ty, tz, tw);
+  if (norm < 1e-8) return 0;
+  let ang = 2 * Math.atan2(Math.hypot(tx, ty, tz), tw);
+  if (dot < 0) ang = -ang;
+  while (ang > Math.PI) ang -= Math.PI * 2;
+  while (ang < -Math.PI) ang += Math.PI * 2;
+  return ang;
+}
 
 const MINT_BONE_MAP: HumanoidBoneMap = {
   head: 'Bip001-Head',
@@ -63,11 +168,8 @@ const MINT_BONE_MAP: HumanoidBoneMap = {
   shinR: 'Bip001-R-Calf',
   irisBonePattern: /^Bon_eyeball_[LR]/i,
   irisMeshPattern: /mint_(eyes|gaoguang)/i,
-  eyelidScale: 0.48,
-  eyelidForwardOffset: 0.042,
-  eyelidYaw: 0.18,
-  eyeRange: { x: 0.010, y: 0.007 },
-  headHit: { offsetY: 0.16, radius: 0.30 },
+  eyeRange: { x: 0.012, y: 0.0085 },
+  headHit: { offsetY: 0.22, radius: 0.42 },
 };
 
 const TAIL_BONE_PREFIXES = [
@@ -88,22 +190,148 @@ const DETACHED_PROP_PREFIXES = [
   'mint019_swimsuit_ribbon_skin_LOD0',
 ];
 
-const D2R = Math.PI / 180;
-const TMP_EULER = new THREE.Euler();
+/**
+ * Removes exact/near-exact duplicate coplanar triangles from an indexed BufferGeometry
+ * (common in Unreal Engine GLB exports) so back-to-back or doubled faces never z-fight.
+ */
+function deduplicateCoplanarTriangles(geom: THREE.BufferGeometry): void {
+  const index = geom.getIndex();
+  const pos = geom.getAttribute('position');
+  if (!index || !pos) return;
 
-function swingToWorldDir(
-  scene: THREE.Object3D,
-  bone: THREE.Object3D | null,
-  child: THREE.Object3D | null,
-  tx: number,
-  ty: number,
-  tz: number,
-): void {
-  if (!bone || !child) return;
-  scene.updateMatrixWorld(true);
-  const p0 = bone.getWorldPosition(TMP_V1);
-  const p1 = child.getWorldPosition(TMP_V2);
-  swingBoneWorld(bone, p1.sub(p0), TMP_V3.set(tx, ty, tz));
+  const src = index.array;
+  const nTris = Math.floor(src.length / 3);
+  if (nTris === 0) return;
+
+  const seen = new Set<string>();
+  const kept: number[] = [];
+  kept.length = 0;
+
+  const quant = (vi: number): string =>
+    `${Math.round(pos.getX(vi) * 5000)},${Math.round(pos.getY(vi) * 5000)},${Math.round(pos.getZ(vi) * 5000)}`;
+
+  let dropped = 0;
+  for (let t = 0; t < nTris; t++) {
+    const a = src[t * 3];
+    const b = src[t * 3 + 1];
+    const c = src[t * 3 + 2];
+    const ka = quant(a);
+    const kb = quant(b);
+    const kc = quant(c);
+    // Sort 3 vertex keys so both same-winding and opposite-winding coplanar duplicates are caught
+    let k0 = ka;
+    let k1 = kb;
+    let k2 = kc;
+    if (k0 > k1) {
+      const tmp = k0;
+      k0 = k1;
+      k1 = tmp;
+    }
+    if (k1 > k2) {
+      const tmp = k1;
+      k1 = k2;
+      k2 = tmp;
+    }
+    if (k0 > k1) {
+      const tmp = k0;
+      k0 = k1;
+      k1 = tmp;
+    }
+    const key = `${k0}|${k1}|${k2}`;
+    if (seen.has(key)) {
+      dropped++;
+      continue;
+    }
+    seen.add(key);
+    kept.push(a, b, c);
+  }
+
+  if (dropped > 0) {
+    geom.setIndex(kept);
+  }
+}
+
+/**
+ * Fixes all z-fighting in Mint's Unreal-exported GLB:
+ * 1. Removes the internal `MI_common_face_mask` stencil mesh (185+ duplicate coplanar tris inside head).
+ * 2. Switches closed outward-facing meshes from `DoubleSide` to `FrontSide` so thin double-walled
+ *    swimsuit straps, ruffles, face skin, and eyes never z-fight with their own backfaces.
+ * 3. Adds clean `polygonOffset` + `renderOrder` depth layering for razor-thin facial overlays
+ *    (`face_new` -> `eyes` -> `gaoguang` -> `jiemao`) and layered cloth (`swimsuit_01` -> `02` -> `03`).
+ * 4. Deduplicates exact coplanar duplicate triangles on `swimsuit_01` and `hair_01`.
+ */
+function fixMintZFighting(scene: THREE.Group): void {
+  const masksToRemove: THREE.Object3D[] = [];
+  scene.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    const name = obj.name || '';
+    if (/MI_common_face_mask/i.test(name)) {
+      masksToRemove.push(obj);
+      return;
+    }
+
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    const isHair = /mint_(?:swimsuit_)?hair/i.test(name);
+    const isFace = /mint_face_new/i.test(name);
+    const isEyes = /mint_eyes/i.test(name);
+    const isHighlight = /mint_gaoguang/i.test(name);
+    const isLashes = /mint_jiemao/i.test(name);
+    const isSwimsuit01 = /mint_swimsuit_01/i.test(name);
+    const isSwimsuit02 = /mint_swimsuit_02/i.test(name);
+    const isSwimsuit03 = /mint_swimsuit_03/i.test(name);
+
+    if (isSwimsuit01 || /mint_swimsuit_hair_01/i.test(name)) {
+      deduplicateCoplanarTriangles(obj.geometry);
+    }
+
+    for (const mat of mats) {
+      if (!mat) continue;
+      if (isFace) {
+        mat.side = THREE.FrontSide;
+        obj.renderOrder = 0;
+      } else if (isEyes) {
+        mat.side = THREE.FrontSide;
+        mat.polygonOffset = true;
+        mat.polygonOffsetFactor = -1;
+        mat.polygonOffsetUnits = -1;
+        obj.renderOrder = 1;
+      } else if (isHighlight) {
+        mat.side = THREE.FrontSide;
+        mat.polygonOffset = true;
+        mat.polygonOffsetFactor = -3;
+        mat.polygonOffsetUnits = -3;
+        obj.renderOrder = 2;
+      } else if (isLashes) {
+        // Eyelashes sit <0.5mm off face_new; bias slightly forward so they never flicker into the eyelids
+        mat.polygonOffset = true;
+        mat.polygonOffsetFactor = -2;
+        mat.polygonOffsetUnits = -2;
+        obj.renderOrder = 3;
+      } else if (isSwimsuit01) {
+        mat.side = THREE.FrontSide;
+      } else if (isSwimsuit02) {
+        // Thin straps & shoulder ribbons layered tightly over body skin
+        mat.side = THREE.FrontSide;
+        mat.polygonOffset = true;
+        mat.polygonOffsetFactor = -0.5;
+        mat.polygonOffsetUnits = -1;
+      } else if (isSwimsuit03) {
+        // White ruffles, sleeves & skirt frills layered over swimsuit_01/02
+        mat.side = THREE.FrontSide;
+        mat.polygonOffset = true;
+        mat.polygonOffsetFactor = -1;
+        mat.polygonOffsetUnits = -1;
+      } else if (isHair) {
+        // Hair contains mirrored strand components with mixed winding, so keep DoubleSide
+        mat.side = THREE.DoubleSide;
+      }
+      mat.needsUpdate = true;
+    }
+  });
+
+  for (const obj of masksToRemove) {
+    obj.parent?.remove(obj);
+  }
 }
 
 function drapeChain(
@@ -125,49 +353,188 @@ function drapeChain(
   }
 }
 
-function curlBoneToward(
-  scene: THREE.Object3D,
-  bone: THREE.Object3D | null,
-  child: THREE.Object3D | null,
-  towardDir: THREE.Vector3,
-  blend: number,
-): void {
-  if (!bone || !child) return;
-  scene.updateMatrixWorld(true);
-  const p0 = bone.getWorldPosition(TMP_V1);
-  const p1 = child.getWorldPosition(TMP_V2);
-  const cur = p1.sub(p0);
-  if (cur.lengthSq() < 1e-10) return;
-  cur.normalize();
-  TMP_V3.copy(cur).lerp(towardDir, blend).normalize();
-  swingBoneWorld(bone, cur, TMP_V3);
-}
-
 function parseChainDepth(name: string): number {
   const m = /_0(\d{2})_/.exec(name);
-  return m ? Math.max(0, parseInt(m[1], 10) - 1) : 0;
+  if (m) return Math.max(0, parseInt(m[1], 10) - 1);
+  const m2 = /Bone0(\d{2})/.exec(name);
+  if (m2) return Math.max(0, parseInt(m2[1], 10) - 12);
+  return 0;
+}
+
+function hashPhase(name: string): number {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) {
+    h = (h * 31 + name.charCodeAt(i)) | 0;
+  }
+  return ((h & 0xffff) / 0xffff) * Math.PI * 2;
+}
+
+/**
+ * Builds a character-aligned translation rig for any facial bone so offsets in
+ * (right, up, forward) are guaranteed accurate regardless of parent bone orientation.
+ */
+function makeFaceBone(bone: THREE.Object3D | null, charRoot: THREE.Object3D): FaceBone | null {
+  if (!bone || !bone.parent) return null;
+  charRoot.updateWorldMatrix(true, false);
+  bone.parent.updateWorldMatrix(true, false);
+  const p0 = charRoot.localToWorld(new THREE.Vector3(0, 0, 0));
+  const px = charRoot.localToWorld(new THREE.Vector3(1, 0, 0));
+  const py = charRoot.localToWorld(new THREE.Vector3(0, 1, 0));
+  const pz = charRoot.localToWorld(new THREE.Vector3(0, 0, 1));
+  const l0 = bone.parent.worldToLocal(p0.clone());
+  return {
+    bone,
+    restPos: bone.position.clone(),
+    axisRight: bone.parent.worldToLocal(px.clone()).sub(l0),
+    axisUp: bone.parent.worldToLocal(py.clone()).sub(l0),
+    axisFwd: bone.parent.worldToLocal(pz.clone()).sub(l0),
+  };
+}
+
+function offsetFaceBone(fb: FaceBone | null, right: number, up: number, fwd = 0): void {
+  if (!fb) return;
+  fb.bone.position
+    .copy(fb.restPos)
+    .addScaledVector(fb.axisRight, right)
+    .addScaledVector(fb.axisUp, up)
+    .addScaledVector(fb.axisFwd, fwd);
 }
 
 /**
  * Mint (`biped-catgirl-tail` profile).
  *
- * Uses 3 input nodes:
- * - Her two arms own the inner/comfortable keyboard zone, mouse/tablet/trackpad (screen-left arm), and gamepad.
- * - Her 9-bone cat tail owns outer-left / outer-right keyboard keys and gamepad tail actions.
+ * Uses KuroCat's standard 3 input nodes:
+ * - Her two arms own keyboard keys (`pawLeftTarget` / `pawRightTarget`), mouse/tablet/trackpad (`mouseTarget` on screen-left arm), and gamepad sticks/buttons.
+ * - Her 9-bone cat tail owns tail keys (`tailTarget`, e.g. Enter/Space/right-edge keys) and gamepad tail actions.
+ *
+ * Features a full bone-driven facial rig (16 eyelids, 6 eyebrows, 16+ mouth/lip/cheek/teeth bones),
+ * organic neck/pelvis/leg/finger life, expressive two-segment cat ears + tufts, and character-aligned
+ * secondary spring physics across all hair locks, flowing ribbons, sleeves, chest ruffles, bust,
+ * skirt frills, and waist accessories.
  */
 export class MintModel3D extends HumanoidModel3D {
-  private tailChain: RibbonChain | null = null;
-  private earL: BoneRig | null = null;
-  private earR: BoneRig | null = null;
+  private readonly tailRigs: BoneRig[] = [];
+  private spineUpperRig: BoneRig | null = null;
+  private neckRig: BoneRig | null = null;
+  private pelvisRig: BoneRig | null = null;
+  private footL: BoneRig | null = null;
+  private footR: BoneRig | null = null;
+  private toeL: BoneRig | null = null;
+  private toeR: BoneRig | null = null;
+  private buttL: BoneRig | null = null;
+  private buttR: BoneRig | null = null;
+  private upperLegMuscleL: BoneRig | null = null;
+  private upperLegMuscleR: BoneRig | null = null;
 
-  private readonly hairBones: SecondaryBone[] = [];
-  private readonly skirtBones: SecondaryBone[] = [];
-  private readonly fingerTapL: Array<{ bone: THREE.Object3D; rest: THREE.Quaternion; curlAxis: THREE.Vector3 }> = [];
-  private readonly fingerTapR: Array<{ bone: THREE.Object3D; rest: THREE.Quaternion; curlAxis: THREE.Vector3 }> = [];
+  // Embedded original NTE showcase/dance loop (`char_mint_stand_show_1`, 24.083s seamless 335-bone loop)
+  private nteMixer: THREE.AnimationMixer | null = null;
+  private nteAction: THREE.AnimationAction | null = null;
+  private nteSceneRef: THREE.Group | null = null;
+  private readonly nteTrackNodeNames = new Set<string>();
+  private readonly ntePosTrackNodeNames = new Set<string>();
+  private readonly nteBones: NteAnimBone[] = [];
+  private sceneScaleFactor = 0.029;
+  private nteClipDuration = 24.083;
+  private readonly sStandShow = new Spring1D(0, 3.0, 0.90);
+  private standShowBlend = 0;
+  private isAwakeStandShow = false;
+  private danceStartedThisIdle = false;
+  private danceFinishedThisIdle = false;
+  private danceElapsed = 0;
+  private postDanceBreakTimer = 0;
+  private tailWavePhase = 0;
+  private tailLiftPhase = 0;
+  private peekWavePhase = 0;
 
-  private readonly sHairLagX = new Spring1D(0, 4.2, 0.42);
-  private readonly sHairLagY = new Spring1D(0, 4.8, 0.44);
-  private readonly sSkirtLag = new Spring1D(0, 5.2, 0.40);
+  // True GLB bind poses for real-time anatomical arm/leg twist & elbow/knee corrective bone solvers
+  private readonly bindSnapshots = new Map<THREE.Object3D, { quat: THREE.Quaternion; pos: THREE.Vector3 }>();
+  private armCorrectiveL: ArmCorrectiveRig | null = null;
+  private armCorrectiveR: ArmCorrectiveRig | null = null;
+  private legCorrectiveL: LegCorrectiveRig | null = null;
+  private legCorrectiveR: LegCorrectiveRig | null = null;
+
+  // Cat ears (base + tip) & fluffy ear tufts (base + tip)
+  private earL1: BoneRig | null = null;
+  private earL2: BoneRig | null = null;
+  private earR1: BoneRig | null = null;
+  private earR2: BoneRig | null = null;
+  private earTuftL1: BoneRig | null = null;
+  private earTuftL2: BoneRig | null = null;
+  private earTuftR1: BoneRig | null = null;
+  private earTuftR2: BoneRig | null = null;
+  private nextEarFlickAt = 2.8;
+  private earFlickAt = -100;
+  private earFlickSide: 1 | -1 = 1;
+  private nextDreamTwitchAt = 5.5;
+  private dreamTwitchAt = -100;
+  private dreamTwitchSide: 1 | -1 = 1;
+  private peekWaveAmt = 0;
+
+  // Full 46-bone facial rig (16 eyelids + 4 eye corners + 6 eyebrows + 18 mouth/lip/cheek/teeth/jaw bones)
+  private lidUpL: Array<{ fb: FaceBone; weight: number; archWeight: number; isCrease: boolean }> = [];
+  private lidUpR: Array<{ fb: FaceBone; weight: number; archWeight: number; isCrease: boolean }> = [];
+  private lidLoL: Array<{ fb: FaceBone; weight: number; archWeight: number }> = [];
+  private lidLoR: Array<{ fb: FaceBone; weight: number; archWeight: number }> = [];
+  private eyeCoInL: FaceBone | null = null;
+  private eyeCoOutL: FaceBone | null = null;
+  private eyeCoInR: FaceBone | null = null;
+  private eyeCoOutR: FaceBone | null = null;
+  private eyeAperture = 0.062;
+  private lipGap = 0.0053;
+
+  private browL: Array<FaceBone | null> = [null, null, null];
+  private browR: Array<FaceBone | null> = [null, null, null];
+
+  private mouthMaster: FaceBone | null = null;
+  private colipL: FaceBone | null = null;
+  private colipR: FaceBone | null = null;
+  private zuibaL: FaceBone | null = null;
+  private zuibaR: FaceBone | null = null;
+  private cheekL: FaceBone | null = null;
+  private cheekR: FaceBone | null = null;
+  private uplipM: FaceBone | null = null;
+  private uplip01L: FaceBone | null = null;
+  private uplip01R: FaceBone | null = null;
+  private uplip02L: FaceBone | null = null;
+  private uplip02R: FaceBone | null = null;
+  private lolipM: FaceBone | null = null;
+  private lolip01L: FaceBone | null = null;
+  private lolip01R: FaceBone | null = null;
+  private lolip02L: FaceBone | null = null;
+  private lolip02R: FaceBone | null = null;
+  private yachiUp: FaceBone | null = null;
+  private yachiLo: FaceBone | null = null;
+
+  // World-space SpringBone solver for hair locks, flowing ribbons, sleeves, chest ruffles, skirt & waist accessories
+  private readonly springSolver = new SpringBoneSolver();
+  private deskBoxCollider: SpringBoxCollider | null = null;
+  private readonly breastRigs: Array<SecondaryRig> = [];
+  private readonly fingerJointsL: FingerJoint[] = [];
+  private readonly fingerJointsR: FingerJoint[] = [];
+
+  // Secondary physics springs (NTE-authentic damped chest motion + responsive tail wave + ears/face)
+  private readonly sBreastYL = new Spring1D(0, 4.8, 0.36);
+  private readonly sBreastYR = new Spring1D(0, 4.6, 0.37);
+  private readonly sBreastXL = new Spring1D(0, 4.0, 0.38);
+  private readonly sBreastXR = new Spring1D(0, 3.9, 0.39);
+  private readonly sTailWag = new Spring1D(0, 8.5, 0.42);
+  private readonly sTailLift = new Spring1D(0, 7.5, 0.46);
+  private readonly sTailStrike = new Spring1D(0, 7.2, 0.86);
+  private readonly sTailPress = new Spring1D(0, 18.0, 0.68);
+  private readonly tailTipSpring = new Spring3D(new THREE.Vector3(), 11.5, 0.82);
+  private tailTipInitialized = false;
+  private readonly tailSegLens: number[] = [];
+  private tailTotalLen = 0;
+  private readonly sEarLag = new Spring1D(0, 7.5, 0.34);
+  private readonly sMouthOpen = new Spring1D(0, 10.5, 0.72);
+  private readonly sSmile = new Spring1D(0.22, 7.5, 0.78);
+  private readonly sBrowFrown = new Spring1D(0, 8.0, 0.75);
+  private readonly sBrowRaise = new Spring1D(0, 8.0, 0.75);
+
+  private prevKeyPressL = false;
+  private prevKeyPressR = false;
+  private prevBodyVelX = 0;
+  private prevHeadYawVel = 0;
 
   private readonly armSlot: { L: KeySlot; R: KeySlot } = {
     L: { keyId: null, down: false, lastActive: -100 },
@@ -178,34 +545,239 @@ export class MintModel3D extends HumanoidModel3D {
 
   private readonly tmpTargetL = new THREE.Vector3();
   private readonly tmpTargetR = new THREE.Vector3();
-  private readonly tmpMouseTarget = new THREE.Vector3();
   private readonly tmpTailTarget = new THREE.Vector3();
+  private readonly tmpMouseTarget = new THREE.Vector3();
   private readonly tmpRestF = new THREE.Vector3();
   private readonly tmpRestJ = new THREE.Vector3();
-  private readonly tailGoalTmp = new THREE.Vector3();
 
   private readonly gpL = new THREE.Vector3();
   private readonly gpR = new THREE.Vector3();
   private readonly gpTail = new THREE.Vector3();
+  private readonly tmpPoleL = new THREE.Vector3();
+  private readonly tmpPoleR = new THREE.Vector3();
+  private chestColliderBone: THREE.Object3D | null = null;
+  private readonly tmpBustL = new THREE.Vector3();
+  private readonly tmpBustR = new THREE.Vector3();
+  private readonly tmpChestCenter = new THREE.Vector3();
+  private readonly tmpForeA = new THREE.Vector3();
+  private readonly tmpForeB = new THREE.Vector3();
+  private readonly tmpSeg = new THREE.Vector3();
+  private readonly tmpDiff = new THREE.Vector3();
 
   constructor(...args: ConstructorParameters<typeof HumanoidModel3D>) {
     super(...args);
     if (!this.config.baseOffset) {
-      // Desk-ready height & depth: shoulders sit right above the keyboard so elbows bend naturally (~90-115°)
-      this.basePos.set(0.20, -1.42, 0.54);
+      // Seated desk-ready height & depth behind the keyboard (back edge z ≈ 0.59) with zero clipping and natural elbow bend
+      this.basePos.set(0.24, -2.38, 0.28);
       this.root.position.copy(this.basePos);
     }
-    this.maxShiftX = 1.15;
-    this.elbowOutBias = 0.22;
-    this.useHandBackOrientation = false;
-    this.pressDropY = 0.04;
+    this.maxShiftX = 0.54;
+    this.idleRootTiltScale = 0.08;
+    // Preserve Mint's realistic NTE anime head/body proportions instead of rubbery whole-body cartoon squash
+    this.rootSquashScale = 0.22;
+    this.idleRootMotionScale = 0.45;
+    // Mint-tuned side peek framing (cute ~39° lean instead of lying horizontal) & desk-safe cat-nap settle
+    this.peekTiltRad = 0.68;
+    this.peekHeadInward = 0.24;
+    this.peekHeadOffsetY = 0.06;
+    // Keep Mint's hips/skirt cleanly behind the keyboard while hinging her torso forward so her cheek rests ON her folded arms
+    this.sleepRootDropY = 0.115;
+    this.sleepRootFwdZ = -0.06;
+    this.sleepTargetLean = 0.47;
+    this.sleepSpineLeanScale = 0.88;
+    // Keep elbows cleanly outside the torso (never tucking into belly) while bending naturally down & slightly back
+    this.elbowOutBias = 0.68;
+    this.elbowDownBias = 0.78;
+    this.elbowBackBias = 0.38;
+    this.crossArmSpread = 0.092;
+    this.relaxUnusedArm = true;
+    this.useHandBackOrientation = true;
+    this.pressDropY = 0.022;
+    this.pressWristPitch = 0.05;
   }
 
   protected override getBoneMap(): HumanoidBoneMap {
     return MINT_BONE_MAP;
   }
 
-  protected override onPreSetupScene(scene: THREE.Group): void {
+  /**
+   * Override HumanoidModel3D's eyelid setup: Mint has 16 real weight-painted eyelid bones
+   * (controlling both eye-socket skin and 3D eyelashes), so we bind those directly instead
+   * of synthesizing morph targets or attaching fake eyelid planes.
+   */
+  protected override setupIrisAndEyelids(
+    scene: THREE.Group,
+    _headRaw: THREE.Object3D | null,
+    _eyeLRaw: THREE.Object3D | null,
+    _eyeRRaw: THREE.Object3D | null,
+    map: HumanoidBoneMap = MINT_BONE_MAP,
+  ): void {
+    scene.traverse((obj) => {
+      const sm = obj as THREE.SkinnedMesh;
+      if (!sm.isSkinnedMesh) return;
+      if (map.irisMeshPattern && map.irisMeshPattern.test(sm.name)) {
+        this.irisMeshes.push(sm);
+      }
+    });
+
+    const addUpLid = (
+      arr: Array<{ fb: FaceBone; weight: number; archWeight: number; isCrease: boolean }>,
+      prefix: string,
+      weight: number,
+      archWeight: number,
+      isCrease = false,
+    ): void => {
+      const fb = makeFaceBone(findBoneByPrefix(scene, prefix), this.root);
+      if (fb) arr.push({ fb, weight, archWeight, isCrease });
+    };
+    const addLoLid = (
+      arr: Array<{ fb: FaceBone; weight: number; archWeight: number }>,
+      prefix: string,
+      weight: number,
+      archWeight: number,
+    ): void => {
+      const fb = makeFaceBone(findBoneByPrefix(scene, prefix), this.root);
+      if (fb) arr.push({ fb, weight, archWeight });
+    };
+
+    // Upper eyelid lash bones (up = center, 02 = inner, 03 = outer) vs upper eyelid crease/fold bones (04, 05 sit higher)
+    addUpLid(this.lidUpL, 'BON_eyelid_up_L', 1.0, 1.0, false);
+    addUpLid(this.lidUpL, 'BON_eyelid02_up_L', 0.82, 0.55, false);
+    addUpLid(this.lidUpL, 'BON_eyelid03_up_L', 0.84, 0.55, false);
+    addUpLid(this.lidUpL, 'BON_eyelid04_up_L', 0.30, 0.20, true);
+    addUpLid(this.lidUpL, 'BON_eyelid05_up_L', 0.28, 0.18, true);
+
+    addUpLid(this.lidUpR, 'BON_eyelid_up_R', 1.0, 1.0, false);
+    addUpLid(this.lidUpR, 'BON_eyelid02_up_R', 0.82, 0.55, false);
+    addUpLid(this.lidUpR, 'BON_eyelid03_up_R', 0.84, 0.55, false);
+    addUpLid(this.lidUpR, 'BON_eyelid04_up_R', 0.30, 0.20, true);
+    addUpLid(this.lidUpR, 'BON_eyelid05_up_R', 0.28, 0.18, true);
+
+    // Inner & outer eye corner bones so eyelids close & smile cleanly with zero corner pinching
+    this.eyeCoInL = makeFaceBone(findBoneByPrefix(scene, 'BON_eyeCo_in_L'), this.root);
+    this.eyeCoOutL = makeFaceBone(findBoneByPrefix(scene, 'BON_eyeCo_out_L'), this.root);
+    this.eyeCoInR = makeFaceBone(findBoneByPrefix(scene, 'BON_eyeCo_in_R'), this.root);
+    this.eyeCoOutR = makeFaceBone(findBoneByPrefix(scene, 'BON_eyeCo_out_R'), this.root);
+
+    // Lower eyelid bones
+    addLoLid(this.lidLoL, 'BON_eyelid_lo_L', 1.0, 1.0);
+    addLoLid(this.lidLoL, 'BON_eyelid02_lo_L', 0.72, 0.50);
+    addLoLid(this.lidLoL, 'BON_eyelid03_lo_L', 0.70, 0.45);
+
+    addLoLid(this.lidLoR, 'BON_eyelid_lo_R', 1.0, 1.0);
+    addLoLid(this.lidLoR, 'BON_eyelid02_lo_R', 0.72, 0.50);
+    addLoLid(this.lidLoR, 'BON_eyelid03_lo_R', 0.70, 0.45);
+
+    // Measure actual world-space vertical eye aperture & lip gap so facial animations never overshoot or clip
+    const upBone = findBoneByPrefix(scene, 'BON_eyelid_up_L');
+    const loBone = findBoneByPrefix(scene, 'BON_eyelid_lo_L');
+    const upLipRaw = findBoneByPrefix(scene, 'Bon_uplip_M');
+    const loLipRaw = findBoneByPrefix(scene, 'Bon_Lolip_M');
+    this.root.updateMatrixWorld(true);
+    if (upBone && loBone) {
+      const uW = upBone.getWorldPosition(TMP_V1);
+      const lW = loBone.getWorldPosition(TMP_V2);
+      const dy = Math.abs(uW.y - lW.y);
+      if (dy > 0.005) {
+        this.eyeAperture = dy;
+      }
+    }
+    if (upLipRaw && loLipRaw) {
+      const uW = upLipRaw.getWorldPosition(TMP_V1);
+      const lW = loLipRaw.getWorldPosition(TMP_V2);
+      const dy = Math.abs(uW.y - lW.y);
+      if (dy > 0.0015) {
+        this.lipGap = dy;
+      }
+    }
+
+    // Eyebrows (01 = inner, 02 = mid, 03 = outer)
+    this.browL = [
+      makeFaceBone(findBoneByPrefix(scene, 'Bon_eyebrow01_L'), this.root),
+      makeFaceBone(findBoneByPrefix(scene, 'Bon_eyebrow02_L'), this.root),
+      makeFaceBone(findBoneByPrefix(scene, 'Bon_eyebrow03_L'), this.root),
+    ];
+    this.browR = [
+      makeFaceBone(findBoneByPrefix(scene, 'Bon_eyebrow01_R'), this.root),
+      makeFaceBone(findBoneByPrefix(scene, 'Bon_eyebrow02_R'), this.root),
+      makeFaceBone(findBoneByPrefix(scene, 'Bon_eyebrow03_R'), this.root),
+    ];
+
+    // Mouth master, lips, cheeks & upper/lower teeth
+    this.mouthMaster = makeFaceBone(findBoneByPrefix(scene, 'mouth'), this.root);
+    this.colipL = makeFaceBone(findBoneByPrefix(scene, 'Bon_colip_L'), this.root);
+    this.colipR = makeFaceBone(findBoneByPrefix(scene, 'Bon_colip_R'), this.root);
+    this.zuibaL = makeFaceBone(findBoneByPrefix(scene, 'Bon_zuiba_L'), this.root);
+    this.zuibaR = makeFaceBone(findBoneByPrefix(scene, 'Bon_zuiba_R'), this.root);
+    this.cheekL = makeFaceBone(findBoneByPrefix(scene, 'Bon_lianjia_L'), this.root);
+    this.cheekR = makeFaceBone(findBoneByPrefix(scene, 'Bon_lianjia_R'), this.root);
+    this.uplipM = makeFaceBone(upLipRaw, this.root);
+    this.uplip01L = makeFaceBone(findBoneByPrefix(scene, 'Bon_uplip01_L'), this.root);
+    this.uplip01R = makeFaceBone(findBoneByPrefix(scene, 'Bon_uplip01_R'), this.root);
+    this.uplip02L = makeFaceBone(findBoneByPrefix(scene, 'Bon_uplip02_L'), this.root);
+    this.uplip02R = makeFaceBone(findBoneByPrefix(scene, 'Bon_uplip02_R'), this.root);
+    this.lolipM = makeFaceBone(loLipRaw, this.root);
+    this.lolip01L = makeFaceBone(findBoneByPrefix(scene, 'Bon_Lolip01_L'), this.root);
+    this.lolip01R = makeFaceBone(findBoneByPrefix(scene, 'Bon_Lolip01_R'), this.root);
+    this.lolip02L = makeFaceBone(findBoneByPrefix(scene, 'Bon_Lolip02_L'), this.root);
+    this.lolip02R = makeFaceBone(findBoneByPrefix(scene, 'Bon_Lolip02_R'), this.root);
+    this.yachiUp = makeFaceBone(findBoneByPrefix(scene, 'Bon_yachi_up'), this.root);
+    this.yachiLo = makeFaceBone(findBoneByPrefix(scene, 'Bon_yachi_lo'), this.root);
+  }
+
+  protected override applyEyelidState(
+    closeAmt: number,
+    happyAmt: number,
+    forceSleepStyle: boolean,
+    crossAmt = 0,
+  ): void {
+    const close = clamp(closeAmt, 0, 1);
+    const happy = forceSleepStyle ? 0 : clamp(happyAmt, 0, 1);
+    const glare = clamp(Math.max(crossAmt, this.sBrowFrown.x * 0.9), 0, 1) * (1 - close * 0.7);
+    const ap = this.eyeAperture;
+
+    // Anatomically calibrated closure (sums cleanly to 1.00 * ap with zero overlap/interpenetration):
+    // - Blink/sleep: upper lid descends 84% of aperture while lower lid rises 16%.
+    // - Happy (^ ^): upper lid lowers 42%, lower lid rises 54%, with center arched upward and eye corners softly lifted.
+    // - Angry glare: upper lid lowers ~26% & lower lid rises ~10% for an unmistakable sharp anime scowl.
+    // Keep a gentle forward clearance (+Z) so closed 3D eyelashes & eyelids stay cleanly in front of eyeball/face skin (zero z-fighting).
+    const upDropBase = mix(ap * 0.84, ap * 0.42, happy) * close + ap * 0.26 * glare;
+    const loRiseBase = mix(ap * 0.16, ap * 0.54, happy) * close + ap * 0.10 * glare;
+    const fwdClearance = ap * 0.07 * Math.max(close, glare * 0.45);
+
+    for (const group of [this.lidUpL, this.lidUpR]) {
+      for (const item of group) {
+        const happyArchLift = happy * close * ap * 0.10 * item.archWeight;
+        const dy = -upDropBase * item.weight + happyArchLift;
+        const dz = (item.isCrease ? fwdClearance * 0.25 : fwdClearance) * item.weight;
+        offsetFaceBone(item.fb, 0, dy, dz);
+      }
+    }
+    for (const group of [this.lidLoL, this.lidLoR]) {
+      for (const item of group) {
+        const happyArchLift = happy * close * ap * 0.09 * item.archWeight;
+        const dy = loRiseBase * item.weight + happyArchLift;
+        offsetFaceBone(item.fb, 0, dy, fwdClearance * 0.55 * item.weight);
+      }
+    }
+
+    // Soften inner & outer eye corners with blink/smile so lashes curve smoothly without corner pinching
+    const cornerInY = mix(-ap * 0.04, ap * 0.06, happy) * close;
+    const cornerOutY = mix(-ap * 0.07, ap * 0.11, happy) * close;
+    const cornerFwd = ap * 0.025 * close;
+    const cornerSmileIn = happy * close * ap * 0.03;
+    offsetFaceBone(this.eyeCoInL, 0, cornerInY, cornerFwd);
+    offsetFaceBone(this.eyeCoInR, 0, cornerInY, cornerFwd);
+    offsetFaceBone(this.eyeCoOutL, -cornerSmileIn, cornerOutY, cornerFwd);
+    offsetFaceBone(this.eyeCoOutR, cornerSmileIn, cornerOutY, cornerFwd);
+
+    const hideIris = close > 0.86;
+    for (const m of this.irisMeshes) {
+      m.visible = !hideIris;
+    }
+  }
+
+  protected override onPreSetupScene(scene: THREE.Group, animations: THREE.AnimationClip[] = []): void {
     // Remove detached accessory sub-skeletons/meshes placed off to the side in the GLB
     const toRemove: THREE.Object3D[] = [];
     scene.traverse((obj) => {
@@ -217,134 +789,70 @@ export class MintModel3D extends HumanoidModel3D {
       obj.parent?.remove(obj);
     }
 
-    // Normalize Mint's GLB rest pose (exported mid-animation in an asymmetrical
-    // one-legged, 22.8°-twisted, tilted-head, raised-arm idol pose) to a clean upright stance
-    // BEFORE BaseModel3D grounds/centers the model and HumanoidModel3D captures restQuats.
-    const bipRoot = findBoneByPrefix(scene, 'Bip001');
-    if (bipRoot) bipRoot.quaternion.setFromEuler(TMP_EULER.set(-90 * D2R, 0, 0, 'XYZ'));
+    // Eliminate z-fighting on facial overlays, closed swimsuit shells, and duplicate coplanar tris
+    fixMintZFighting(scene);
 
-    for (const prefix of ['Bip001-Spine', 'Bip001-Spine1', 'Bip001-Spine2', 'Bip001-Neck', 'Bip001-Head']) {
-      const b = findBoneByPrefix(scene, prefix);
-      if (b) b.quaternion.identity();
-    }
-
-    const thighL = findBoneByPrefix(scene, 'Bip001-L-Thigh');
-    const thighR = findBoneByPrefix(scene, 'Bip001-R-Thigh');
-    const calfL = findBoneByPrefix(scene, 'Bip001-L-Calf');
-    const calfR = findBoneByPrefix(scene, 'Bip001-R-Calf');
-    const footL = findBoneByPrefix(scene, 'Bip001-L-Foot');
-    const footR = findBoneByPrefix(scene, 'Bip001-R-Foot');
-    if (thighL) thighL.quaternion.setFromEuler(TMP_EULER.set(180 * D2R, 3 * D2R, 4 * D2R, 'XYZ'));
-    if (thighR) thighR.quaternion.setFromEuler(TMP_EULER.set(180 * D2R, -3 * D2R, 4 * D2R, 'XYZ'));
-    if (calfL) calfL.quaternion.setFromEuler(TMP_EULER.set(0, 0, -6 * D2R, 'XYZ'));
-    if (calfR) calfR.quaternion.setFromEuler(TMP_EULER.set(0, 0, -6 * D2R, 'XYZ'));
-    if (footL) footL.quaternion.setFromEuler(TMP_EULER.set(0, 0, 2 * D2R, 'XYZ'));
-    if (footR) footR.quaternion.setFromEuler(TMP_EULER.set(0, 0, 2 * D2R, 'XYZ'));
-
-    const clavL = findBoneByPrefix(scene, 'Bip001-L-Clavicle');
-    const clavR = findBoneByPrefix(scene, 'Bip001-R-Clavicle');
-    if (clavL) clavL.quaternion.setFromEuler(TMP_EULER.set(-90 * D2R, 0, -170 * D2R, 'XYZ'));
-    if (clavR) clavR.quaternion.setFromEuler(TMP_EULER.set(90 * D2R, 0, -170 * D2R, 'XYZ'));
-
-    const upL = findBoneByPrefix(scene, 'Bip001-L-UpperArm');
-    const foL = findBoneByPrefix(scene, 'Bip001-L-Forearm');
-    const haL = findBoneByPrefix(scene, 'Bip001-L-Hand');
-    const f2L = findBoneByPrefix(scene, 'Bip001-L-Finger2');
-    const upR = findBoneByPrefix(scene, 'Bip001-R-UpperArm');
-    const foR = findBoneByPrefix(scene, 'Bip001-R-Forearm');
-    const haR = findBoneByPrefix(scene, 'Bip001-R-Hand');
-    const f2R = findBoneByPrefix(scene, 'Bip001-R-Finger2');
-
-    // Relaxed, natural anime resting pose: arms softly down with gentle forward elbow bend & inward-angled hands
-    swingToWorldDir(scene, upL, foL, 0.14, -0.98, 0.12);
-    swingToWorldDir(scene, foL, haL, -0.06, -0.82, 0.56);
-    swingToWorldDir(scene, haL, f2L, -0.10, -0.80, 0.58);
-
-    swingToWorldDir(scene, upR, foR, -0.14, -0.98, 0.12);
-    swingToWorldDir(scene, foR, haR, 0.06, -0.82, 0.56);
-    swingToWorldDir(scene, haR, f2R, 0.10, -0.80, 0.58);
-
-    // Gracefully adduct splayed fingers and curl them inward toward the palm (guaranteed inward on both L & R)
-    for (const side of ['L', 'R'] as const) {
-      const sgn = side === 'L' ? 1 : -1;
-      const palmInward = new THREE.Vector3(-sgn * 0.72, -0.62, -0.30).normalize();
-      const midF = findBoneByPrefix(scene, `Bip001-${side}-Finger2`);
-      const midF1 = findBoneByPrefix(scene, `Bip001-${side}-Finger21`);
-      scene.updateMatrixWorld(true);
-      const midDir =
-        midF && midF1
-          ? midF1.getWorldPosition(new THREE.Vector3()).sub(midF.getWorldPosition(new THREE.Vector3())).normalize()
-          : new THREE.Vector3(-sgn * 0.10, -0.80, 0.58).normalize();
-
-      for (const idx of [1, 2, 3, 4]) {
-        const b0 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}`);
-        const b1 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}1`);
-        const b2 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}2`);
-        const bEnd = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}2_end`);
-        // Pull splayed outer fingers neatly inward toward middle finger direction
-        if (idx !== 2 && b0 && b1) {
-          curlBoneToward(scene, b0, b1, midDir, 0.72);
-        }
-        // Soft, graceful anime finger curl toward palm
-        curlBoneToward(scene, b0, b1, palmInward, 0.34 + idx * 0.03);
-        curlBoneToward(scene, b1, b2, palmInward, 0.52 + idx * 0.04);
-        curlBoneToward(scene, b2, bEnd, palmInward, 0.44 + idx * 0.03);
-      }
-      const thumb0 = findBoneByPrefix(scene, `Bip001-${side}-Finger0`);
-      const thumb1 = findBoneByPrefix(scene, `Bip001-${side}-Finger01`);
-      const thumb2 = findBoneByPrefix(scene, `Bip001-${side}-Finger02`);
-      const thumbEnd = findBoneByPrefix(scene, `Bip001-${side}-Finger02_end`);
-      curlBoneToward(scene, thumb0, thumb1, midDir, 0.35);
-      curlBoneToward(scene, thumb1, thumb2, palmInward, 0.28);
-      curlBoneToward(scene, thumb2, thumbEnd, palmInward, 0.32);
-    }
-
-    // Drape wind-blown long hair chains & spiky back tie ribbons gracefully downward
-    const chains = new Map<string, Array<{ idx: number; bone: THREE.Object3D }>>();
+    // Snapshot every bone's TRUE GLB bind pose BEFORE evaluating frame 0 of `char_mint_stand_show_1`.
+    // NTE's arm/leg twist and elbow/knee corrective equations are defined relative to this bind pose.
+    this.bindSnapshots.clear();
     scene.traverse((obj) => {
-      const m = /^(Bn_[lrm]_(?:hair[A-Z]*|tie[A-Z]*))_0(\d{2})_/i.exec(obj.name);
-      if (!m) return;
-      const key = m[1];
-      const idx = parseInt(m[2], 10);
-      let list = chains.get(key);
-      if (!list) {
-        list = [];
-        chains.set(key, list);
-      }
-      list.push({ idx, bone: obj });
+      this.bindSnapshots.set(obj, {
+        quat: obj.quaternion.clone(),
+        pos: obj.position.clone(),
+      });
     });
 
-    const targetDir = new THREE.Vector3();
-    for (const [key, list] of chains.entries()) {
-      list.sort((a, b) => a.idx - b.idx);
-      const bones = list.map((e) => e.bone);
-      if (bones.length < 2) continue;
-      const side = key.includes('_l_') ? 1 : key.includes('_r_') ? -1 : 0;
-      const isBackLongHair = /hair(BA|BB|BC|BD|BG|BH)$/i.test(key) || /^Bn_m_hair$/i.test(key);
-      const isTie = /_tie/i.test(key);
-      if (isBackLongHair) {
-        drapeChain(scene, bones, (depth) => {
-          return targetDir.set(side * (0.14 + depth * 0.015), -0.95, -0.24 - depth * 0.015).normalize();
-        });
-      } else if (isTie) {
-        drapeChain(scene, bones, () => {
-          return targetDir.set(side * 0.08, -0.96, -0.26).normalize();
-        });
-      } else {
-        // Front/side hair locks: only tame strands sticking sharply sideways
-        drapeChain(scene, bones, (_depth, cur) => {
-          if (Math.abs(cur.x) > 0.42 || cur.y > 0.1) {
-            return targetDir.set(side * 0.14, -0.97, 0.06).normalize();
-          }
-          return null;
-        });
+    // Mount Mint's authentic 24.083s NTE dance/showcase animation (`char_mint_stand_show_1`, 0.00° loop seam)
+    // with static face tracks stripped so our live 46-bone facial rig drives eyes, blinking & expressions cleanly.
+    this.nteTrackNodeNames.clear();
+    this.ntePosTrackNodeNames.clear();
+    if (animations.length > 0) {
+      const srcClip = animations[0];
+      const filteredTracks: THREE.KeyframeTrack[] = [];
+      for (const track of srcClip.tracks) {
+        const dotIdx = track.name.lastIndexOf('.');
+        const nodeName = dotIdx >= 0 ? track.name.slice(0, dotIdx) : track.name;
+        const prop = dotIdx >= 0 ? track.name.slice(dotIdx + 1) : '';
+        if (FACE_TRACK_RE.test(nodeName)) continue;
+        filteredTracks.push(track);
+        this.nteTrackNodeNames.add(nodeName);
+        if (prop === 'position') {
+          this.ntePosTrackNodeNames.add(nodeName);
+        }
       }
+      const nteClip = new THREE.AnimationClip(srcClip.name, srcClip.duration, filteredTracks);
+      this.nteClipDuration = Math.max(1, nteClip.duration || 24.083);
+      this.nteSceneRef = scene;
+      this.nteMixer = new THREE.AnimationMixer(scene);
+      this.nteAction = this.nteMixer.clipAction(nteClip);
+      this.nteAction.setLoop(THREE.LoopRepeat, Infinity);
+      this.nteAction.play();
+      this.nteMixer.setTime(0.01);
+    }
+
+    // Shape the 9-bone cat tail into a clearly visible, kink-free sweeping S-curve rising beside her screen-right hip (+X)
+    // for interactive rest pose (and smooth non-teleporting tail keystrokes).
+    const tailBones: THREE.Object3D[] = [];
+    for (const prefix of TAIL_BONE_PREFIXES) {
+      const b = findBoneByPrefix(scene, prefix);
+      if (b) tailBones.push(b);
+    }
+    if (tailBones.length >= 2) {
+      const tailDir = new THREE.Vector3();
+      drapeChain(scene, tailBones, (idx) => {
+        const t = idx / Math.max(1, tailBones.length - 2);
+        const dx = mix(0.68, 0.34, t) + Math.sin(t * Math.PI) * 0.24;
+        const dy = mix(-0.18, 0.90, t * t * (3 - 2 * t));
+        const dz = mix(-0.70, 0.06, t);
+        return tailDir.set(dx, dy, dz).normalize();
+      });
     }
 
     scene.updateMatrixWorld(true);
   }
 
   protected override onPostNormalizeScene(scene: THREE.Group): void {
+    this.sceneScaleFactor = Math.max(1e-4, scene.scale.y);
     // Center X and Z on Mint's pelvis instead of hair/tail bounding box so she stands right behind the keyboard
     const pelvis = findBoneByPrefix(scene, 'Bip001-Pelvis');
     if (pelvis) {
@@ -357,69 +865,611 @@ export class MintModel3D extends HumanoidModel3D {
   }
 
   protected override onSetupAppendages(scene: THREE.Group): void {
-    // Snappier wrist/press springs for fluid, responsive anime-hand typing
-    if (this.armL) {
-      this.armL.wrist.hz = 13.5;
-      this.armL.wrist.damping = 0.80;
-      this.armL.press.hz = 22;
-      this.armL.press.damping = 0.68;
-    }
-    if (this.armR) {
-      this.armR.wrist.hz = 13.5;
-      this.armR.wrist.damping = 0.80;
-      this.armR.press.hz = 22;
-      this.armR.press.damping = 0.68;
-    }
-
-    this.tailChain = buildRibbonChain(
-      scene,
-      TAIL_BONE_PREFIXES,
-      null,
-      1,
-      new THREE.Vector3(0, 0.08, 0),
-    );
-    this.earL = makeBoneRig(findBoneByPrefix(scene, 'Bn_l_ear_001'), this.root);
-    this.earR = makeBoneRig(findBoneByPrefix(scene, 'Bn_r_ear_001'), this.root);
-
-    // Collect finger bones with their exact local curl axis (perpendicular to finger & palm normal)
-    for (const [side, out] of [
-      ['L', this.fingerTapL],
-      ['R', this.fingerTapR],
+    // Capture Mint's exact bone-local finger axis and back-of-hand normal so IK aligns palms flat
+    // instead of assuming Blender Rigify's +Y finger axis!
+    for (const [arm, side] of [
+      [this.armL, 'L'],
+      [this.armR, 'R'],
     ] as const) {
-      const sgn = side === 'L' ? 1 : -1;
-      const palmInward = new THREE.Vector3(-sgn * 0.72, -0.62, -0.30).normalize();
-      for (const idx of [1, 2, 3]) {
+      if (!arm) continue;
+      arm.wrist.hz = 13.5;
+      arm.wrist.damping = 0.80;
+      arm.press.hz = 22;
+      arm.press.damping = 0.68;
+      // Allow near-full arm extension so right hand lands flush on the mouse across 65%, 98%, and 108% layouts
+      arm.maxReachFrac = 0.985;
+
+      const fIdx = findBoneByPrefix(scene, `Bip001-${side}-Finger1`);
+      const fMid = findBoneByPrefix(scene, `Bip001-${side}-Finger2`);
+      const fPnk = findBoneByPrefix(scene, `Bip001-${side}-Finger4`);
+      if (fMid) {
+        this.root.updateMatrixWorld(true);
+        const pH = arm.hand.getWorldPosition(TMP_V1);
+        const pM = fMid.getWorldPosition(TMP_V2);
+        const worldFinger = pM.sub(pH).normalize();
+        const worldBack = new THREE.Vector3(0, 1, 0);
+        if (fIdx && fPnk) {
+          const pI = fIdx.getWorldPosition(TMP_V3);
+          const pP = fPnk.getWorldPosition(TMP_V4);
+          const across = pP.sub(pI).normalize();
+          // Exact anatomical right-hand rule (+Z fingers, +Y back-of-hand):
+          // Left hand (pinky=+X): finger x across = +Y (back); Right hand (pinky=-X): across x finger = +Y (back)
+          if (side === 'L') {
+            worldBack.crossVectors(worldFinger, across);
+          } else {
+            worldBack.crossVectors(across, worldFinger);
+          }
+          if (worldBack.lengthSq() > 1e-6) worldBack.normalize();
+        }
+        const invHandQ = arm.hand.getWorldQuaternion(TMP_Q1).invert();
+        arm.handFingerLocal = worldFinger.clone().applyQuaternion(invHandQ).normalize();
+        arm.handBackLocal = worldBack.clone().applyQuaternion(invHandQ).normalize();
+      }
+    }
+
+    this.spineUpperRig = makeBoneRig(findBoneByPrefix(scene, 'Bip001-Spine2'), this.root);
+    this.neckRig = makeBoneRig(findBoneByPrefix(scene, 'Bip001-Neck'), this.root);
+    this.pelvisRig = makeBoneRig(findBoneByPrefix(scene, 'Bip001-Pelvis'), this.root);
+    this.footL = makeBoneRig(findBoneByPrefix(scene, 'Bip001-L-Foot'), this.root);
+    this.footR = makeBoneRig(findBoneByPrefix(scene, 'Bip001-R-Foot'), this.root);
+    this.toeL = makeBoneRig(findBoneByPrefix(scene, 'Bip001-L-Toe0'), this.root);
+    this.toeR = makeBoneRig(findBoneByPrefix(scene, 'Bip001-R-Toe0'), this.root);
+    this.buttL = makeBoneRig(findBoneByPrefix(scene, 'Bn_l_butt_001'), this.root);
+    this.buttR = makeBoneRig(findBoneByPrefix(scene, 'Bn_r_butt_001'), this.root);
+    this.upperLegMuscleL = makeBoneRig(findBoneByPrefix(scene, 'Bn_l_upperLegMuscleA_001'), this.root);
+    this.upperLegMuscleR = makeBoneRig(findBoneByPrefix(scene, 'Bn_r_upperLegMuscleA_001'), this.root);
+
+    // Bind ALL ~300 NTE clip-animated bones (with draped visible tail rest pose preserved for interactive mode!)
+    this.nteBones.length = 0;
+    const bipRootBone = findBoneByPrefix(scene, 'Bip001');
+    const tailBoneSet = new Set<THREE.Object3D>();
+    for (const prefix of TAIL_BONE_PREFIXES) {
+      const tb = findBoneByPrefix(scene, prefix);
+      if (tb) tailBoneSet.add(tb);
+    }
+    scene.traverse((obj) => {
+      if (!this.nteTrackNodeNames.has(obj.name)) return;
+      this.nteBones.push({
+        bone: obj,
+        restQuat: obj.quaternion.clone(),
+        restPos: obj.position.clone(),
+        nteQuat: obj.quaternion.clone(),
+        ntePos: obj.position.clone(),
+        hasPosTrack: this.ntePosTrackNodeNames.has(obj.name),
+        isRootBip: obj === bipRootBone,
+        isTail: tailBoneSet.has(obj),
+      });
+    });
+
+    // Bind anatomical arm/leg twist & elbow/knee corrective bone chains using true GLB bind poses
+    this.setupCorrectiveRigs(scene);
+
+    this.tailRigs.length = 0;
+    this.tailSegLens.length = 0;
+    this.tailTotalLen = 0;
+    for (const prefix of TAIL_BONE_PREFIXES) {
+      const rig = makeBoneRig(findBoneByPrefix(scene, prefix), this.root);
+      if (rig) this.tailRigs.push(rig);
+    }
+    if (this.tailRigs.length >= 2) {
+      this.root.updateMatrixWorld(true);
+      for (let i = 0; i < this.tailRigs.length - 1; i++) {
+        const len = this.tailRigs[i].bone
+          .getWorldPosition(TMP_V1)
+          .distanceTo(this.tailRigs[i + 1].bone.getWorldPosition(TMP_V2));
+        this.tailSegLens.push(len);
+        this.tailTotalLen += len;
+      }
+    }
+
+    // Two-segment cat ears + fluffy ear tufts
+    this.earL1 = makeBoneRig(findBoneByPrefix(scene, 'Bn_l_ear_001'), this.root);
+    this.earL2 = makeBoneRig(findBoneByPrefix(scene, 'Bn_l_ear_002'), this.root);
+    this.earR1 = makeBoneRig(findBoneByPrefix(scene, 'Bn_r_ear_001'), this.root);
+    this.earR2 = makeBoneRig(findBoneByPrefix(scene, 'Bn_r_ear_002'), this.root);
+    this.earTuftL1 = makeBoneRig(findBoneByPrefix(scene, 'Bn_l_earA_001'), this.root);
+    this.earTuftL2 = makeBoneRig(findBoneByPrefix(scene, 'Bn_l_earA_002'), this.root);
+    this.earTuftR1 = makeBoneRig(findBoneByPrefix(scene, 'Bn_r_earA_001'), this.root);
+    this.earTuftR2 = makeBoneRig(findBoneByPrefix(scene, 'Bn_r_earA_002'), this.root);
+
+    // Collect ALL 10 fingers (all 3 segments per finger) using exact anatomical palm-inward axis from handBackLocal.
+    // For the right hand (which starts curled on her hip in stand_show), capture the exact mirrored left-hand rest pose
+    // (-x, -y, +z, +w in Bip001 local frame) as `openRest` so both hands match symmetrically during typing & mousing!
+    for (const [side, arm, out] of [
+      ['L', this.armL, this.fingerJointsL],
+      ['R', this.armR, this.fingerJointsR],
+    ] as const) {
+      const palmWorld = new THREE.Vector3(0, -1, 0);
+      if (arm?.handBackLocal) {
+        const handWorldQ = arm.hand.getWorldQuaternion(TMP_Q1);
+        palmWorld.copy(arm.handBackLocal).applyQuaternion(handWorldQ).negate().normalize();
+      }
+      for (const idx of [0, 1, 2, 3, 4]) {
         const b0 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}`);
         const b1 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}1`);
         const b2 = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}2`);
-        for (const [b, nxt] of [
-          [b0, b1],
-          [b1, b2],
-        ] as const) {
+        const bEnd = findBoneByPrefix(scene, `Bip001-${side}-Finger${idx}2_end`);
+        const l0 = side === 'R' ? findBoneByPrefix(scene, `Bip001-L-Finger${idx}`) : null;
+        const l1 = side === 'R' ? findBoneByPrefix(scene, `Bip001-L-Finger${idx}1`) : null;
+        const l2 = side === 'R' ? findBoneByPrefix(scene, `Bip001-L-Finger${idx}2`) : null;
+        const pairs: Array<[THREE.Object3D | null, THREE.Object3D | null, THREE.Object3D | null, number]> = [
+          [b0, b1, l0, 0],
+          [b1, b2, l1, 1],
+          [b2, bEnd, l2, 2],
+        ];
+        for (const [b, nxt, lMirror, segIdx] of pairs) {
           if (!b || !nxt) continue;
           const p0 = b.getWorldPosition(TMP_V1);
           const p1 = nxt.getWorldPosition(TMP_V2);
-          const worldAxis = TMP_V3.crossVectors(p1.sub(p0).normalize(), palmInward);
+          const worldAxis = TMP_V3.crossVectors(p1.sub(p0).normalize(), palmWorld);
           if (worldAxis.lengthSq() < 1e-6) worldAxis.set(0, 0, 1);
           else worldAxis.normalize();
           const boneWorldQ = b.getWorldQuaternion(TMP_Q1);
-          const localAxis = worldAxis.clone().applyQuaternion(boneWorldQ.invert()).normalize();
-          out.push({ bone: b, rest: b.quaternion.clone(), curlAxis: localAxis });
+          const invBoneQ = boneWorldQ.invert();
+          const localAxis = worldAxis.clone().applyQuaternion(invBoneQ).normalize();
+          const backAxis = palmWorld.clone().negate().applyQuaternion(invBoneQ).normalize();
+          let openRest: THREE.Quaternion | undefined;
+          if (lMirror) {
+            const qL = lMirror.quaternion;
+            openRest = new THREE.Quaternion(-qL.x, -qL.y, qL.z, qL.w).normalize();
+          }
+          out.push({
+            bone: b,
+            rest: b.quaternion.clone(),
+            openRest,
+            curlAxis: localAxis,
+            backAxis,
+            fingerIdx: idx,
+            segIdx,
+          });
         }
       }
     }
 
-    // Collect secondary hair, skirt, and tie bones for inertia & bounce physics
+    // Register ALL hair, ribbon, sleeve, chest ruffle/pendant, skirt, and waist accessory bones
+    // into our world-space SpringBone physics solver (with head/torso/shoulder/pelvis/desk colliders)!
+    this.root.updateMatrixWorld(true);
+    const fallbackDown = new THREE.Vector3(0, -1, 0);
+
     scene.traverse((obj) => {
       const n = obj.name;
-      if (/^Bn_[lr]_hair(A|B|C|D|BA|BB|BC|BD|BG|BH)_0\d\d_/i.test(n) || /^Bn_m_hair_0\d\d_/i.test(n)) {
-        const side = n.includes('_l_') ? 1 : n.includes('_r_') ? -1 : 0;
-        this.hairBones.push({ bone: obj, restQuat: obj.quaternion.clone(), depth: parseChainDepth(n), side });
-      } else if (/^Bn_[lrm]_qun[ABC]_0\d\d_/i.test(n) || /^Bn_[lr]_tieA_0\d\d_/i.test(n)) {
-        const side = n.includes('_l_') ? 1 : n.includes('_r_') ? -1 : 0;
-        this.skirtBones.push({ bone: obj, restQuat: obj.quaternion.clone(), depth: parseChainDepth(n), side });
+      if (/_end(?:_|$)/i.test(n)) return;
+      const depth = parseChainDepth(n);
+      const side = n.includes('_l_') ? 1 : n.includes('_r_') ? -1 : 0;
+
+      if (/^Bn_[lr]_hairB[A-Z]_/i.test(n)) {
+        // Long flowing back hair locks (silky, gentle gravity, collides cleanly with torso/arms/tail/desk)
+        this.springSolver.addBone(
+          obj,
+          'hairBack',
+          {
+            hz: Math.max(1.9, 2.7 - Math.min(depth, 5) * 0.14),
+            damping: 0.52,
+            gravity: 0.85,
+            maxAngleRad: 0.15 + Math.min(depth, 4) * 0.045,
+            windScale: 0.42,
+            hitRadius: 0.042,
+            collide: true,
+            inertiaScale: 0.86,
+          },
+          depth,
+          side,
+          fallbackDown,
+          0.14,
+        );
+      } else if (
+        /^Bn_[lr]_hair[A-Z]*_0\d\d_/i.test(n) ||
+        /^Bn_m_hair(?:Ball)?_0\d\d_/i.test(n) ||
+        /^Bone01[345]_/i.test(n)
+      ) {
+        // Front bangs, cheek locks, side braid & crown hairball (stays crisp around face without clipping)
+        this.springSolver.addBone(
+          obj,
+          'hairFront',
+          {
+            hz: Math.max(2.7, 3.8 - Math.min(depth, 4) * 0.22),
+            damping: 0.52,
+            gravity: 0.45,
+            maxAngleRad: 0.14 + Math.min(depth, 4) * 0.04,
+            windScale: 0.30,
+            hitRadius: 0.025,
+            collide: true,
+            inertiaScale: 0.85,
+          },
+          depth,
+          side,
+          fallbackDown,
+          0.09,
+        );
+      } else if (/^Bn_[lr]_piaodai_0\d\d_/i.test(n) || /^Bn_[lrm]_tie[A-Z]*_0\d\d_/i.test(n)) {
+        // Flowing shoulder/back ribbons (piaodai) & bow ties (light airy cloth with collider clearance)
+        this.springSolver.addBone(
+          obj,
+          'ribbon',
+          {
+            hz: Math.max(2.5, 3.4 - Math.min(depth, 5) * 0.14),
+            damping: 0.42,
+            gravity: 0.70,
+            maxAngleRad: 0.18 + Math.min(depth, 4) * 0.05,
+            windScale: 0.80,
+            hitRadius: 0.032,
+            collide: true,
+            inertiaScale: 0.84,
+          },
+          depth,
+          side,
+          fallbackDown,
+          0.11,
+        );
+      } else if (/^Bn_[lr]_xiu[AB]_0\d\d_/i.test(n)) {
+        // Off-shoulder arm frill sleeves (parented to Bone-L/R-UpperArm-Twist; crisp bounce, zero skin z-fighting)
+        this.springSolver.addBone(
+          obj,
+          'sleeve',
+          {
+            hz: Math.max(4.4, 5.4 - Math.min(depth, 2) * 0.40),
+            damping: 0.48,
+            gravity: 0.20,
+            maxAngleRad: 0.11 + depth * 0.04,
+            windScale: 0.40,
+            hitRadius: 0.02,
+            collide: false,
+            inertiaScale: 0.86,
+          },
+          depth,
+          side,
+          fallbackDown,
+          0.07,
+        );
+      } else if (
+        /^Bn_m_chest[ABCD]_0\d\d_/i.test(n) ||
+        /^Bn_l_chestIn_0\d\d_/i.test(n) ||
+        /^Bn_l_xiongpai_0\d\d_/i.test(n)
+      ) {
+        // Chest bikini ruffles & pendant charm (tight angle + low gravity so ruffles never sink into chest skin & z-fight!)
+        this.springSolver.addBone(
+          obj,
+          'chest',
+          {
+            hz: Math.max(4.6, 5.8 - Math.min(depth, 3) * 0.35),
+            damping: 0.48,
+            gravity: 0.18,
+            maxAngleRad: 0.09 + Math.min(depth, 3) * 0.03,
+            windScale: 0.35,
+            hitRadius: 0.018,
+            collide: false,
+            inertiaScale: 0.84,
+          },
+          depth,
+          side,
+          fallbackDown,
+          0.06,
+        );
+      } else if (/^Bn_[lr]_breast_0\d\d_/i.test(n)) {
+        const rig = makeBoneRig(obj, this.root);
+        if (rig) {
+          this.breastRigs.push({
+            rig,
+            depth,
+            side: side || (n.includes('_l_') ? 1 : -1),
+            phase: hashPhase(n),
+          });
+        }
+      } else if (/^Bn_[lrm]_qun[ABC]_0\d\d_/i.test(n)) {
+        // Skirt frills (flow naturally with hip sway & hops without sinking into thighs)
+        this.springSolver.addBone(
+          obj,
+          'skirt',
+          {
+            hz: Math.max(3.0, 4.2 - Math.min(depth, 3) * 0.28),
+            damping: 0.46,
+            gravity: 0.45,
+            maxAngleRad: 0.16 + Math.min(depth, 3) * 0.045,
+            windScale: 0.60,
+            hitRadius: 0.032,
+            collide: true,
+            inertiaScale: 0.86,
+          },
+          depth,
+          side,
+          fallbackDown,
+          0.09,
+        );
+      } else if (
+        /^Bn_m_bagToe_0\d\d_/i.test(n) ||
+        /^Bn_l_bagTail_0\d\d_/i.test(n)
+      ) {
+        // Hip pouch tassel & charm (Bn_l_shenziIk_* stays cleanly anchored on torso)
+        this.springSolver.addBone(
+          obj,
+          'waist',
+          {
+            hz: Math.max(2.8, 3.9 - Math.min(depth, 4) * 0.16),
+            damping: 0.44,
+            gravity: 0.60,
+            maxAngleRad: 0.18 + Math.min(depth, 4) * 0.04,
+            windScale: 0.65,
+            hitRadius: 0.024,
+            collide: true,
+            inertiaScale: 0.88,
+          },
+          depth,
+          side,
+          fallbackDown,
+          0.08,
+        );
       }
     });
+
+    // Attach anatomical sphere & capsule colliders so hair & ribbons drape cleanly around her
+    // head, torso, upper arms, forearms, hands, and 9-bone cat tail!
+    const headRaw = findBoneByPrefix(scene, 'Bip001-Head');
+    if (headRaw) {
+      const hw = headRaw.getWorldPosition(TMP_V1);
+      this.springSolver.addSphereCollider(headRaw, new THREE.Vector3(hw.x, hw.y + 0.19, hw.z + 0.01), 0.24);
+    }
+    const chestRaw = findBoneByPrefix(scene, 'Bip001-Spine2');
+    this.chestColliderBone = chestRaw;
+    const spineMidRaw = findBoneByPrefix(scene, 'Bip001-Spine1');
+    const pelvisRaw = findBoneByPrefix(scene, 'Bip001-Pelvis');
+    if (chestRaw) {
+      const cw = chestRaw.getWorldPosition(TMP_V1);
+      this.springSolver.addSphereCollider(chestRaw, new THREE.Vector3(cw.x, cw.y + 0.06, cw.z + 0.02), 0.25);
+    }
+    if (spineMidRaw) {
+      const sw = spineMidRaw.getWorldPosition(TMP_V1);
+      this.springSolver.addSphereCollider(spineMidRaw, new THREE.Vector3(sw.x, sw.y, sw.z), 0.22);
+    }
+    if (pelvisRaw) {
+      const pw = pelvisRaw.getWorldPosition(TMP_V1);
+      this.springSolver.addSphereCollider(pelvisRaw, new THREE.Vector3(pw.x, pw.y - 0.06, pw.z), 0.24);
+    }
+    // Continuous torso & neck capsules so long hair never slips through gaps between spine spheres
+    this.springSolver.addCapsuleCollider(pelvisRaw, chestRaw, 0.24);
+    this.springSolver.addCapsuleCollider(chestRaw, headRaw, 0.14);
+
+    // Full arm & hand capsules (upper arm -> forearm -> hand -> fingertips)
+    for (const side of ['L', 'R'] as const) {
+      const upper = findBoneByPrefix(scene, `Bip001-${side}-UpperArm`);
+      const fore = findBoneByPrefix(scene, `Bip001-${side}-Forearm`);
+      const hand = findBoneByPrefix(scene, `Bip001-${side}-Hand`);
+      const finger = findBoneByPrefix(scene, `Bip001-${side}-Finger2`);
+      if (upper) {
+        const aw = upper.getWorldPosition(TMP_V1);
+        this.springSolver.addSphereCollider(upper, new THREE.Vector3(aw.x, aw.y - 0.03, aw.z), 0.145);
+      }
+      this.springSolver.addCapsuleCollider(upper, fore, 0.135);
+      this.springSolver.addCapsuleCollider(fore, hand, 0.125);
+      this.springSolver.addCapsuleCollider(hand, finger, 0.14);
+      if (hand) {
+        const hPos = hand.getWorldPosition(TMP_V1);
+        this.springSolver.addSphereCollider(hand, hPos, 0.135);
+      }
+    }
+
+    // 9-bone cat tail capsules so long hair & ribbons never glitch through her tail
+    for (let i = 0; i + 2 < this.tailRigs.length; i += 2) {
+      this.springSolver.addCapsuleCollider(
+        this.tailRigs[i].bone,
+        this.tailRigs[i + 2].bone,
+        0.12,
+        ['hairBack', 'hairFront', 'ribbon'],
+      );
+    }
+
+    // Live desk/keyboard/mouse box collider (updated every frame from s.desk bounds)
+    this.deskBoxCollider = this.springSolver.addBoxCollider({
+      minX: -2.0,
+      maxX: 2.0,
+      minY: -1.5,
+      maxY: 0.08,
+      minZ: 0.42,
+      maxZ: 1.95,
+    });
+  }
+
+  private makeBindSnapshot(bone: THREE.Object3D | null): BindBoneSnapshot | null {
+    if (!bone) return null;
+    const snap = this.bindSnapshots.get(bone);
+    return {
+      bone,
+      bindQuat: snap ? snap.quat.clone() : bone.quaternion.clone(),
+      bindPos: snap ? snap.pos.clone() : bone.position.clone(),
+    };
+  }
+
+  private setupCorrectiveRigs(scene: THREE.Group): void {
+    const buildArm = (side: 'L' | 'R'): ArmCorrectiveRig | null => {
+      const sLo = side.toLowerCase();
+      const upper = this.makeBindSnapshot(findBoneByPrefix(scene, `Bip001-${side}-UpperArm`));
+      const fore = this.makeBindSnapshot(findBoneByPrefix(scene, `Bip001-${side}-Forearm`));
+      const hand = this.makeBindSnapshot(findBoneByPrefix(scene, `Bip001-${side}-Hand`));
+      if (!upper || !fore || !hand) return null;
+      return {
+        side: side === 'L' ? 1 : -1,
+        upper,
+        fore,
+        hand,
+        upperTwist: this.makeBindSnapshot(findBoneByPrefix(scene, `Bone-${side}-UpperArm-Twist`)),
+        upperTwist1: this.makeBindSnapshot(findBoneByPrefix(scene, `Bone-${side}-UpperArm-Twist1`)),
+        foreTwist: this.makeBindSnapshot(findBoneByPrefix(scene, `Bone-${side}-ForeArm-Twist`)),
+        foreTwist1: this.makeBindSnapshot(findBoneByPrefix(scene, `Bone-${side}-ForeArm-Twist1`)),
+        elbowAvg: this.makeBindSnapshot(findBoneByPrefix(scene, `Bn_${sLo}_elbowAvg_001`)),
+        elbowPush: this.makeBindSnapshot(findBoneByPrefix(scene, `Bn_${sLo}_elbowPush_001`)),
+      };
+    };
+
+    const buildLeg = (side: 'L' | 'R'): LegCorrectiveRig | null => {
+      const sLo = side.toLowerCase();
+      const thigh = this.makeBindSnapshot(findBoneByPrefix(scene, `Bip001-${side}-Thigh`));
+      const calf = this.makeBindSnapshot(findBoneByPrefix(scene, `Bip001-${side}-Calf`));
+      const foot = this.makeBindSnapshot(findBoneByPrefix(scene, `Bip001-${side}-Foot`));
+      if (!thigh || !calf || !foot) return null;
+      return {
+        side: side === 'L' ? 1 : -1,
+        thigh,
+        calf,
+        foot,
+        thighTwist: this.makeBindSnapshot(findBoneByPrefix(scene, `Bone-${side}-Thigh-Twist`)),
+        thighTwist1: this.makeBindSnapshot(findBoneByPrefix(scene, `Bone-${side}-Thigh-Twist1`)),
+        calfTwist: this.makeBindSnapshot(findBoneByPrefix(scene, `Bone-${side}-Calf-Twist`)),
+        calfTwist1: this.makeBindSnapshot(findBoneByPrefix(scene, `Bone-${side}-Calf-Twist1`)),
+        kneeAvg: this.makeBindSnapshot(findBoneByPrefix(scene, `Bn_${sLo}_kneeAvg_001`)),
+        kneePush: this.makeBindSnapshot(findBoneByPrefix(scene, `Bn_${sLo}_kneePush_001`)),
+      };
+    };
+
+    this.armCorrectiveL = buildArm('L');
+    this.armCorrectiveR = buildArm('R');
+    this.legCorrectiveL = buildLeg('L');
+    this.legCorrectiveR = buildLeg('R');
+  }
+
+  /**
+   * Advances Mint's embedded 24.083s NTE dance/showcase animation (`char_mint_stand_show_1`),
+   * desk-anchors `Bip001_098` behind the keyboard, snapshots all non-face bones into `nteBones`,
+   * and restores them to `restQuat/restPos` so `HumanoidModel3D` always runs cleanly without drift.
+   */
+  private sampleNteShowcase(dt: number, standBlend: number): void {
+    if (!this.nteMixer || this.nteBones.length === 0) return;
+    if (standBlend > 0.002) {
+      const stepDt = dt * mix(0.25, 1.0, standBlend);
+      this.nteMixer.update(stepDt);
+      if (this.danceStartedThisIdle) {
+        this.danceElapsed += stepDt;
+      }
+      const invScale = 1 / Math.max(1e-4, this.sceneScaleFactor);
+      const maxXRaw = 0.16 * invScale;
+      const minZRaw = -0.09 * invScale;
+      const maxZRaw = 0.02 * invScale;
+
+      for (let i = 0; i < this.nteBones.length; i++) {
+        const entry = this.nteBones[i];
+        if (entry.isTail) continue;
+        entry.nteQuat.copy(entry.bone.quaternion);
+        if (entry.hasPosTrack) {
+          entry.ntePos.copy(entry.bone.position);
+          if (entry.isRootBip) {
+            const dx = entry.ntePos.x - entry.restPos.x;
+            const dz = entry.ntePos.z - entry.restPos.z;
+            entry.ntePos.x = entry.restPos.x + clamp(dx * 0.50, -maxXRaw, maxXRaw);
+            entry.ntePos.z = entry.restPos.z + clamp(dz * 0.25, minZRaw, maxZRaw);
+          }
+        }
+      }
+    }
+    // Restore all clip bones cleanly to frame-0 rest pose before HumanoidModel3D runs
+    for (let i = 0; i < this.nteBones.length; i++) {
+      const entry = this.nteBones[i];
+      entry.bone.quaternion.copy(entry.restQuat);
+      if (entry.hasPosTrack) {
+        entry.bone.position.copy(entry.restPos);
+      }
+    }
+  }
+
+  /**
+   * Computes exact NTE-verified twist & corrective bone transforms directly from the live
+   * UpperArm/Forearm/Hand and Thigh/Calf/Foot orientations (relative to their true GLB bind poses).
+   * At `weight = 0` (full NTE dance loop), NTE's exact baked twist/corrective keyframes apply;
+   * at `weight > 0` (interactive poses & transitions), exact anatomical twist/correctives apply!
+   */
+  private solveCorrectiveAndTwistBones(weight = 1): void {
+    const w = clamp(weight, 0, 1);
+    if (w <= 0.002) return;
+
+    const applyRot = (snap: BindBoneSnapshot | null, axis: THREE.Vector3, angle: number): void => {
+      if (!snap) return;
+      TMP_Q2.setFromAxisAngle(axis, angle);
+      TMP_Q3.copy(snap.bindQuat).multiply(TMP_Q2);
+      if (w >= 0.996) snap.bone.quaternion.copy(TMP_Q3);
+      else snap.bone.quaternion.slerp(TMP_Q3, w);
+    };
+
+    const applyPos = (snap: BindBoneSnapshot | null, dx: number, dy: number, dz: number): void => {
+      if (!snap) return;
+      TMP_V1.set(snap.bindPos.x + dx, snap.bindPos.y + dy, snap.bindPos.z + dz);
+      if (w >= 0.996) snap.bone.position.copy(TMP_V1);
+      else snap.bone.position.lerp(TMP_V1, w);
+    };
+
+    // Arms: UpperArm-Twist (-1.0x) & Twist1 (+0.5x), ForeArm-Twist (+0.5x) & Twist1 (+0.5x), elbowAvg & elbowPush (0.5x bend)
+    for (const rig of [this.armCorrectiveL, this.armCorrectiveR]) {
+      if (!rig) continue;
+
+      TMP_Q1.copy(rig.upper.bindQuat).invert().multiply(rig.upper.bone.quaternion);
+      const uTwist = extractTwistAngle(TMP_Q1, AX_Y);
+      applyRot(rig.upperTwist, AX_Y, -uTwist);
+      applyRot(rig.upperTwist1, AX_Y, 0.5 * uTwist);
+
+      TMP_Q1.copy(rig.hand.bindQuat).invert().multiply(rig.hand.bone.quaternion);
+      const hTwist = extractTwistAngle(TMP_Q1, AX_Y);
+      applyRot(rig.foreTwist, AX_Y, 0.5 * hTwist);
+      applyRot(rig.foreTwist1, AX_Y, 0.5 * hTwist);
+
+      TMP_Q1.copy(rig.fore.bindQuat).invert().multiply(rig.fore.bone.quaternion);
+      const eBend = clamp(-extractTwistAngle(TMP_Q1, AX_Z), 0, 2.35);
+      applyRot(rig.elbowAvg, AX_X, 0.5 * eBend);
+      applyRot(rig.elbowPush, AX_Z, 0.5 * eBend);
+      const sinB = Math.sin(Math.min(eBend, Math.PI * 0.5));
+      const oneMinusCosB = 1 - Math.cos(Math.min(eBend, 2.2));
+      applyPos(rig.elbowPush, -0.011 * sinB, -0.016 * oneMinusCosB, 0);
+      applyPos(rig.elbowAvg, 0.022 * sinB, 0.032 * oneMinusCosB, 0);
+    }
+
+    // Legs: Thigh-Twist (-1.0x) & Twist1 (+0.5x), Calf-Twist (+0.5x) & Twist1 (+0.5x), kneeAvg/Push (-0.5x bend)
+    for (const rig of [this.legCorrectiveL, this.legCorrectiveR]) {
+      if (!rig) continue;
+
+      TMP_Q1.copy(rig.thigh.bindQuat).invert().multiply(rig.thigh.bone.quaternion);
+      const tTwist = extractTwistAngle(TMP_Q1, AX_Y);
+      applyRot(rig.thighTwist, AX_Y, -tTwist);
+      applyRot(rig.thighTwist1, AX_Y, 0.5 * tTwist);
+
+      TMP_Q1.copy(rig.foot.bindQuat).invert().multiply(rig.foot.bone.quaternion);
+      const fTwist = extractTwistAngle(TMP_Q1, AX_Y);
+      applyRot(rig.calfTwist, AX_Y, 0.5 * fTwist);
+      applyRot(rig.calfTwist1, AX_Y, 0.5 * fTwist);
+
+      TMP_Q1.copy(rig.calf.bindQuat).invert().multiply(rig.calf.bone.quaternion);
+      const kBend = clamp(extractTwistAngle(TMP_Q1, AX_Z), -0.6, 2.2);
+      applyRot(rig.kneeAvg, AX_X, -0.5 * kBend);
+      applyRot(rig.kneePush, AX_Z, -0.5 * kBend);
+      const kPos = Math.max(0, kBend);
+      applyPos(rig.kneePush, 0.013 * kPos, 0.013 * kPos, 0);
+      applyPos(rig.kneeAvg, -0.028 * kPos, -0.028 * kPos, 0);
+    }
+  }
+
+  /**
+   * Gentle desk-clearance lift during `char_mint_stand_show_1` if a hand briefly sweeps low
+   * near the keyboard zone (~0.25s around t=4.3s), keeping fingers cleanly above the keycaps.
+   */
+  private applyDeskHandClearance(s: CustomModelUpdateState): boolean {
+    const keyTopY = Math.max(s.restLeft.y, s.restRight.y);
+    const keyCenterZ = (s.restLeft.z + s.restRight.z) * 0.5;
+    const keyMinZ = keyCenterZ - 0.54;
+    const minHandY = keyTopY + 0.09;
+    let adjusted = false;
+
+    for (const arm of [this.armL, this.armR]) {
+      if (!arm) continue;
+      updateAncestorChainWorld(arm.hand, this.root);
+      const hW = arm.hand.getWorldPosition(TMP_V1);
+      if (hW.z > keyMinZ && hW.y < minHandY) {
+        const sW = arm.upper.getWorldPosition(TMP_V2);
+        const curDir = TMP_V3.copy(hW).sub(sW);
+        const len = curDir.length();
+        if (len > 0.05) {
+          const lift = clamp(minHandY - hW.y, 0, 0.35);
+          const targetDir = TMP_V4.set(curDir.x, curDir.y + lift, curDir.z - lift * 0.35).normalize();
+          curDir.multiplyScalar(1 / len);
+          swingBoneWorld(arm.upper, curDir, targetDir, arm.fore);
+          adjusted = true;
+        }
+      }
+    }
+    return adjusted;
   }
 
   protected override wristGoalFor(
@@ -433,103 +1483,15 @@ export class MintModel3D extends HumanoidModel3D {
     if (device === 'gamepad') {
       out.set(contact.x - inward * 0.04, contact.y + 0.08, contact.z - 0.11);
       fingerOut.set(inward * 0.42, -0.45, 0.78).normalize();
+    } else if (device === 'mouse' || device === 'tablet' || device === 'trackpad') {
+      // Palm grip: center palm & fingers squarely over the mouse hump so her index and middle
+      // fingers straddle the scroll wheel and her pinky stays comfortably on the mouse body
+      out.set(contact.x + 0.20, contact.y - 0.120, contact.z + 0.01);
+      fingerOut.set(0.14, 0.14, 0.98).normalize();
     } else {
-      // Mint's hand (wrist -> fingertip) is ~0.18 world units, so offset wrist back & up
-      // so her fingertips hover cleanly above the keycap and land directly on it when pressed.
-      out.set(contact.x - inward * 0.015, contact.y + 0.11, contact.z - 0.145);
-      fingerOut.set(inward * 0.08, -0.52, 0.85).normalize();
-    }
-  }
-
-  public override onKeyDown(
-    keyId: string,
-    keyWorld: THREE.Vector3,
-    ctx: KeyRoutingContext,
-  ): KeyRouteResult {
-    this.lastAnyKeyAt = ctx.elapsed;
-    const fW = ctx.keyTopWorld('f', this.tmpRestF);
-    const jW = ctx.keyTopWorld('j', this.tmpRestJ);
-    const rLeftX = Math.min(fW.x, jW.x);
-    const rRightX = Math.max(fW.x, jW.x);
-    const centerX = (rLeftX + rRightX) * 0.5;
-    const armMinX = rLeftX - 0.52;
-    const armMaxX = rRightX + 0.28;
-
-    if (keyWorld.x > armMaxX || (keyWorld.x < armMinX && !ctx.pointerBusy)) {
-      this.tailSlot.keyId = keyId;
-      this.tailSlot.down = true;
-      this.tailSlot.lastActive = ctx.elapsed;
-      return { handled: true, popupSide: keyWorld.x > armMaxX ? 1 : -1 };
-    }
-
-    const sideKey: 'L' | 'R' = ctx.pointerBusy || keyWorld.x >= centerX ? 'R' : 'L';
-    this.armSlot[sideKey].keyId = keyId;
-    this.armSlot[sideKey].down = true;
-    this.armSlot[sideKey].lastActive = ctx.elapsed;
-    return { handled: true, popupSide: keyWorld.x < centerX ? -1 : 1 };
-  }
-
-  public override onKeyUp(keyId: string): void {
-    if (this.tailSlot.keyId === keyId) this.tailSlot.down = false;
-    if (this.armSlot.L.keyId === keyId) this.armSlot.L.down = false;
-    if (this.armSlot.R.keyId === keyId) this.armSlot.R.down = false;
-  }
-
-  protected override onImpulse(kind: CustomModelImpulse, dir: 1 | -1): void {
-    super.onImpulse(kind, dir);
-    switch (kind) {
-      case 'pickup':
-        this.sHairLagY.v += 2.2;
-        this.sSkirtLag.v += 1.6;
-        break;
-      case 'land':
-        this.sHairLagY.v -= 2.8;
-        this.sSkirtLag.v -= 2.2;
-        break;
-      case 'wakeAngry':
-      case 'angry':
-        this.sHairLagX.v += dir * 2.0;
-        this.sSkirtLag.v += 1.2;
-        break;
-    }
-    if (!this.tailChain) return;
-    switch (kind) {
-      case 'pickup':
-        this.tailChain.tip.v.y += 2.2;
-        this.tailChain.tip.v.x += 0.6;
-        break;
-      case 'land':
-        this.tailChain.tip.v.y -= 2.6;
-        this.tailChain.tip.v.x += 0.4;
-        break;
-      case 'wakeAngry':
-        this.tailChain.tip.v.y += 3.4;
-        this.tailChain.tip.v.x += dir * 1.2;
-        break;
-      case 'angry':
-        this.tailChain.tip.v.y += 2.2;
-        this.tailChain.tip.v.x += dir * 0.9;
-        break;
-      case 'peekEnter':
-        this.tailChain.tip.v.y += 1.6;
-        this.tailChain.tip.v.x += 0.5;
-        break;
-      case 'peekExit':
-        this.tailChain.tip.v.y -= 1.8;
-        this.tailChain.tip.v.x += 0.3;
-        break;
-      case 'boop':
-        this.tailChain.tip.v.y += 2.4;
-        this.tailChain.tip.v.x += 0.8;
-        break;
-      case 'tailPoke':
-        this.tailChain.tip.v.y += 3.6;
-        this.tailChain.tip.v.x += 1.4;
-        break;
-      case 'happy':
-        this.tailChain.tip.v.y += 2.0;
-        this.tailChain.tip.v.x += 0.7;
-        break;
+      // Slightly raised neutral wrist (pivoted up from wrist) with fingers arching gently down onto keycaps
+      out.set(contact.x, contact.y + 0.012, contact.z - 0.165);
+      fingerOut.set(0, 0.14, 0.990).normalize();
     }
   }
 
@@ -543,23 +1505,98 @@ export class MintModel3D extends HumanoidModel3D {
     return s.device === 'mouse' || s.device === 'tablet' || padActive;
   }
 
+  public override onKeyDown(
+    keyId: string,
+    keyWorld: THREE.Vector3,
+    ctx: KeyRoutingContext,
+  ): KeyRouteResult {
+    this.lastAnyKeyAt = ctx.elapsed;
+    const fW = ctx.keyTopWorld('f', this.tmpRestF);
+    const jW = ctx.keyTopWorld('j', this.tmpRestJ);
+    const centerX = (fW.x + jW.x) * 0.5;
+    // Tail sits behind her right hip (+X): route outer screen-right keys clear of her torso/belly
+    const tailMinX = Math.max(fW.x, jW.x) + 0.16;
+
+    if (keyId === 'space') {
+      // When her right hand (armSlot.L / screen-left) is on the mouse, prefer her left hand (armSlot.R),
+      // or her tail if her left hand is already holding a key down.
+      if (ctx.pointerBusy) {
+        if (this.armSlot.R.down) {
+          this.tailSlot.keyId = keyId;
+          this.tailSlot.down = true;
+          this.tailSlot.lastActive = ctx.elapsed;
+          this.sTailWag.v += 2.2;
+          this.sTailLift.v += 1.4;
+          return { handled: true, popupSide: 1 };
+        }
+        this.armSlot.R.keyId = keyId;
+        this.armSlot.R.down = true;
+        this.armSlot.R.lastActive = ctx.elapsed;
+        return { handled: true, popupSide: 1 };
+      }
+      const sideKey: 'L' | 'R' = this.armSlot.L.down && !this.armSlot.R.down ? 'R' : 'L';
+      this.armSlot[sideKey].keyId = keyId;
+      this.armSlot[sideKey].down = true;
+      this.armSlot[sideKey].lastActive = ctx.elapsed;
+      return { handled: true, popupSide: sideKey === 'L' ? -1 : 1 };
+    }
+
+    if (keyWorld.x >= tailMinX) {
+      this.tailSlot.keyId = keyId;
+      this.tailSlot.down = true;
+      this.tailSlot.lastActive = ctx.elapsed;
+      this.sTailWag.v += 2.2;
+      this.sTailLift.v += 1.4;
+      return { handled: true, popupSide: 1 };
+    }
+
+    // Split remaining keys cleanly at centerX so her left hand never teleports across to the far-left side
+    const sideKey: 'L' | 'R' = keyWorld.x < centerX ? 'L' : 'R';
+    this.armSlot[sideKey].keyId = keyId;
+    this.armSlot[sideKey].down = true;
+    this.armSlot[sideKey].lastActive = ctx.elapsed;
+    return { handled: true, popupSide: keyWorld.x < centerX ? -1 : 1 };
+  }
+
+  public override onKeyUp(keyId: string): void {
+    if (this.tailSlot.keyId === keyId) this.tailSlot.down = false;
+    if (this.armSlot.L.keyId === keyId) this.armSlot.L.down = false;
+    if (this.armSlot.R.keyId === keyId) this.armSlot.R.down = false;
+  }
+
+  private isAngryHuffPose(s: CustomModelUpdateState): boolean {
+    const cross = s.cross ?? 0;
+    if (cross < 0.12) return false;
+    const age = s.elapsed - this.angryAt;
+    if (age < 0 || age >= 4.6) return false;
+    const mousePressed = s.desk.leftMouseDown || s.desk.rightMouseDown || s.desk.padPressed;
+    const activeKey = this.armSlot.L.down || this.armSlot.R.down || this.tailSlot.down;
+    return !mousePressed && !activeKey;
+  }
+
   protected override computeActivityState(
     s: CustomModelUpdateState,
     peek: number,
     scruff: number,
     privacy: number,
   ) {
-    const pointerActive = this.isPointerActive(s);
-    const armLActive = this.hasSlotActive(this.armSlot.L, s.elapsed, 0.42) || pointerActive;
-    const armRActive = this.hasSlotActive(this.armSlot.R, s.elapsed, 0.42);
-    const tailActive = this.hasSlotActive(this.tailSlot, s.elapsed, 0.45);
-    const typingBurst = s.elapsed - this.lastAnyKeyAt < 1.35;
+    // When angry (either rudely jolted awake OR annoyed by rapid keyboard smashing), don't let
+    // `typingBurst` (1.35s) + `recentlyTyping` (1.15s) or mouse linger (2.2s) hide her crossed-arms huff!
+    const angryHuffPose = this.isAngryHuffPose(s);
+    if (angryHuffPose) {
+      this.lastTypingAt = -100;
+    }
+    const pointerActive = !angryHuffPose && this.isPointerActive(s);
+    const armLActive = (!angryHuffPose && this.hasSlotActive(this.armSlot.L, s.elapsed, 0.42)) || pointerActive;
+    const armRActive = !angryHuffPose && this.hasSlotActive(this.armSlot.R, s.elapsed, 0.42);
+    const tailSlotActive = !angryHuffPose && this.hasSlotActive(this.tailSlot, s.elapsed, 0.42);
+    const typingBurst = !angryHuffPose && s.elapsed - this.lastAnyKeyAt < 1.35;
 
     const typingArms = armLActive || armRActive || typingBurst || s.device === 'gamepad';
-    const isTyping = peek <= 0.08 && scruff < 0.1 && typingArms;
+    const isTyping = peek <= 0.08 && scruff < 0.1 && (typingArms || tailSlotActive);
     const hasActiveInput =
       typingArms ||
-      tailActive ||
+      tailSlotActive ||
       privacy > 0.01 ||
       s.peek > 0.01 ||
       scruff > 0.01;
@@ -598,215 +1635,1486 @@ export class MintModel3D extends HumanoidModel3D {
       return;
     }
 
-    const typingBurst = s.elapsed - this.lastAnyKeyAt < 1.35;
+    const angryHuffPose = this.isAngryHuffPose(s);
+    const typingBurst = !angryHuffPose && s.elapsed - this.lastAnyKeyAt < 1.35;
+    const mousePressed = s.desk.leftMouseDown || s.desk.rightMouseDown || s.desk.padPressed;
+    const typingLeftNow = !angryHuffPose && this.hasSlotActive(this.armSlot.L, s.elapsed, 0.50);
+    const usePointerOnLeft = !angryHuffPose && this.isPointerActive(s) && (mousePressed || !typingLeftNow);
 
-    if (this.isPointerActive(s)) {
-      out.screenLeftTarget = s.desk.mouseTopWorld(this.tmpMouseTarget);
-      out.screenLeftPress = s.desk.leftMouseDown || s.desk.rightMouseDown || s.desk.padPressed;
-    } else if (this.hasSlotActive(this.armSlot.L, s.elapsed, 0.42) && this.armSlot.L.keyId) {
+    if (usePointerOnLeft) {
+      out.armDevice = s.device;
+      const mPos = s.desk.mouseTopWorld(this.tmpMouseTarget);
+      // Lift Mint's mouse-holding hand slightly above the mouse dome so her palm & fingers rest cleanly on top
+      if (s.device === 'mouse') {
+        mPos.y += 0.055;
+      }
+      out.screenLeftTarget = mPos;
+      out.screenLeftPress = mousePressed;
+    } else if (typingLeftNow && this.armSlot.L.keyId) {
       out.screenLeftTarget = s.desk.keyTopWorld(this.armSlot.L.keyId, this.tmpTargetL);
       out.screenLeftPress = this.armSlot.L.down;
     } else if (typingBurst) {
       out.screenLeftTarget = s.restLeft;
     }
 
-    if (this.hasSlotActive(this.armSlot.R, s.elapsed, 0.42) && this.armSlot.R.keyId) {
+    if (!angryHuffPose && this.hasSlotActive(this.armSlot.R, s.elapsed, 0.50) && this.armSlot.R.keyId) {
       out.screenRightTarget = s.desk.keyTopWorld(this.armSlot.R.keyId, this.tmpTargetR);
       out.screenRightPress = this.armSlot.R.down;
-    } else if (typingBurst && !this.isPointerActive(s)) {
+    } else if (typingBurst && !usePointerOnLeft) {
       out.screenRightTarget = s.restRight;
     }
   }
 
   protected override onUpdatePreRoot(s: CustomModelUpdateState, frame: BaseFrameContext): void {
+    // Mint's idle cadence:
+    // - 0..28s: calm, alive NTE stance (never generic stretching!).
+    // - 28s..~52.2s: full uninterrupted 24.083s NTE dance showcase (`char_mint_stand_show_1`) starting cleanly from t=0.
+    // - ~52.2s..~55.4s: calm 3-second break back in her frame-0 stance before yawning.
+    // - ~55.4s..68s: two polite mouth yawns (55.4s & 61.9s) -> gentle doze (64.8s) -> sleep at 68s!
+    const hasNteClip = this.nteMixer !== null && this.nteBones.length > 0;
+    const idleSec = s.idleSec ?? Math.max(0, s.elapsed - this.lastActiveAt);
+    const danceDelaySec = 28.0;
+
+    // Mint prefers her NTE dance over KuroCat's generic stretching & cat-kneading animations!
+    frame.stretch = 0;
+    frame.knead = 0;
+
+    const calmForDance =
+      hasNteClip &&
+      frame.idlePose > 0.55 &&
+      frame.privacy < 0.05 &&
+      frame.peek < 0.05 &&
+      frame.scruff < 0.05 &&
+      frame.sleep < 0.08 &&
+      frame.cross < 0.08 &&
+      frame.thinking < 0.08 &&
+      frame.dizzy < 0.08 &&
+      frame.boop < 0.08 &&
+      frame.chin < 0.08 &&
+      frame.happy < 0.08 &&
+      frame.tailPoke < 0.08 &&
+      s.petEnergy < 0.15;
+
+    if (!calmForDance || idleSec < danceDelaySec) {
+      this.danceStartedThisIdle = false;
+      this.danceFinishedThisIdle = false;
+      this.danceElapsed = 0;
+      this.postDanceBreakTimer = 0;
+    } else if (!this.danceStartedThisIdle && frame.yawn < 0.08 && frame.drowsy < 0.25) {
+      // Begin the 24.083s NTE dance smoothly from frame 0 right at the 28-second mark (0° seam from her stance!)
+      this.nteMixer?.setTime(0.01);
+      this.danceStartedThisIdle = true;
+      this.danceFinishedThisIdle = false;
+      this.danceElapsed = 0;
+      this.postDanceBreakTimer = 0;
+    }
+
+    const danceStillRunning = this.danceStartedThisIdle && this.danceElapsed < this.nteClipDuration - 0.12;
+    if (this.danceStartedThisIdle && !danceStillRunning && !this.danceFinishedThisIdle) {
+      // Hold a clean 3-second calm break after the dance ends before allowing yawning/dozing
+      this.danceFinishedThisIdle = true;
+      this.postDanceBreakTimer = 3.0;
+    } else if (this.postDanceBreakTimer > 0) {
+      this.postDanceBreakTimer = Math.max(0, this.postDanceBreakTimer - frame.dt);
+    }
+
+    const wantStandShow = calmForDance && danceStillRunning;
+
+    if (wantStandShow || this.standShowBlend > 0.12) {
+      // Keep the 24s dance completely uninterrupted by random vignettes or early drowsiness
+      frame.yawn = 0;
+      frame.groom = 0;
+      frame.knead = 0;
+      frame.curious = 0;
+      frame.drowsy = 0;
+      frame.dozeLid = 0;
+      frame.dozeNod = 0;
+    } else if (this.postDanceBreakTimer > 0) {
+      // 3-second post-dance breather: keep Mint calmly settled in her stance before yawning
+      frame.yawn = 0;
+      frame.groom = 0;
+      frame.knead = 0;
+      frame.dozeLid = 0;
+      frame.dozeNod = 0;
+    }
+
+    this.sStandShow.hz = wantStandShow ? 2.4 : 4.8;
+    this.sStandShow.damping = 0.90;
+    this.standShowBlend = hasNteClip ? clamp(this.sStandShow.step(wantStandShow ? 1 : 0, frame.dt), 0, 1) : 0;
+    this.isAwakeStandShow = this.standShowBlend > 0.02 && frame.sleep < 0.85;
+    // Suppress BaseModel3D's synthetic cutout root sway/bob/tilt while NTE's real skeleton drives Mint
+    this.idleRootMotionScale = 0.45 * (1 - this.standShowBlend);
+
+    // Sample NTE dance clip into scratch buffers and restore frame-0 rest pose so HumanoidModel3D stays drift-free
+    this.sampleNteShowcase(frame.dt, this.standShowBlend);
+
     super.onUpdatePreRoot(s, frame);
 
-    // Orient palm downward over keyboard/mouse, and inward toward face during special states
-    const facePalmBlend = clamp(Math.max(frame.privacy, frame.yawn, frame.stretch, frame.peek), 0, 1);
-    this.handBackL.set(0, 1 - facePalmBlend * 0.65, 0.25 + facePalmBlend * 0.75).normalize();
-    this.handBackR.set(0, 1 - facePalmBlend * 0.65, 0.25 + facePalmBlend * 0.75).normalize();
+    const facePalmBlend = clamp(frame.privacy, 0, 1);
+    // Keep back-of-hand flat/level (+Y) during typing & mousing so wrists stay ergonomically straight
+    this.handBackL.set(0, 1 - facePalmBlend * 0.65, 0.06 + facePalmBlend * 0.94).normalize();
+    this.handBackR.set(0, 1 - facePalmBlend * 0.65, 0.06 + facePalmBlend * 0.94).normalize();
 
-    // Dynamic upper-body weight shift & forward lean into typing / mousing (works across 65%, 98%, and 108% layouts!)
-    if (this.isPointerActive(s) && frame.peek < 0.08 && frame.scruff < 0.2 && frame.privacy < 0.4) {
+    const angryHuffPose = this.isAngryHuffPose(s);
+    const mousePressed = s.desk.leftMouseDown || s.desk.rightMouseDown || s.desk.padPressed;
+    const typingLeftNow = !angryHuffPose && this.hasSlotActive(this.armSlot.L, s.elapsed, 0.50);
+    const typingRightNow = !angryHuffPose && this.hasSlotActive(this.armSlot.R, s.elapsed, 0.50);
+    const mousingNow = !angryHuffPose && this.isPointerActive(s) && (mousePressed || !typingLeftNow);
+    const typingCenterX = (s.restLeft.x + s.restRight.x) * 0.5;
+
+    if (mousingNow && frame.peek < 0.08 && frame.scruff < 0.2 && frame.privacy < 0.4) {
       const mW = s.desk.mouseTopWorld(this.tmpMouseTarget);
-      // Shift smoothly so her right shoulder sits just behind the mouse (works on 65%, 98%, 108%!)
-      frame.wantShiftX += clamp(mW.x + 0.26 - this.basePos.x, -this.maxShiftX, 0);
-      frame.wantLean += 0.14;
+      // Stay grounded behind the keyboard while shifting just enough for her right hand to rest directly on the mouse
+      frame.wantShiftX = typingRightNow
+        ? clamp((mW.x - this.basePos.x) * 0.24, -0.38, 0)
+        : clamp((mW.x - this.basePos.x) * 0.34, -0.52, 0);
+      frame.wantLean = typingRightNow ? 0.18 : 0.16;
     } else if (frame.typingAmt > 0.01 && frame.scruff < 0.2 && frame.privacy < 0.4) {
-      frame.wantLean += 0.10 * frame.typingAmt;
-      const targetL = this.hasSlotActive(this.armSlot.L, s.elapsed, 0.42) ? this.tmpTargetL.x : this.basePos.x;
-      const targetR = this.hasSlotActive(this.armSlot.R, s.elapsed, 0.42) ? this.tmpTargetR.x : this.basePos.x;
+      // Align torso with the alphanumeric typing center (F/J midpoint) so both forearms run straight forward without crossing her belly
+      frame.wantLean = 0.16 * frame.typingAmt;
+      const targetL = typingLeftNow ? this.tmpTargetL.x : s.restLeft.x;
+      const targetR = typingRightNow ? this.tmpTargetR.x : s.restRight.x;
       const avgX = (targetL + targetR) * 0.5;
-      frame.wantShiftX += clamp((avgX - this.basePos.x) * 0.28, -0.22, 0.22) * frame.typingAmt;
+      const baseTypingShift = typingCenterX - this.basePos.x;
+      const keyFollow = clamp((avgX - typingCenterX) * 0.22, -0.14, 0.14);
+      frame.wantShiftX = clamp(baseTypingShift + keyFollow, -0.30, 0.46) * frame.typingAmt;
+    } else {
+      frame.wantShiftX = 0;
+      frame.wantLean = 0;
     }
   }
 
+  protected override onImpulse(kind: CustomModelImpulse, dir: 1 | -1): void {
+    super.onImpulse(kind, dir);
+    switch (kind) {
+      case 'pickup':
+        this.springSolver.addImpulse(0, -1.6, -0.35);
+        this.sBreastYL.v += 4.6;
+        this.sBreastYR.v += 4.2;
+        this.sBreastXL.v += 1.6;
+        this.sBreastXR.v -= 1.6;
+        this.sEarLag.v -= 2.2;
+        this.sTailLift.v += 3.2;
+        this.sTailWag.v += 2.4;
+        break;
+      case 'land':
+        this.springSolver.addImpulse(0, 1.9, 0.45);
+        this.sBreastYL.v -= 5.6;
+        this.sBreastYR.v -= 5.2;
+        this.sBreastXL.v += 2.0;
+        this.sBreastXR.v -= 2.0;
+        this.sEarLag.v += 2.6;
+        this.sTailLift.v -= 3.6;
+        this.sTailWag.v += 1.8;
+        break;
+      case 'wakeAngry':
+      case 'angry':
+        this.lastTypingAt = -100;
+        this.lastAnyKeyAt = -100;
+        this.springSolver.addImpulse(dir * 1.8, 0.9, -0.35);
+        this.sBreastYL.v += 3.8;
+        this.sBreastYR.v += 3.5;
+        this.sBreastXL.v += dir * 3.8;
+        this.sBreastXR.v += dir * 3.6;
+        this.sEarLag.v -= 2.0;
+        this.sTailWag.v += dir * 5.2;
+        this.sTailLift.v += 3.0;
+        break;
+      case 'boop':
+      case 'tailPoke':
+        this.springSolver.addImpulse(dir * 0.7, 1.25, -0.5);
+        this.sBreastYL.v += 4.2;
+        this.sBreastYR.v += 3.8;
+        this.sBreastXL.v += 2.2;
+        this.sBreastXR.v -= 2.2;
+        this.sEarLag.v += 3.0;
+        this.sTailLift.v += 4.4;
+        this.sTailWag.v += 4.8;
+        break;
+      case 'happy':
+        this.springSolver.addImpulse(0, 1.05, 0.25);
+        this.sBreastYL.v += 3.4;
+        this.sBreastYR.v += 3.1;
+        this.sBreastXL.v += 1.4;
+        this.sBreastXR.v -= 1.4;
+        this.sEarLag.v += 2.2;
+        this.sTailLift.v += 3.0;
+        this.sTailWag.v += 3.6;
+        break;
+      case 'peekEnter':
+      case 'peekExit':
+        this.springSolver.addImpulse(dir * 1.4, kind === 'peekEnter' ? -0.9 : 1.1, 0);
+        this.sBreastYL.v += 3.0;
+        this.sBreastYR.v += 2.8;
+        this.sTailLift.v += kind === 'peekEnter' ? 2.4 : -2.4;
+        break;
+    }
+  }
+
+  protected override onAdjustHeadGoals(
+    s: CustomModelUpdateState,
+    frame: BaseFrameContext,
+    goals: { yaw: number; pitch: number; roll: number },
+  ): void {
+    const { elapsed, peek, thinking, sleep, scruff, privacy } = frame;
+    if (privacy > 0.5 || scruff > 0.25) return;
+
+    // 1) Side peek: playful counter-tilt so Mint's face angles warmly toward the user with curious hover bob
+    if (peek > 0.01) {
+      const hover = s.peekHover ?? 0;
+      goals.roll += (-s.peekSign * 0.20 + Math.sin(elapsed * 5.0) * 0.045 * hover) * peek;
+      goals.yaw += -s.peekSign * (0.06 + hover * 0.08) * peek;
+      goals.pitch += (0.04 + hover * 0.05) * peek;
+    }
+
+    // 2) Thinking (NTE "living dictionary" Mint): spacey upward glance & curious head tilt
+    if (thinking > 0.01) {
+      // HumanoidModel3D subtracted 0.12*thinking from pitch; positive pitch lifts chin slightly up for daydream/recall
+      goals.pitch += (0.20 + Math.sin(elapsed * 1.1) * 0.025) * thinking;
+      goals.roll += (0.08 + Math.sin(elapsed * 0.85) * 0.04) * thinking;
+      goals.yaw += Math.sin(elapsed * 0.65) * 0.04 * thinking;
+    }
+
+    // 3) Sleeping (NTE sleepy catgirl desk nap): cheek rested right down on her folded forearms on the keyboard, face visible
+    if (sleep > 0.01) {
+      const breath = Math.sin(elapsed * 1.15);
+      goals.roll += (0.34 + breath * 0.014) * sleep;
+      goals.yaw += 0.20 * sleep;
+      goals.pitch += (-0.14 + breath * 0.018) * sleep;
+    }
+  }
+
+  protected override onAdjustSpecialArmGoals(
+    s: CustomModelUpdateState,
+    frame: BaseFrameContext,
+    wave: number,
+    ikBlends: { L: number; R: number },
+  ): void {
+    const {
+      elapsed,
+      peek,
+      peekInwardDir,
+      thinking,
+      sleep,
+      yawn,
+      scruff,
+      privacy,
+      recentlyTyping,
+    } = frame;
+    this.peekWaveAmt = wave;
+    const crossBlend = clamp(this.sCrossArms.x, 0, 1);
+
+    // 0a) Yawn pose: override HumanoidModel3D's high forehead/eye-level wrist (`hw.y + 0.13`) with Mint's
+    //     exact mouth-anchored wrist height so her softly cupped hand politely covers her MOUTH (never facepalming!)
+    if (yawn > 0.01 && !recentlyTyping && scruff < 0.1 && peek < 0.1 && privacy < 0.2 && this.headBone) {
+      let mouthPos: THREE.Vector3;
+      if (this.uplipM && this.lolipM) {
+        this.uplipM.bone.getWorldPosition(TMP_V1);
+        this.lolipM.bone.getWorldPosition(TMP_V2);
+        mouthPos = TMP_V1.add(TMP_V2).multiplyScalar(0.5);
+      } else {
+        const hw = this.headBone.bone.getWorldPosition(TMP_V1);
+        mouthPos = hw.add(TMP_V2.set(0, -0.03, 0.22));
+      }
+      // Wrist sits cleanly below her chin & to her left (+X) so palm/fingers gently cup right over her mouth
+      this.goalL.lerp(TMP_V4.set(mouthPos.x + 0.11, mouthPos.y - 0.22, mouthPos.z + 0.08), yawn);
+      this.fingerL.lerp(TMP_V4.set(-0.52, 0.78, -0.35).normalize(), yawn).normalize();
+      this.handBackL.lerp(TMP_V4.set(0.28, 0.12, 0.95).normalize(), yawn).normalize();
+      this.tmpPoleL.set(0.62, -0.76, 0.18).normalize();
+      this.customPoleL = this.tmpPoleL;
+      ikBlends.L = Math.max(ikBlends.L, yawn);
+    }
+
+    // 0) Angry crossed-arms pose: fold forearms snugly UNDER her chest/bust (never cutting across her bust!)
+    if (crossBlend > 0.01 && privacy < 0.2 && peek < 0.1 && scruff < 0.1 && this.armL && this.armR) {
+      const shL = this.armL.upper.getWorldPosition(TMP_V1);
+      const shR = this.armR.upper.getWorldPosition(TMP_V2);
+      const chestX = (shL.x + shR.x) * 0.5;
+      let underY = (shL.y + shR.y) * 0.5 - 0.30;
+      let underZ = (shL.z + shR.z) * 0.5 + 0.26;
+
+      // Anchor cleanly beneath her live bust bone heights so arms rest right under her chest
+      let bustSumY = 0;
+      let bustSumZ = 0;
+      let bustCount = 0;
+      for (const br of this.breastRigs) {
+        if (br.depth !== 0) continue;
+        const bp = br.rig.bone.getWorldPosition(TMP_V3);
+        bustSumY += bp.y;
+        bustSumZ += bp.z;
+        bustCount++;
+      }
+      if (bustCount > 0) {
+        const bustY = bustSumY / bustCount;
+        const bustZ = bustSumZ / bustCount;
+        underY = Math.min(underY, bustY - 0.115);
+        underZ = Math.max(underZ, bustZ + 0.135);
+      }
+
+      // Cross forearms neatly beneath chest: left wrist tucked slightly behind, right wrist in front
+      this.goalL.lerp(TMP_V4.set(chestX - 0.16, underY + 0.014, underZ + 0.01), crossBlend);
+      this.goalR.lerp(TMP_V4.set(chestX + 0.16, underY - 0.012, underZ + 0.05), crossBlend);
+      this.fingerL.lerp(TMP_V4.set(-0.94, 0.05, -0.34).normalize(), crossBlend).normalize();
+      this.fingerR.lerp(TMP_V4.set(0.94, 0.05, -0.34).normalize(), crossBlend).normalize();
+      this.handBackL.lerp(TMP_V4.set(0.10, 0.36, 0.93).normalize(), crossBlend).normalize();
+      this.handBackR.lerp(TMP_V4.set(-0.10, 0.36, 0.93).normalize(), crossBlend).normalize();
+
+      // Angle elbows down & slightly forward/out so forearms sweep cleanly under her chest
+      this.tmpPoleL.set(0.84, -0.48, 0.25).normalize();
+      this.tmpPoleR.set(-0.84, -0.48, 0.25).normalize();
+      this.customPoleL = this.tmpPoleL;
+      this.customPoleR = this.tmpPoleR;
+    }
+
+    // 1) Thinking pose: right hand (armR) raises index finger near chin/cheek while left hand (armL) cradles her right elbow
+    if (thinking > 0.01 && !recentlyTyping && scruff < 0.1 && peek < 0.1 && privacy < 0.2 && this.headBone && this.armL && this.armR) {
+      const hw = this.headBone.bone.getWorldPosition(TMP_V1);
+      const shL = this.armL.upper.getWorldPosition(TMP_V2);
+      const shR = this.armR.upper.getWorldPosition(TMP_V3);
+      const chestY = (shL.y + shR.y) * 0.5;
+      const chestZ = (shL.z + shR.z) * 0.5;
+      const tap = Math.sin(elapsed * 2.4) * 0.008;
+
+      // Right hand (screen-left): wrist cleanly below & beside chin, index finger gently tapping cheek/chin
+      this.goalR.lerp(TMP_V4.set(hw.x - 0.13, hw.y - 0.11 + tap, hw.z + 0.22), thinking);
+      this.fingerR.lerp(TMP_V4.set(0.36, 0.88, -0.30).normalize(), thinking).normalize();
+      this.handBackR.lerp(TMP_V4.set(-0.62, 0.16, 0.77).normalize(), thinking).normalize();
+
+      // Left hand (screen-right): crosses softly across torso to support her thinking right elbow
+      this.goalL.lerp(TMP_V4.set(hw.x - 0.14, chestY - 0.24, chestZ + 0.22), thinking);
+      this.fingerL.lerp(TMP_V4.set(-0.92, 0.12, 0.37).normalize(), thinking).normalize();
+      this.handBackL.lerp(TMP_V4.set(0.12, 0.55, 0.82).normalize(), thinking).normalize();
+
+      this.tmpPoleR.set(-0.55, -0.82, 0.15).normalize();
+      this.tmpPoleL.set(0.72, -0.65, 0.24).normalize();
+      this.customPoleR = this.tmpPoleR;
+      this.customPoleL = this.tmpPoleL;
+      ikBlends.L = Math.max(ikBlends.L, thinking);
+      ikBlends.R = Math.max(ikBlends.R, thinking);
+    }
+
+    // 2) Sleeping pose: cozy folded-arm pillow resting cleanly ON TOP OF the keyboard directly beneath her cheek
+    if (sleep > 0.01 && scruff < 0.1 && peek < 0.1 && privacy < 0.2 && this.headBone) {
+      const headW = this.headBone.bone.getWorldPosition(TMP_V1);
+      const keyTopY = Math.max(s.restLeft.y, s.restRight.y);
+      const keyZ = (s.restLeft.z + s.restRight.z) * 0.5;
+      const breath = Math.sin(elapsed * 1.15) * 0.005 * sleep;
+      const armY = keyTopY + 0.085 + breath;
+      const armZ = keyZ - 0.06;
+
+      // Wide cozy folded-arm cushion resting on top of the keycaps right beneath her resting cheek
+      this.goalL.lerp(TMP_V4.set(headW.x - 0.13, armY + 0.012, armZ + 0.045), sleep);
+      this.goalR.lerp(TMP_V4.set(headW.x + 0.13, armY - 0.004, armZ - 0.045), sleep);
+      this.fingerL.lerp(TMP_V4.set(-0.94, -0.05, 0.34).normalize(), sleep).normalize();
+      this.fingerR.lerp(TMP_V4.set(0.94, -0.05, 0.34).normalize(), sleep).normalize();
+      this.handBackL.lerp(TMP_V4.set(0, 0.88, 0.47).normalize(), sleep).normalize();
+      this.handBackR.lerp(TMP_V4.set(0, 0.88, 0.47).normalize(), sleep).normalize();
+
+      this.tmpPoleL.set(0.94, -0.14, 0.20).normalize();
+      this.tmpPoleR.set(-0.94, -0.14, 0.20).normalize();
+      this.customPoleL = this.tmpPoleL;
+      this.customPoleR = this.tmpPoleR;
+    }
+
+    // 3) Side peek pose: lower arm stays completely neutral/relaxed, while the upper arm stretches all the way up
+    //    and waves confidently to say hi with a straight, natural wrist!
+    if (peek > 0.01 && privacy < 0.4) {
+      const leftIsUpper = s.peekSign > 0;
+      const upperArm = leftIsUpper ? this.armL : this.armR;
+      const waveRate = 4.2 + wave * 1.5;
+      this.peekWavePhase = (this.peekWavePhase + frame.dt * waveRate) % (Math.PI * 2);
+      const waveSwing = Math.sin(this.peekWavePhase);
+      const waveBob = Math.cos(this.peekWavePhase);
+
+      if (upperArm) {
+        const shUpper = upperArm.upper.getWorldPosition(TMP_V1);
+        const reachLen = (upperArm.lenA + upperArm.lenB) * 0.93;
+        // Stretch high and confidently upward & slightly inward (completely clear of face), waving cheerfully
+        const dir = TMP_V2.set(
+          peekInwardDir * (0.26 + waveSwing * (0.11 + wave * 0.06)),
+          0.94 + waveBob * 0.025,
+          0.18,
+        ).normalize();
+        const waveGoal = TMP_V3.copy(shUpper).addScaledVector(dir, reachLen);
+        // Physically natural wrist follow-through: small phase-lagged lateral wave (~6-8°) in the palm plane
+        const wristLag = Math.sin(this.peekWavePhase - 0.65);
+        const waveFinger = TMP_V4.set(
+          dir.x + peekInwardDir * wristLag * (0.08 + wave * 0.045),
+          dir.y,
+          dir.z,
+        ).normalize();
+        // Pure camera-facing palm (back of hand facing -Z) with zero sideways wrist twist
+        const waveBack = TMP_V5.set(0, 0, -1);
+
+        if (leftIsUpper) {
+          this.goalL.lerp(waveGoal, peek);
+          this.fingerL.lerp(waveFinger, peek).normalize();
+          this.handBackL.lerp(waveBack, peek).normalize();
+          this.tmpPoleL.set(s.peekSign * 0.35, -0.82, -0.45).normalize();
+          this.customPoleL = this.tmpPoleL;
+          // Keep lower arm (armR) completely neutral!
+          ikBlends.R = 0;
+        } else {
+          this.goalR.lerp(waveGoal, peek);
+          this.fingerR.lerp(waveFinger, peek).normalize();
+          this.handBackR.lerp(waveBack, peek).normalize();
+          this.tmpPoleR.set(s.peekSign * 0.35, -0.82, -0.45).normalize();
+          this.customPoleR = this.tmpPoleR;
+          // Keep lower arm (armL) completely neutral!
+          ikBlends.L = 0;
+        }
+      }
+    }
+
+    // 4) Chest/bust vs. forearm collision pass: push active arm goals cleanly clear of her bust & sternum
+    //    so forearms never clip into her chest in any pose (angry cross, thinking, typing, sleep, etc.)!
+    if (peek < 0.2 && privacy < 0.3) {
+      let hasBustL = false;
+      let hasBustR = false;
+      for (const br of this.breastRigs) {
+        if (br.depth !== 0) continue;
+        if (br.side > 0) {
+          br.rig.bone.getWorldPosition(this.tmpBustL);
+          this.tmpBustL.z += 0.05;
+          hasBustL = true;
+        } else {
+          br.rig.bone.getWorldPosition(this.tmpBustR);
+          this.tmpBustR.z += 0.05;
+          hasBustR = true;
+        }
+      }
+      const hasChest = this.chestColliderBone !== null;
+      if (this.chestColliderBone) {
+        this.chestColliderBone.getWorldPosition(this.tmpChestCenter);
+        this.tmpChestCenter.y += 0.03;
+        this.tmpChestCenter.z += 0.04;
+      }
+
+      const pushGoalClearOfSphere = (
+        shoulder: THREE.Vector3,
+        goal: THREE.Vector3,
+        center: THREE.Vector3,
+        minDist: number,
+      ): void => {
+        // Check forearm approximation (midpoint between shoulder & wrist -> wrist) against chest sphere
+        this.tmpForeA.lerpVectors(shoulder, goal, 0.45);
+        this.tmpSeg.subVectors(goal, this.tmpForeA);
+        const lenSq = this.tmpSeg.lengthSq();
+        const tSeg =
+          lenSq > 1e-8
+            ? clamp(this.tmpDiff.subVectors(center, this.tmpForeA).dot(this.tmpSeg) / lenSq, 0, 1)
+            : 1;
+        this.tmpForeB.copy(this.tmpForeA).addScaledVector(this.tmpSeg, tSeg);
+        this.tmpDiff.subVectors(this.tmpForeB, center);
+        const d = this.tmpDiff.length();
+        if (d < minDist) {
+          const push = minDist - d;
+          if (d > 1e-5) {
+            this.tmpDiff.multiplyScalar(1 / d);
+          } else {
+            this.tmpDiff.set(0, -0.35, 0.94);
+          }
+          // Prefer pushing forward (+Z) and slightly down (-Y) so forearms clear the front/underside of her chest
+          goal.x += this.tmpDiff.x * push * 0.45;
+          goal.y += Math.min(0.15, this.tmpDiff.y) * push * 0.85;
+          goal.z += Math.max(0.55, this.tmpDiff.z) * push;
+        }
+      };
+
+      const armPairs: Array<[typeof this.armL, THREE.Vector3, number]> = [
+        [this.armL, this.goalL, ikBlends.L],
+        [this.armR, this.goalR, ikBlends.R],
+      ];
+      for (const [arm, goal, blend] of armPairs) {
+        if (!arm || blend < 0.05) continue;
+        const shW = arm.upper.getWorldPosition(TMP_V1);
+        if (hasBustL) pushGoalClearOfSphere(shW, goal, this.tmpBustL, 0.145);
+        if (hasBustR) pushGoalClearOfSphere(shW, goal, this.tmpBustR, 0.145);
+        if (hasChest) pushGoalClearOfSphere(shW, goal, this.tmpChestCenter, 0.165);
+      }
+    }
+  }
+
+  private updateFacialExpressions(s: CustomModelUpdateState, frame: BaseFrameContext): void {
+    const { dt, elapsed, sleep, drowsy, yawn, cross, boop, chin, happy, curious, tailPoke, thinking, scruff, peek } = frame;
+    const peekHover = (s.peekHover ?? 0) * peek;
+
+    // Mint's signature NTE expressions: warm playful grin in idle & peek, thoughtful "hmm..." when thinking,
+    // peaceful cat-nap expression when asleep, and cute non-clipping pout when cross!
+    const wantSmile = clamp(
+      0.20 * (1 - cross) * (1 - yawn) * (1 - thinking * 0.85) +
+        sleep * 0.10 +
+        peek * 0.30 +
+        peekHover * 0.25 +
+        happy * 0.78 +
+        chin * 0.72 +
+        s.petEnergy * 0.55 -
+        cross * 0.55 -
+        thinking * 0.14,
+      -0.45,
+      1.0,
+    );
+    const wantMouthOpen = clamp(
+      Math.max(
+        yawn * 1.0,
+        boop * 0.45,
+        tailPoke * 0.52,
+        scruff * 0.35,
+        happy * 0.24,
+        peekHover * 0.14,
+        thinking * (0.03 + Math.max(0, Math.sin(elapsed * 1.4)) * 0.03),
+        sleep * (0.06 + Math.max(0, Math.sin(elapsed * 1.15)) * 0.07),
+      ),
+      0,
+      1,
+    );
+    const wantFrown = clamp(cross * 1.0 + (1 - cross) * thinking * 0.16, 0, 1);
+    const wantRaise = clamp(
+      Math.max(
+        curious * 0.80,
+        peek * 0.26 + peekHover * 0.22,
+        boop * 0.70,
+        tailPoke * 0.80,
+        yawn * 0.45,
+        happy * 0.38,
+        s.lookY * 0.24,
+      ),
+      0,
+      1,
+    );
+
+    const smile = this.sSmile.step(wantSmile, dt);
+    const mouthOpen = this.sMouthOpen.step(wantMouthOpen, dt);
+    const frown = this.sBrowFrown.step(wantFrown, dt);
+    const raise = this.sBrowRaise.step(wantRaise, dt);
+
+    // Calibrated directly to Mint's measured eye aperture (~0.062) & lip gap (~0.0053)
+    const browUnit = this.eyeAperture * 0.55;
+    const lipUnit = Math.max(0.004, this.lipGap);
+
+    // Eyebrows: 0 = inner, 1 = mid, 2 = outer (expressive NTE anime brows)
+    const drowsyDrop = (drowsy * 0.12 + sleep * 0.18) * browUnit;
+    const thinkAsym = thinking * 0.22 * browUnit;
+    for (let i = 0; i < 3; i++) {
+      const innerFactor = i === 0 ? 1.0 : i === 1 ? 0.55 : 0.15;
+      const outerFactor = i === 2 ? 1.0 : i === 1 ? 0.45 : 0.0;
+      const upL =
+        raise * 0.20 * browUnit -
+        frown * 0.50 * browUnit * innerFactor +
+        frown * 0.18 * browUnit * outerFactor -
+        drowsyDrop +
+        thinkAsym;
+      const upR =
+        raise * 0.20 * browUnit -
+        frown * 0.50 * browUnit * innerFactor +
+        frown * 0.18 * browUnit * outerFactor -
+        drowsyDrop -
+        thinkAsym * 0.65;
+      const inShift = frown * 0.11 * browUnit * innerFactor;
+      offsetFaceBone(this.browL[i], -inShift, upL, 0);
+      offsetFaceBone(this.browR[i], inShift, upR, 0);
+    }
+
+    // Mouth master subtle jaw settle on open mouth / yawn
+    offsetFaceBone(this.mouthMaster, 0, -mouthOpen * 0.24 * lipUnit, -mouthOpen * 0.08 * lipUnit);
+
+    // Mouth corners & cheeks: anatomically proportioned to lipGap so smiles look natural & pouts never invert lips
+    const cornerUp = smile * 0.48 * lipUnit - mouthOpen * 0.18 * lipUnit - cross * 0.58 * lipUnit;
+    const cornerOut = (smile * 0.42 - mouthOpen * 0.45 - thinking * 0.22 - cross * 0.35) * lipUnit;
+    offsetFaceBone(this.colipL, cornerOut, cornerUp, cross * 0.18 * lipUnit);
+    offsetFaceBone(this.colipR, -cornerOut, cornerUp, cross * 0.18 * lipUnit);
+    offsetFaceBone(this.zuibaL, cornerOut * 0.75, cornerUp * 0.75, cross * 0.15 * lipUnit);
+    offsetFaceBone(this.zuibaR, -cornerOut * 0.75, cornerUp * 0.75, cross * 0.15 * lipUnit);
+
+    // Warm cheek lift on smile / petting / chin scratch, and soft cute cheek puff when pouting
+    const cheekLift = Math.max(0, smile) * 0.68 * lipUnit + cross * 0.16 * lipUnit;
+    const cheekPuffOut = cross * 0.60 * lipUnit;
+    const cheekPuffFwd = cheekLift * 0.35 + cross * 0.65 * lipUnit;
+    offsetFaceBone(this.cheekL, cheekPuffOut, cheekLift, cheekPuffFwd);
+    offsetFaceBone(this.cheekR, -cheekPuffOut, cheekLift, cheekPuffFwd);
+
+    // Upper lip & upper teeth: subtle lift on smile/open, gentle arch on pout (never clipping lower lip)
+    const upLipLift = (mouthOpen * 0.48 + Math.max(0, smile) * 0.18 + cross * 0.20) * lipUnit;
+    const upLipFwd = (cross * 0.28 + mouthOpen * 0.10) * lipUnit;
+    offsetFaceBone(this.uplipM, 0, upLipLift, upLipFwd);
+    offsetFaceBone(this.uplip01L, 0, upLipLift * 0.78 - cross * 0.08 * lipUnit, upLipFwd * 0.85);
+    offsetFaceBone(this.uplip01R, 0, upLipLift * 0.78 - cross * 0.08 * lipUnit, upLipFwd * 0.85);
+    offsetFaceBone(this.uplip02L, cornerOut * 0.45, upLipLift * 0.38 + cornerUp * 0.55, upLipFwd * 0.45);
+    offsetFaceBone(this.uplip02R, -cornerOut * 0.45, upLipLift * 0.38 + cornerUp * 0.55, upLipFwd * 0.45);
+    offsetFaceBone(this.yachiUp, 0, mouthOpen * 0.12 * lipUnit, 0);
+
+    // Lower lip & lower teeth: clean drop on yawn/surprise, gentle non-intersecting pout (< 0.4 * lipGap!)
+    const loDrop = mouthOpen * 2.55 * lipUnit;
+    const poutUp = (cross * 0.32 + thinking * 0.14) * lipUnit;
+    const poutFwd = (cross * 0.34 + thinking * 0.12) * lipUnit;
+    offsetFaceBone(this.lolipM, 0, -loDrop + poutUp, poutFwd);
+    offsetFaceBone(this.lolip01L, 0, -loDrop * 0.85 + poutUp * 0.75, poutFwd * 0.8);
+    offsetFaceBone(this.lolip01R, 0, -loDrop * 0.85 + poutUp * 0.75, poutFwd * 0.8);
+    offsetFaceBone(this.lolip02L, cornerOut * 0.40, -loDrop * 0.52 + cornerUp * 0.45, 0);
+    offsetFaceBone(this.lolip02R, -cornerOut * 0.40, -loDrop * 0.52 + cornerUp * 0.45, 0);
+    offsetFaceBone(this.yachiLo, 0, -loDrop * 0.78, -mouthOpen * 0.15 * lipUnit);
+  }
+
   protected override onUpdatePostHumanoid(s: CustomModelUpdateState, frame: BaseFrameContext): void {
-    const { dt, elapsed, privacy, sleep, drowsy, peek, peekSlip, scruff, scruffSwing, scruffBob, dragVelX, dragVelY, cross, happy, chin, boop, curious, tailPoke } = frame;
+    const {
+      dt,
+      elapsed,
+      privacy,
+      sleep,
+      drowsy,
+      peek,
+      peekSlip,
+      scruff,
+      scruffSwing,
+      scruffBob,
+      dragVelX,
+      dragVelY,
+      cross,
+      happy,
+      chin,
+      boop,
+      curious,
+      tailPoke,
+      thinking,
+      idleLife,
+      typingAmt,
+      stretch,
+      yawn,
+      lean,
+      bodyX,
+      wobble,
+    } = frame;
 
-    // Clavicle follow-through when typing/reaching + subtle finger tap curl on press
-    const reachL = this.armL ? clamp((this.goalL.y - (this.basePos.y + 1.0)) * 0.35, -0.08, 0.14) * frame.typingAmt : 0;
-    const reachR = this.armR ? clamp((this.goalR.y - (this.basePos.y + 1.0)) * 0.35, -0.08, 0.14) * frame.typingAmt : 0;
-    if (this.shoulderL && frame.privacy < 0.2 && peek < 0.1 && sleep < 0.2) {
-      applyBoneAngles(this.shoulderL, -0.06 * frame.typingAmt, 0.06 * frame.typingAmt, reachL);
-    }
-    if (this.shoulderR && frame.privacy < 0.2 && peek < 0.1 && sleep < 0.2) {
-      applyBoneAngles(this.shoulderR, -0.06 * frame.typingAmt, -0.06 * frame.typingAmt, -reachR);
-    }
-
-    const pressCurlL = (this.armL?.press.x ?? 0) * 0.34 * frame.typingAmt;
-    const pressCurlR = (this.armR?.press.x ?? 0) * 0.34 * frame.typingAmt;
-    for (const f of this.fingerTapL) {
-      TMP_Q1.setFromAxisAngle(f.curlAxis, pressCurlL);
-      f.bone.quaternion.copy(f.rest).multiply(TMP_Q1);
-    }
-    for (const f of this.fingerTapR) {
-      TMP_Q1.setFromAxisAngle(f.curlAxis, pressCurlR);
-      f.bone.quaternion.copy(f.rest).multiply(TMP_Q1);
-    }
-
-    // Secondary physics on long hair, skirt frills & ribbons (weight + inertia + bounce)
-    const targetLagX = clamp(
-      -this.sBodyX.v * 0.18 + scruffSwing * 0.16 - dragVelX * 0.04 + frame.wobble * 0.08,
-      -0.38,
-      0.38,
-    );
-    const targetLagY = clamp(
-      -this.sHop.v * 0.16 - this.sSquash.v * 0.08 + scruff * 0.10 + scruffBob * 0.10,
-      -0.32,
-      0.38,
-    );
-    const hairLagX = this.sHairLagX.step(targetLagX, dt);
-    const hairLagY = this.sHairLagY.step(targetLagY, dt);
-    const skirtLag = this.sSkirtLag.step(targetLagY * 0.9 - this.sHop.v * 0.10, dt);
-
-    const breeze = Math.sin(elapsed * 1.65) * 0.025 * (1 - sleep * 0.7);
-    for (const hb of this.hairBones) {
-      const w = 0.04 + hb.depth * 0.035;
-      const wave = Math.sin(elapsed * 2.1 - hb.depth * 0.55 + hb.side * 0.9) * 0.022 * (1 - sleep * 0.7);
-      TMP_EULER.set(
-        (hairLagY + wave) * w * 2.2,
-        0,
-        (hairLagX + breeze + hb.side * Math.abs(hairLagY) * 0.35) * w * 2.4,
-        'XYZ',
+    // 1) Full spine chain: animate Bip001-Spine2 (upper chest, 13,278 verts!) + Neck + Head counter-lift.
+    // IMPORTANT: keep Spine2 forward pitch strictly ZERO during sleep (only gentle breath rise) so her cheek
+    // stays resting cleanly ON TOP of her folded forearms above the keyboard instead of dipping into keycaps!
+    if (this.spineUpperRig) {
+      const awake = 1 - sleep;
+      const chestBreath =
+        Math.sin(elapsed * 2.15 - 0.15) * 0.022 * idleLife + Math.sin(elapsed * 1.15) * 0.012 * sleep;
+      const chestPitch = clamp(
+        (-lean * 0.14 + stretch * 0.14 + yawn * 0.05 - cross * 0.03) * awake + chestBreath,
+        -0.18,
+        0.22,
       );
-      TMP_Q1.setFromEuler(TMP_EULER);
-      hb.bone.quaternion.copy(hb.restQuat).multiply(TMP_Q1);
-    }
-    for (const sb of this.skirtBones) {
-      const w = 0.05 + sb.depth * 0.04;
-      const flutter = Math.sin(elapsed * 2.5 - sb.depth * 0.5 + sb.side) * 0.018 * (1 - sleep * 0.75);
-      TMP_EULER.set(
-        (skirtLag + flutter) * w * 2.0,
-        0,
-        (hairLagX * 0.65 + sb.side * Math.max(0, skirtLag) * 0.4) * w * 1.8,
-        'XYZ',
+      const chestYaw = clamp(
+        (Math.sin(elapsed * 1.15) * 0.024 * idleLife + this.sHeadYaw.x * 0.16 + tailPoke * 0.10) * awake,
+        -0.22,
+        0.22,
       );
-      TMP_Q1.setFromEuler(TMP_EULER);
-      sb.bone.quaternion.copy(sb.restQuat).multiply(TMP_Q1);
+      const chestRoll = clamp(
+        (-bodyX * 0.10 +
+          Math.cos(elapsed * 1.15) * 0.022 * idleLife +
+          wobble * 0.08 -
+          scruffSwing * 0.08 +
+          curious * 0.05) *
+          awake,
+        -0.20,
+        0.20,
+      );
+      applyBoneAngles(this.spineUpperRig, chestPitch, chestYaw, chestRoll);
     }
 
-    // Subtle cat-ear expressiveness (perk when petted/curious/happy/cross, droop when drowsy/asleep/held)
-    const earDroop = -sleep * 0.22 - drowsy * 0.12 - scruff * 0.10 - boop * 0.16 + cross * 0.14 + curious * 0.16 + happy * 0.10;
-    const earTwitchL = Math.sin(elapsed * 2.3) * 0.03 * frame.idleLife + Math.sin(elapsed * 9.0) * 0.06 * Math.max(s.petEnergy, happy, chin);
-    const earTwitchR = Math.cos(elapsed * 2.1 + 0.7) * 0.03 * frame.idleLife + Math.cos(elapsed * 9.0) * 0.06 * Math.max(s.petEnergy, happy, chin);
-    applyBoneAngles(this.earL, earDroop * 0.4, 0, earDroop + earTwitchL);
-    applyBoneAngles(this.earR, earDroop * 0.4, 0, -earDroop - earTwitchR);
+    if (this.neckRig) {
+      const neckPitch = clamp(
+        this.sHeadPitch.x * 0.32 + typingAmt * 0.08 + thinking * 0.05 - sleep * 0.04,
+        -0.24,
+        0.24,
+      );
+      const neckYaw = clamp(this.sHeadYaw.x * 0.32 + sleep * 0.06, -0.24, 0.24);
+      const neckRoll =
+        Math.sin(elapsed * 1.15) * 0.028 * idleLife +
+        curious * 0.08 +
+        thinking * 0.07 +
+        sleep * 0.14 -
+        s.peekSign * 0.10 * peek;
+      applyBoneAngles(this.neckRig, neckPitch, neckYaw, neckRoll);
+    }
+    if (this.headBone && typingAmt > 0.01 && sleep < 0.2) {
+      // Counter-lift head slightly during typing so bangs don't cover her eyes
+      TMP_Q1.setFromAxisAngle(this.headBone.axisPitchFwd, 0.07 * typingAmt);
+      this.headBone.bone.quaternion.multiply(TMP_Q1);
+    }
 
-    const chain = this.tailChain;
-    if (!chain) return;
+    // 2) Alive pelvis contrapposto hip sway & grounded leg/foot/toe life (zero double-pelvis stacking!)
+    const hipSway =
+      Math.sin(elapsed * 1.15) * 0.044 * idleLife + Math.sin(elapsed * 5.2) * 0.030 * happy * (1 - peek);
+    const hipTwist = Math.cos(elapsed * 1.15) * 0.034 * idleLife;
+    const hipBreath = Math.sin(elapsed * 2.15) * 0.015 * idleLife;
+    applyBoneAngles(this.pelvisRig, hipBreath, hipTwist, hipSway);
 
-    updateAncestorChainWorld(chain.bones[0], this.root);
+    if (scruff < 0.04 && Math.abs(frame.hopY) < 0.04) {
+      const kneeFlexL = Math.max(0, hipSway) * 1.15 + Math.sin(elapsed * 2.15) * 0.014 * idleLife;
+      const kneeFlexR = Math.max(0, -hipSway) * 1.15 + Math.cos(elapsed * 2.15) * 0.014 * idleLife;
+      applyBoneAngles(this.thighL, kneeFlexL * 0.45, 0, -hipSway * 0.60);
+      applyBoneAngles(this.thighR, kneeFlexR * 0.45, 0, -hipSway * 0.60);
+      applyBoneAngles(this.shinL, -kneeFlexL * 0.85, 0, 0);
+      applyBoneAngles(this.shinR, -kneeFlexR * 0.85, 0, 0);
+      applyBoneAngles(this.footL, kneeFlexL * 0.35, 0, hipSway * 0.35);
+      applyBoneAngles(this.footR, kneeFlexR * 0.35, 0, hipSway * 0.35);
+      // Plant toes counter-angled to ankle pitch so shoes stay flat on the floor
+      applyBoneAngles(this.toeL, -kneeFlexL * 0.28, 0, 0);
+      applyBoneAngles(this.toeR, -kneeFlexR * 0.28, 0, 0);
+      // Character-aligned hip/thigh muscle follow-through (zero cross-axis twisting!)
+      applyBoneAngles(this.buttL, -kneeFlexL * 0.20, 0, hipSway * 0.25);
+      applyBoneAngles(this.buttR, -kneeFlexR * 0.20, 0, hipSway * 0.25);
+      applyBoneAngles(this.upperLegMuscleL, kneeFlexL * 0.20, 0, -hipSway * 0.25);
+      applyBoneAngles(this.upperLegMuscleR, kneeFlexR * 0.20, 0, -hipSway * 0.25);
+    } else {
+      // Natural pointed/relaxed toes while dangling in scruff or hopping
+      const toePoint = clamp(scruff * 0.32 + Math.max(0, frame.hopY) * 0.45, 0, 0.42);
+      const hipLift = clamp(scruff * 0.24 + Math.max(0, frame.hopY) * 0.40, 0, 0.40);
+      applyBoneAngles(this.footL, -toePoint * 0.6, 0, 0);
+      applyBoneAngles(this.footR, -toePoint * 0.6, 0, 0);
+      applyBoneAngles(this.toeL, -toePoint * 0.45, 0, 0);
+      applyBoneAngles(this.toeR, -toePoint * 0.45, 0, 0);
+      applyBoneAngles(this.buttL, -hipLift * 0.35, 0, 0);
+      applyBoneAngles(this.buttR, -hipLift * 0.35, 0, 0);
+      applyBoneAngles(this.upperLegMuscleL, hipLift * 0.35, 0, 0);
+      applyBoneAngles(this.upperLegMuscleR, hipLift * 0.35, 0, 0);
+    }
 
+    // 3) Facial expressions (all 46 face bones: eyebrows, eyelids, eye corners, mouth, lips, cheeks, teeth)
+    this.updateFacialExpressions(s, frame);
+
+    // 4) Clavicle follow-through when typing/reaching + subtle breathing shoulder lift
+    const mousingR = this.isPointerActive(s) && !this.hasSlotActive(this.armSlot.L, elapsed, 0.50);
+    const reachL = this.armL ? clamp((this.goalL.y - (this.basePos.y + 1.0)) * 0.35, -0.08, 0.14) * typingAmt : 0;
+    const reachR = this.armR ? clamp((this.goalR.y - (this.basePos.y + 1.0)) * 0.35, -0.08, 0.14) * typingAmt : 0;
+    const shBreath = Math.sin(elapsed * 2.15 - 0.3) * 0.022 * idleLife;
+    if (this.shoulderL && privacy < 0.2 && peek < 0.1 && sleep < 0.2) {
+      applyBoneAngles(this.shoulderL, -0.06 * typingAmt, 0.08 * typingAmt, reachL + shBreath);
+    }
+    if (this.shoulderR && privacy < 0.2 && peek < 0.1 && sleep < 0.2) {
+      applyBoneAngles(
+        this.shoulderR,
+        -0.06 * typingAmt,
+        -(mousingR ? 0.20 : 0.08) * typingAmt,
+        -reachR - shBreath - (mousingR ? 0.10 : 0),
+      );
+    }
+
+    // 5) Alive 10-finger animation: mirror the open left hand onto the right hand when typing/mousing/peeking/thinking/sleeping,
+    // then apply pose-accurate finger curl for each state!
+    const activeR = clamp(mousingR ? 1 : typingAmt, 0, 1);
+    const activeL = clamp(typingAmt, 0, 1);
+    const openPoseBlend = clamp(Math.max(thinking, sleep), 0, 1);
+    const pressCurlL = (this.armL?.press.x ?? 0) * 0.24 * activeL;
+    const pressCurlR = (this.armR?.press.x ?? 0) * 0.22 * activeR;
+    const emoteCurl = cross * 0.55 - (stretch * 0.28 + boop * 0.22);
+    const leftIsUpperPeek = s.peekSign > 0;
+    // During peek: upper hand waves openly to say hi; lower arm/hand stays completely neutral!
+    const peekWaveL = peek * (leftIsUpperPeek ? 1 : 0);
+    const peekWaveR = peek * (leftIsUpperPeek ? 0 : 1);
+
+    for (const [joints, activeHand, pressCurl, sidePhase, isMouseHand, isRightHand, peekWave] of [
+      [this.fingerJointsL, activeL, pressCurlL, 0, false, false, peekWaveL],
+      [this.fingerJointsR, activeR, pressCurlR, 1.4, mousingR, true, peekWaveR],
+    ] as const) {
+      const seg0Arch = (isMouseHand ? -0.10 : 0.20) * activeHand;
+      const seg1Arch = (isMouseHand ? 0.18 : 0.34) * activeHand;
+      const seg2Arch = (isMouseHand ? 0.16 : 0.22) * activeHand;
+      const openBlend = clamp(Math.max(activeHand, openPoseBlend, peekWave), 0, 1);
+      for (const f of joints) {
+        const idleWave = Math.sin(elapsed * 2.15 - f.fingerIdx * 0.42 + sidePhase) * 0.055 * idleLife;
+        const pressFactor = f.fingerIdx === 0 ? 0.25 : f.fingerIdx === 4 ? 0.45 : 1.0;
+        const outerMouseHug = isMouseHand && f.fingerIdx >= 3 && f.segIdx >= 1 ? 0.14 * activeHand : 0;
+        const segBase =
+          (f.segIdx === 0 ? seg0Arch : f.segIdx === 1 ? seg1Arch : seg2Arch) + outerMouseHug;
+        let curl =
+          segBase * (f.fingerIdx === 0 ? 0.30 : 1.0) +
+          pressCurl * pressFactor +
+          idleWave +
+          emoteCurl * (f.fingerIdx === 0 ? 0.4 : 1.0);
+
+        // Side peek: confident open waving fingers with gentle phase-lagged follow-through
+        if (peekWave > 0.01) {
+          const waveRipple = Math.sin(this.peekWavePhase - 1.05 - f.fingerIdx * 0.28) * 0.055;
+          curl += (0.04 + waveRipple) * peekWave * (f.fingerIdx === 0 ? 0.30 : 1.0);
+        }
+
+        // Thinking: right hand extends index finger softly near cheek while curling middle/ring/pinky;
+        // left hand softly cups her right elbow
+        if (thinking > 0.01 && !frame.recentlyTyping) {
+          if (isRightHand) {
+            if (f.fingerIdx === 1) {
+              // Index finger gently extended with subtle thoughtful tap
+              const tapCurl = 0.08 + Math.sin(elapsed * 2.4) * 0.05;
+              curl += tapCurl * thinking;
+            } else if (f.fingerIdx === 0) {
+              curl += 0.26 * thinking;
+            } else {
+              // Middle, ring, pinky softly curled into palm
+              const thinkSeg = f.segIdx === 0 ? 0.46 : f.segIdx === 1 ? 0.76 : 0.58;
+              curl += thinkSeg * thinking;
+            }
+          } else {
+            const cupSeg = f.fingerIdx === 0 ? 0.16 : f.segIdx === 0 ? 0.20 : f.segIdx === 1 ? 0.34 : 0.26;
+            curl += cupSeg * thinking;
+          }
+        }
+
+        // Yawn: politely cup the mouth-covering left hand with gently curved fingers
+        if (yawn > 0.01 && !isRightHand && !frame.recentlyTyping) {
+          const yawnSeg = f.fingerIdx === 0 ? 0.18 : f.segIdx === 0 ? 0.22 : f.segIdx === 1 ? 0.36 : 0.28;
+          curl += yawnSeg * yawn;
+        }
+
+        // Sleeping: cozy relaxed curl with gentle slow breathing relaxation
+        if (sleep > 0.01) {
+          const sleepBreathCurl = Math.sin(elapsed * 1.15) * 0.03;
+          const sleepSeg =
+            f.fingerIdx === 0
+              ? 0.20
+              : f.segIdx === 0
+                ? 0.24
+                : f.segIdx === 1
+                  ? 0.46
+                  : 0.38;
+          curl += (sleepSeg + sleepBreathCurl) * sleep;
+        }
+
+        let thumbSplay = 0;
+        if (isMouseHand && f.fingerIdx === 0) {
+          // Lift thumb up out of the mouse body and wrap it gently around the mouse's right side
+          const lift = f.segIdx === 0 ? -0.48 : f.segIdx === 1 ? -0.20 : -0.05;
+          thumbSplay = (f.segIdx === 0 ? 0.30 : f.segIdx === 1 ? -0.18 : -0.16) * activeHand;
+          curl = lift * activeHand + pressCurl * 0.12 + idleWave * 0.4;
+        }
+        // Smoothly blend right hand from its idle hip-curl rest to the mirrored open left-hand rest when active
+        if (f.openRest && openBlend > 0.001) {
+          f.bone.quaternion.copy(f.rest).slerp(f.openRest, openBlend);
+        } else {
+          f.bone.quaternion.copy(f.rest);
+        }
+        TMP_Q1.setFromAxisAngle(f.curlAxis, curl);
+        f.bone.quaternion.multiply(TMP_Q1);
+        if (thumbSplay !== 0) {
+          TMP_Q1.setFromAxisAngle(f.backAxis, thumbSplay);
+          f.bone.quaternion.multiply(TMP_Q1);
+        }
+      }
+    }
+
+    // 6) Secondary spring physics: world-space SpringBone hair & clothes + ZZZ-level 2D chest jiggle
+    const safeDt = Math.max(dt, 1 / 120);
+    const bodyAccelX = clamp((this.sBodyX.v - this.prevBodyVelX) / safeDt, -18, 18);
+    const headYawAccel = clamp((this.sHeadYaw.v - this.prevHeadYawVel) / safeDt, -18, 18);
+    this.prevBodyVelX = this.sBodyX.v;
+    this.prevHeadYawVel = this.sHeadYaw.v;
+
+    // Asymmetric typing/clicking impulses into the 2D breast springs + hair/clothes spring solver
+    if (frame.pressL && !this.prevKeyPressL) {
+      this.sBreastYR.v -= 2.4;
+      this.sBreastYL.v -= 1.4;
+      this.sBreastXR.v -= 1.1;
+      this.sBreastXL.v -= 0.5;
+      this.sTailWag.v -= 0.9;
+      this.springSolver.addImpulse(-0.22, -0.32, 0.14, (g, _d, side) =>
+        g === 'sleeve' && side < 0 ? 1.4 : g === 'chest' ? 1.0 : 0.45,
+      );
+    }
+    if (frame.pressR && !this.prevKeyPressR) {
+      this.sBreastYL.v -= 2.4;
+      this.sBreastYR.v -= 1.4;
+      this.sBreastXL.v += 1.1;
+      this.sBreastXR.v += 0.5;
+      this.sTailWag.v += 0.9;
+      this.springSolver.addImpulse(0.22, -0.32, 0.14, (g, _d, side) =>
+        g === 'sleeve' && side > 0 ? 1.4 : g === 'chest' ? 1.0 : 0.45,
+      );
+    }
+    this.prevKeyPressL = frame.pressL;
+    this.prevKeyPressR = frame.pressR;
+
+    const earLag = this.sEarLag.step(-this.sHop.v * 0.14 - this.sHeadPitch.v * 0.12, dt);
+
+    // Soft-body bust response to nearby forearms (e.g., gentle upward lift when crossing arms under chest!)
+    let forearmLiftL = 0;
+    let forearmLiftR = 0;
+    let forearmPushXL = 0;
+    let forearmPushXR = 0;
+    if (this.breastRigs.length > 0 && (this.armL || this.armR)) {
+      const evalBustForearmContact = (bustPos: THREE.Vector3, arm: typeof this.armL): [number, number] => {
+        if (!arm) return [0, 0];
+        arm.fore.getWorldPosition(this.tmpForeA);
+        arm.hand.getWorldPosition(this.tmpForeB);
+        this.tmpSeg.subVectors(this.tmpForeB, this.tmpForeA);
+        const lenSq = this.tmpSeg.lengthSq();
+        const tSeg =
+          lenSq > 1e-8
+            ? clamp(this.tmpDiff.subVectors(bustPos, this.tmpForeA).dot(this.tmpSeg) / lenSq, 0, 1)
+            : 0;
+        TMP_V1.copy(this.tmpForeA).addScaledVector(this.tmpSeg, tSeg);
+        const dx = bustPos.x - TMP_V1.x;
+        const dy = bustPos.y - TMP_V1.y;
+        const dz = bustPos.z - TMP_V1.z;
+        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const contactRadius = 0.21;
+        if (dist >= contactRadius) return [0, 0];
+        const pen = clamp((contactRadius - dist) / 0.11, 0, 1);
+        const lift = dy > -0.02 ? pen * 0.45 : -pen * 0.18;
+        const pushX = clamp(dx / Math.max(0.05, dist), -1, 1) * pen * 0.25;
+        return [lift, pushX];
+      };
+
+      for (const br of this.breastRigs) {
+        if (br.depth !== 0) continue;
+        const bp = br.rig.bone.getWorldPosition(TMP_V2);
+        bp.z += 0.05;
+        const [l1, x1] = evalBustForearmContact(bp, this.armL);
+        const [l2, x2] = evalBustForearmContact(bp, this.armR);
+        if (br.side > 0) {
+          forearmLiftL = Math.max(forearmLiftL, l1 + l2);
+          forearmPushXL += x1 + x2;
+        } else {
+          forearmLiftR = Math.max(forearmLiftR, l1 + l2);
+          forearmPushXR += x1 + x2;
+        }
+      }
+    }
+
+    // 2D independent soft-body chest springs (vertical bounce + lateral sway) driven by all upper-body motion
+    const breathLift = Math.sin(elapsed * 2.15 - 0.55) * 0.11 * (1 - sleep * 0.55);
+    const happyBounce = Math.sin(elapsed * 7.5 - 0.4) * 0.22 * happy;
+    const angryThrob = Math.sin(elapsed * 8.5 - 0.3) * 0.08 * cross;
+    const baseChestTargetY = clamp(
+      -this.sHop.v * 0.42 - this.sSquash.v * 0.34 + breathLift + happyBounce + angryThrob + scruffBob * 0.28,
+      -0.85,
+      0.85,
+    );
+    const baseChestTargetX = clamp(
+      -bodyAccelX * 0.032 - this.sBodyX.v * 0.28 - headYawAccel * 0.014 + hipSway * 2.2 + frame.wobble * 0.26 + scruffSwing * 0.32,
+      -0.75,
+      0.75,
+    );
+    const breastYL = this.sBreastYL.step(clamp(baseChestTargetY + forearmLiftL, -0.85, 0.85), dt);
+    const breastYR = this.sBreastYR.step(
+      clamp(baseChestTargetY * 0.96 + forearmLiftR + Math.sin(elapsed * 2.15 - 0.75) * 0.025, -0.85, 0.85),
+      dt,
+    );
+    const breastXL = this.sBreastXL.step(clamp(baseChestTargetX + forearmPushXL, -0.75, 0.75), dt);
+    const breastXR = this.sBreastXR.step(clamp(baseChestTargetX * 0.96 + forearmPushXR, -0.75, 0.75), dt);
+
+    // NTE-authentic natural chest secondary rotation (matching NTE's ~5° root / ~17° tip range, zero uncanny translation)
+    for (const br of this.breastRigs) {
+      const by = br.side > 0 ? breastYL : breastYR;
+      const bx = br.side > 0 ? breastXL : breastXR;
+      const w = br.depth === 0 ? 0.38 : 0.88;
+      applyBoneAngles(
+        br.rig,
+        clamp(by * 0.22 * w, -0.22, 0.22),
+        clamp(bx * 0.10 * w, -0.10, 0.10),
+        clamp(bx * 0.14 * w, -0.14, 0.14),
+      );
+    }
+
+    const calmWind = 1 - sleep * 0.78;
+    if (scruff > 0.05) {
+      this.springSolver.addImpulse(
+        clamp(-dragVelX * 0.18 + scruffSwing * 0.25, -1.5, 1.5) * dt * 12,
+        clamp(-dragVelY * 0.14, -1.2, 1.2) * dt * 12,
+        0,
+      );
+    }
+
+    // 7) Expressive two-segment cat ears + fluffy ear tufts with periodic independent ear flicks & dream twitches!
+    if (sleep < 0.2 && scruff < 0.2) {
+      if (elapsed >= this.nextEarFlickAt) {
+        this.earFlickAt = elapsed;
+        this.earFlickSide = Math.random() < 0.5 ? 1 : -1;
+        this.nextEarFlickAt = elapsed + (thinking > 0.3 ? 1.8 + Math.random() * 2.4 : 2.6 + Math.random() * 4.2);
+      }
+    } else if (sleep > 0.7 && scruff < 0.2) {
+      // Adorable occasional dream ear-twitch while Mint naps
+      if (elapsed >= this.nextDreamTwitchAt) {
+        this.dreamTwitchAt = elapsed;
+        this.dreamTwitchSide = Math.random() < 0.5 ? 1 : -1;
+        this.nextDreamTwitchAt = elapsed + 4.8 + Math.random() * 4.5;
+      }
+    }
+    let flickL = 0;
+    let flickR = 0;
+    const flickAge = elapsed - this.earFlickAt;
+    if (flickAge >= 0 && flickAge < 0.34) {
+      const u = flickAge / 0.34;
+      const env = Math.sin(Math.PI * u) * Math.sin(Math.PI * u * 2.0);
+      if (this.earFlickSide > 0) flickL = env * 0.24;
+      else flickR = env * 0.24;
+    }
+    const dreamAge = elapsed - this.dreamTwitchAt;
+    if (dreamAge >= 0 && dreamAge < 0.28 && sleep > 0.5) {
+      const u = dreamAge / 0.28;
+      const env = Math.sin(Math.PI * u) * Math.sin(Math.PI * u * 2.0) * sleep;
+      if (this.dreamTwitchSide > 0) flickL += env * 0.14;
+      else flickR += env * 0.14;
+    }
+
+    const peekHover = (s.peekHover ?? 0) * peek;
+    const earDroop =
+      -sleep * 0.40 -
+      drowsy * 0.14 -
+      scruff * 0.16 -
+      boop * 0.22 -
+      cross * 0.34 +
+      curious * 0.18 +
+      peek * 0.14 +
+      peekHover * 0.10 +
+      happy * 0.12 +
+      earLag * 0.35;
+    const earIdleL =
+      Math.sin(elapsed * 2.15) * 0.038 * idleLife +
+      Math.sin(elapsed * 8.5) * 0.065 * Math.max(s.petEnergy, happy, chin, peekHover * 0.7);
+    const earIdleR =
+      Math.cos(elapsed * 1.95 + 0.7) * 0.038 * idleLife +
+      Math.cos(elapsed * 8.5) * 0.065 * Math.max(s.petEnergy, happy, chin, peekHover * 0.7);
+
+    // Asymmetric curious cat-ear tilt while thinking (one ear perked up, one angled thoughtfully back/out)
+    const thinkEarL = (0.14 + Math.sin(elapsed * 1.3) * 0.035) * thinking;
+    const thinkEarR = (-0.12 + Math.cos(elapsed * 1.1) * 0.03) * thinking;
+
+    const earAngleL = earDroop + earIdleL + flickL + thinkEarL;
+    const earAngleR = earDroop + earIdleR + flickR + thinkEarR;
+    applyBoneAngles(this.earL1, earAngleL * 0.35, cross * -0.24 - sleep * 0.12 + thinking * 0.10, earAngleL);
+    applyBoneAngles(this.earL2, earAngleL * 0.45, 0, earAngleL * 0.65);
+    applyBoneAngles(this.earR1, earAngleR * 0.35, cross * 0.24 + sleep * 0.12 + thinking * 0.16, -earAngleR);
+    applyBoneAngles(this.earR2, earAngleR * 0.45, 0, -earAngleR * 0.65);
+
+    const tuftL = earAngleL * 0.55 + Math.sin(elapsed * 2.6) * 0.03 * calmWind;
+    const tuftR = earAngleR * 0.55 + Math.cos(elapsed * 2.4) * 0.03 * calmWind;
+    applyBoneAngles(this.earTuftL1, tuftL * 0.3, 0, tuftL);
+    applyBoneAngles(this.earTuftL2, tuftL * 0.4, 0, tuftL * 0.7);
+    applyBoneAngles(this.earTuftR1, tuftR * 0.3, 0, -tuftR);
+    applyBoneAngles(this.earTuftR2, tuftR * 0.4, 0, -tuftR * 0.7);
+
+    // 8) Crossfade ALL non-tail body/hair/ribbon/sleeve/chest/skirt/waist/twist bones seamlessly with Mint's NTE dance loop!
+    // Executed BEFORE the tail solver so the tail's pelvis anchor & arm-avoidance capsules see live dancing positions.
+    const standBlend = this.standShowBlend;
+    let handCleared = false;
+    if (standBlend > 0.001 && this.nteBones.length > 0) {
+      for (let i = 0; i < this.nteBones.length; i++) {
+        const entry = this.nteBones[i];
+        if (entry.isTail) continue;
+        if (standBlend >= 0.996) {
+          entry.bone.quaternion.copy(entry.nteQuat);
+          if (entry.hasPosTrack) entry.bone.position.copy(entry.ntePos);
+        } else {
+          entry.bone.quaternion.slerp(entry.nteQuat, standBlend);
+          if (entry.hasPosTrack) entry.bone.position.lerp(entry.ntePos, standBlend);
+        }
+      }
+
+      // Layer spring-smoothed live cursor gaze onto neck & head so Mint glances warmly at the user while dancing
+      const gazeYaw = clamp(this.sHeadYaw.x * 0.60, -0.17, 0.17) * standBlend;
+      const gazePitch = clamp(this.sHeadPitch.x * 0.55, -0.12, 0.12) * standBlend;
+      if (this.neckRig && (Math.abs(gazeYaw) > 1e-4 || Math.abs(gazePitch) > 1e-4)) {
+        TMP_Q1.setFromAxisAngle(this.neckRig.axisPitchFwd, gazePitch * 0.35);
+        TMP_Q2.setFromAxisAngle(this.neckRig.axisYaw, gazeYaw * 0.35);
+        this.neckRig.bone.quaternion.multiply(TMP_Q1).multiply(TMP_Q2);
+      }
+      if (this.headBone && (Math.abs(gazeYaw) > 1e-4 || Math.abs(gazePitch) > 1e-4)) {
+        TMP_Q1.setFromAxisAngle(this.headBone.axisPitchFwd, gazePitch * 0.65);
+        TMP_Q2.setFromAxisAngle(this.headBone.axisYaw, gazeYaw * 0.65);
+        this.headBone.bone.quaternion.multiply(TMP_Q1).multiply(TMP_Q2);
+      }
+
+      // Keep dancing hands cleanly above keycaps during the brief low sweep around t=4.3s
+      if (standBlend > 0.20) {
+        handCleared = this.applyDeskHandClearance(s);
+      }
+    }
+
+    // 9) Silky 9-bone forward-kinematics travelling-wave cat tail (ALWAYS visibly curved beside her right hip,
+    // swishing playfully with her dance & smoothly sweeping onto tail keys with ZERO teleporting!)
+    if (this.tailRigs.length > 0) {
+
+    const tailTargetWag = clamp(
+      -this.sBodyX.v * 0.35 + scruffSwing * 0.65 - dragVelX * 0.12 + hipSway * 2.4,
+      -0.85,
+      0.85,
+    );
+    const tailTargetLift = clamp(
+      happy * 0.42 +
+        chin * 0.28 +
+        boop * 0.35 +
+        tailPoke * 0.55 +
+        curious * 0.32 +
+        thinking * 0.14 -
+        drowsy * 0.22 -
+        peek * 0.45 -
+        Math.max(0, peekSlip) * 0.25 -
+        this.sHop.v * 0.14,
+      -0.85,
+      0.85,
+    );
+    const tailWag = this.sTailWag.step(tailTargetWag, dt);
+    const tailLift = this.sTailLift.step(tailTargetLift, dt);
+
+    const baseFreq = mix(2.2, 6.8, clamp(Math.max(cross, happy * 0.65), 0, 1));
+    const waveFreq = mix(mix(baseFreq, 1.35, thinking), 0.85, sleep);
+    // Strictly incremental phase accumulators so frequency transitions (entering sleep, angry, happy, thinking)
+    // NEVER slew `elapsed * waveFreq` and whip the tail back and forth!
+    this.tailWavePhase = (this.tailWavePhase + dt * waveFreq) % (Math.PI * 2);
+    this.tailLiftPhase = (this.tailLiftPhase + dt * waveFreq * 0.75) % (Math.PI * 2);
+    const waveAmp =
+      (0.065 + happy * 0.06 + chin * 0.04 + cross * 0.08 + thinking * 0.055) *
+      (1 - sleep * 0.78) *
+      (1 - peek * 0.55);
+    const nTail = this.tailRigs.length;
+    for (let i = 0; i < nTail; i++) {
+      const u = i / Math.max(1, nTail - 1);
+      // Smooth phase-delayed travelling wave propagating from base (0) to tip (1)
+      const phase = this.tailWavePhase - i * 0.44;
+      const liftPhase = this.tailLiftPhase - i * 0.33;
+      // During peek, gently tuck & curve the tail backward behind her off-screen side instead of poking straight out!
+      const peekTuckYaw = peek * (-0.16 - u * 0.08) * s.peekSign;
+      const peekTuckLift = peek * (-0.14 - u * 0.06);
+      const peekTuckCurl = peek * (0.12 + u * 0.10) * s.peekSign;
+      // During sleep, droop tail LOW & curl softly behind her hip (note: positive pitch tilts back/up, negative drops down!)
+      const sleepDropPitch = -sleep * (0.22 + u * 0.08);
+      const sleepCurl = sleep * (0.10 + u * 0.12);
+      // During thinking, add an expressive cat-like thoughtful tip curl
+      const thinkTipCurl = thinking * Math.sin(elapsed * 1.35 - i * 0.35) * u * 0.09;
+
+      const swaySeg =
+        Math.sin(phase) * waveAmp * (0.45 + u * 0.95) +
+        tailWag * (0.04 + u * 0.075) +
+        peekTuckYaw +
+        sleep * 0.10 * (0.4 + u * 0.6);
+      const liftSeg =
+        Math.cos(liftPhase) * waveAmp * 0.45 * (0.35 + u * 0.75) +
+        tailLift * (0.055 + u * 0.045) +
+        curious * u * 0.06 +
+        peekTuckLift;
+      const curlZ =
+        Math.sin(phase - 0.6) * waveAmp * 0.55 * (0.3 + u * 0.85) +
+        peekTuckCurl +
+        sleepCurl +
+        thinkTipCurl;
+      applyBoneAngles(this.tailRigs[i], -liftSeg + sleepDropPitch, swaySeg, curlZ);
+    }
+
+    // 8b) Third input node: aim the 9-bone cat tail smoothly onto tail keys or gamepad tail target
     let tailTarget: THREE.Vector3 | null = null;
     let tailPressed = false;
-    const disableTailTargets = privacy > 0.3 || peek > 0.08 || scruff > 0.15;
-
-    if (!disableTailTargets) {
+    const disableTailTarget = privacy > 0.3 || peek > 0.08 || scruff > 0.15 || sleep > 0.15;
+    if (!disableTailTarget) {
       if (s.device === 'gamepad') {
         const gp = s.desk.gamepadLimbTargets(this.gpL, this.gpR, this.gpTail);
         if (gp.tailActive) {
           tailTarget = this.gpTail;
           tailPressed = true;
         }
-      } else if (this.hasSlotActive(this.tailSlot, elapsed, 0.45) && this.tailSlot.keyId) {
+      } else if (this.hasSlotActive(this.tailSlot, elapsed, 0.42) && this.tailSlot.keyId) {
         tailTarget = s.desk.keyTopWorld(this.tailSlot.keyId, this.tmpTailTarget);
         tailPressed = this.tailSlot.down;
       }
     }
 
-    chain.bones[0].updateWorldMatrix(true, false);
-    const rootW = chain.bones[0].getWorldPosition(TMP_V1);
-
-    const goal = this.tailGoalTmp;
-    if (tailTarget) {
-      goal.copy(tailTarget);
-      chain.side = tailTarget.x < rootW.x ? -1 : 1;
+    const tailStrikeAmt = clamp(this.sTailStrike.step(tailTarget !== null ? 1 : 0, dt), 0, 1);
+    const tailPressAmt = clamp(this.sTailPress.step(tailPressed ? 1 : 0, dt), 0, 1);
+    if (tailTarget !== null) {
+      if (!this.tailTipInitialized) {
+        updateAncestorChainWorld(this.tailRigs[nTail - 1].bone, this.root);
+        this.tailTipSpring.x.copy(this.tailRigs[nTail - 1].bone.getWorldPosition(TMP_V1));
+        this.tailTipSpring.v.set(0, 0, 0);
+        this.tailTipInitialized = true;
+      }
+      this.tailTipSpring.step(tailTarget, dt);
+    } else if (tailStrikeAmt < 0.015) {
+      // Continuously track live idle tail tip when not striking so the next tail keystroke glides smoothly from here with ZERO teleporting!
+      updateAncestorChainWorld(this.tailRigs[nTail - 1].bone, this.root);
+      this.tailTipSpring.x.copy(this.tailRigs[nTail - 1].bone.getWorldPosition(TMP_V1));
+      this.tailTipSpring.v.set(0, 0, 0);
+      this.tailTipInitialized = true;
     } else {
-      chain.side = 1;
-      const scruffTrailX = scruffSwing * 0.42 - dragVelX * 0.08;
-      const scruffTrailY = scruffBob * 0.20 + dragVelY * 0.05 + scruff * 0.06 + Math.abs(scruffSwing) * 0.05;
-      const drowsyDroopY = -drowsy * 0.08 - sleep * 0.18;
-      const bounceLagY = -this.sHop.v * 0.03;
-      const swayScale = 1 - sleep * 0.85;
-      const angryWag = cross * Math.sin(elapsed * 9.0) * 0.16;
-      const joyWag = (happy * 0.16 + chin * 0.10) * Math.sin(elapsed * 6.5);
-      const joyLift = happy * 0.10 + chin * 0.06 + boop * 0.14 + tailPoke * 0.22;
+      // Smoothly glide tip back toward live idle tail position as tailStrikeAmt relaxes to 0
+      updateAncestorChainWorld(this.tailRigs[nTail - 1].bone, this.root);
+      const idleTip = this.tailRigs[nTail - 1].bone.getWorldPosition(TMP_V1);
+      this.tailTipSpring.step(idleTip, dt);
+    }
 
-      goal.set(
-        rootW.x + 0.62 + Math.sin(elapsed * 2.0) * 0.10 * swayScale + angryWag + joyWag + scruffTrailX,
-        rootW.y + 0.16 + joyLift + drowsyDroopY + scruffTrailY + bounceLagY + Math.cos(elapsed * 2.6) * 0.06 * (1 - sleep),
-        rootW.z + 0.18 + Math.sin(elapsed * 1.5) * 0.05 * swayScale,
+    if (tailStrikeAmt > 0.004 && nTail >= 2 && this.tailTotalLen > 1e-4) {
+      updateAncestorChainWorld(this.tailRigs[0].bone, this.root);
+      const P0 = this.tailRigs[0].bone.getWorldPosition(TMP_TAIL_P0);
+      const tip = this.tailTipSpring.x;
+      const P3 = TMP_TAIL_P3.set(
+        tip.x,
+        tip.y + mix(0.055, 0.004, tailPressAmt),
+        tip.z,
       );
-      if (peek > 0.01) {
-        goal.lerp(
-          TMP_V2.set(
-            rootW.x + s.peekSign * 0.36,
-            rootW.y - 0.22 - Math.max(0, peekSlip) * 0.07 + Math.sin(elapsed * 1.6) * 0.03,
-            rootW.z - 0.10,
-          ),
-          peek,
+
+      // Snapshot current arm/hand world positions & keyboard top height for tail collision avoidance
+      const hasArmL = this.armL !== null;
+      const hasArmR = this.armR !== null;
+      if (this.armL) {
+        updateAncestorChainWorld(this.armL.hand, this.root);
+        this.armL.fore.getWorldPosition(TMP_TAIL_FORE_L);
+        this.armL.hand.getWorldPosition(TMP_TAIL_HAND_L);
+      }
+      if (this.armR) {
+        updateAncestorChainWorld(this.armR.hand, this.root);
+        this.armR.fore.getWorldPosition(TMP_TAIL_FORE_R);
+        this.armR.hand.getWorldPosition(TMP_TAIL_HAND_R);
+      }
+      const keyTopY = Math.max(s.restLeft.y, s.restRight.y);
+      const keyCenterZ = (s.restLeft.z + s.restRight.z) * 0.5;
+      const keyMinZ = keyCenterZ - 0.56;
+      const keyMaxZ = keyCenterZ + 0.58;
+
+      const pushOutArmCapsule = (
+        pt: THREE.Vector3,
+        a: THREE.Vector3,
+        b: THREE.Vector3,
+        radius: number,
+        weight: number,
+      ): void => {
+        TMP_TAIL_SEG.subVectors(b, a);
+        const lenSq = TMP_TAIL_SEG.lengthSq();
+        const tSeg = lenSq > 1e-10 ? clamp(TMP_TAIL_DIFF.subVectors(pt, a).dot(TMP_TAIL_SEG) / lenSq, 0, 1) : 0;
+        const cx = a.x + TMP_TAIL_SEG.x * tSeg;
+        const cy = a.y + TMP_TAIL_SEG.y * tSeg;
+        const cz = a.z + TMP_TAIL_SEG.z * tSeg;
+        const dx = pt.x - cx;
+        const dy = pt.y - cy;
+        const dz = pt.z - cz;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq < radius * radius) {
+          const d = Math.sqrt(Math.max(1e-8, dSq));
+          const push = (radius - d) * weight;
+          // Prefer arching cleanly UP (+Y) and slightly outward (+X) over the hand/forearm
+          if (dy < 0.05) {
+            pt.y += push * 0.92;
+            pt.x += (dx >= 0 ? 0.35 : -0.15) * push;
+          } else {
+            pt.x += (dx / d) * push * 0.65;
+            pt.y += Math.max(0.4, dy / d) * push;
+            pt.z += (dz / d) * push * 0.45;
+          }
+        }
+      };
+
+      const buildControls = (slack: number): void => {
+        // Sweep out around her right hip (+X, -Z) and arch cleanly OVER her left forearm/hand
+        // so the tail never cuts horizontally through her wrist, hand, or keyboard bezel.
+        const hipClearX = P0.x + 0.58;
+        TMP_TAIL_C1.set(
+          Math.max(hipClearX, mix(hipClearX, P3.x, 0.35)) + slack * 0.30,
+          Math.max(P0.y + 0.34, P3.y + 0.32) + slack * 0.28,
+          P0.z - 0.18 - slack * 0.24,
         );
+        TMP_TAIL_C2.set(
+          Math.max(hipClearX - 0.04, mix(hipClearX, P3.x, 0.88)) + slack * 0.18,
+          P3.y + 0.34 + slack * 0.24 - tailPressAmt * 0.03,
+          P3.z - 0.06,
+        );
+      };
+
+      const measureArc = (slack: number): number => {
+        buildControls(slack);
+        TAIL_ARC_CUM[0] = 0;
+        for (let k = 0; k <= TAIL_ARC_SAMPLES; k++) {
+          const u = k / TAIL_ARC_SAMPLES;
+          const pt = evalCubicBezier(P0, TMP_TAIL_C1, TMP_TAIL_C2, P3, u, TAIL_ARC_PTS[k]);
+          if (k > 0 && k < TAIL_ARC_SAMPLES) {
+            // Smoothly taper collision avoidance right near the very tip (u > 0.88) so P3 lands flush on the key
+            const tipClear = clamp((1 - u) / 0.14, 0, 1);
+            if (hasArmL) {
+              pushOutArmCapsule(pt, TMP_TAIL_FORE_L, TMP_TAIL_HAND_L, 0.18, tipClear);
+            }
+            if (hasArmR) {
+              pushOutArmCapsule(pt, TMP_TAIL_FORE_R, TMP_TAIL_HAND_R, 0.18, tipClear);
+            }
+            // Keep intermediate tail body cleanly above the keyboard surface
+            if (pt.z >= keyMinZ && pt.z <= keyMaxZ) {
+              const minTailY = keyTopY + 0.095 * tipClear;
+              if (pt.y < minTailY) {
+                pt.y = minTailY;
+              }
+            }
+          }
+          if (k > 0) {
+            TAIL_ARC_CUM[k] = TAIL_ARC_CUM[k - 1] + pt.distanceTo(TAIL_ARC_PTS[k - 1]);
+          }
+        }
+        return TAIL_ARC_CUM[TAIL_ARC_SAMPLES];
+      };
+
+      // Binary search slack so the Bezier arc length matches tailTotalLen; keep slack=0 when stretching to far keys
+      let chosenSlack = 0;
+      if (measureArc(0) < this.tailTotalLen) {
+        let lo = 0;
+        let hi = 1.8;
+        for (let it = 0; it < 7; it++) {
+          const mid = (lo + hi) * 0.5;
+          if (measureArc(mid) < this.tailTotalLen) lo = mid;
+          else hi = mid;
+        }
+        chosenSlack = (lo + hi) * 0.5;
+      }
+      const arcTotal = measureArc(chosenSlack);
+      const sampleAt = (dist: number, out: THREE.Vector3): THREE.Vector3 => {
+        if (dist <= 0) return out.copy(TAIL_ARC_PTS[0]);
+        if (dist >= arcTotal) {
+          const dir = TMP_V5.copy(P3).sub(TAIL_ARC_PTS[TAIL_ARC_SAMPLES - 1]).normalize();
+          return out.copy(TAIL_ARC_PTS[TAIL_ARC_SAMPLES]).addScaledVector(dir, dist - arcTotal);
+        }
+        for (let k = 1; k <= TAIL_ARC_SAMPLES; k++) {
+          if (TAIL_ARC_CUM[k] >= dist) {
+            const span = Math.max(1e-6, TAIL_ARC_CUM[k] - TAIL_ARC_CUM[k - 1]);
+            const f = (dist - TAIL_ARC_CUM[k - 1]) / span;
+            return out.lerpVectors(TAIL_ARC_PTS[k - 1], TAIL_ARC_PTS[k], f);
+          }
+        }
+        return out.copy(P3);
+      };
+
+      let cumLen = 0;
+      for (let i = 0; i < nTail - 1; i++) {
+        const segLen = this.tailSegLens[i] ?? 0.1;
+        const targetA = sampleAt(cumLen, TMP_V1);
+        const targetB = sampleAt(cumLen + segLen, TMP_V2);
+        cumLen += segLen;
+        const targetDir = targetB.sub(targetA);
+        if (targetDir.lengthSq() < 1e-10) continue;
+        targetDir.normalize();
+
+        const b0 = this.tailRigs[i].bone;
+        const b1 = this.tailRigs[i + 1].bone;
+        updateBoneMatrixWorldSelf(b0);
+        updateBoneMatrixWorldSelf(b1);
+        const p0 = b0.getWorldPosition(TMP_V3);
+        const p1 = b1.getWorldPosition(TMP_V4);
+        const curDir = p1.sub(p0);
+        if (curDir.lengthSq() < 1e-10) continue;
+        curDir.normalize();
+
+        if (tailStrikeAmt >= 0.995) {
+          swingBoneWorld(b0, curDir, targetDir, b1);
+        } else {
+          const fullDelta = TMP_Q1.setFromUnitVectors(curDir, targetDir);
+          const blendedDelta = TMP_Q2.identity().slerp(fullDelta, tailStrikeAmt);
+          const boneWorld = b0.getWorldQuaternion(TMP_Q3);
+          const parentWorld = b0.parent ? b0.parent.getWorldQuaternion(TMP_Q1) : TMP_Q1.identity();
+          b0.quaternion.copy(parentWorld.invert().multiply(blendedDelta.multiply(boneWorld)));
+          updateBoneMatrixWorldSelf(b0);
+          updateBoneMatrixWorldSelf(b1);
+        }
       }
     }
-
-    if (!chain.initialized) {
-      chain.tip.x.copy(goal);
-      chain.tip.v.set(0, 0, 0);
-      chain.initialized = true;
     }
-    chain.tip.hz = tailTarget ? 12.5 : scruff > 0.2 ? 6.5 : 4.5;
-    chain.tip.damping = tailTarget ? 0.84 : 0.68;
 
-    const tipSmoothed = chain.tip.step(goal, dt);
-    const strikeAmt = chain.strikeBlend.step(tailTarget ? 1 : 0, dt);
-    const pressAmt = chain.press.step(tailPressed ? 1 : 0, dt);
+    // 10) Solve ALL anatomical twist & corrective bones (UpperArm/ForeArm/Thigh/Calf Twist+Twist1,
+    // elbowAvg/Push, kneeAvg/Push): at standBlend = 1 NTE's exact baked twist/correctives apply (0° error);
+    // at standBlend < 1 (or if desk-clearance lifted an arm) our verified swing-twist solver runs cleanly!
+    this.solveCorrectiveAndTwistBones(handCleared ? Math.max(1 - standBlend, 0.85) : 1 - standBlend);
 
-    solveBezierRibbon(chain, tipSmoothed, 0, strikeAmt, pressAmt, elapsed, 0);
+    // 11) Update live keyboard+mouse collider bounds and step world-space SpringBone physics.
+    // Pass `standBlend` as `clipDriven` so during the NTE dance loop SpringBone uses the live NTE pose
+    // as its rest target (ZERO physics fighting!) while keeping 100% of head/torso/arm/hand/tail/desk colliders active!
+    if (this.deskBoxCollider) {
+      const mW = s.desk.mouseTopWorld(this.tmpMouseTarget);
+      const keyTopY = Math.max(s.restLeft.y, s.restRight.y);
+      const keyCenterZ = (s.restLeft.z + s.restRight.z) * 0.5;
+      this.deskBoxCollider.minX = Math.min(mW.x - 0.32, s.restLeft.x - 1.15);
+      this.deskBoxCollider.maxX = Math.max(s.restRight.x + 1.45, 2.0);
+      this.deskBoxCollider.minY = keyTopY - 1.4;
+      this.deskBoxCollider.maxY = keyTopY + 0.06;
+      this.deskBoxCollider.minZ = keyCenterZ - 0.56;
+      this.deskBoxCollider.maxZ = keyCenterZ + 0.62;
+    }
+    this.root.updateMatrixWorld(true);
+    this.springSolver.update(dt, elapsed, calmWind, standBlend);
+
+    // 12) Keep FX anchor (anger mark, Zzz, dizzy stars, agent bubbles) locked onto her final animated head position
+    if (this.headBone) {
+      updateAncestorChainWorld(this.headBone.bone, this.root);
+      const headW = this.headBone.bone.getWorldPosition(TMP_V1);
+      const rootQ = this.root.getWorldQuaternion(TMP_Q1);
+      headW.add(TMP_V2.set(0, 0.22, 0.04).applyQuaternion(rootQ));
+      this.root.worldToLocal(headW);
+      this.fxAnchor.position.copy(headW);
+      this.fxAnchor.quaternion.identity();
+      updateBoneMatrixWorldSelf(this.fxAnchor);
+    }
+  }
+
+  public override updateFishingPose(fishing: Character3DFishingState): boolean {
+    const handled = super.updateFishingPose(fishing);
+    if (handled && fishing.active) {
+      this.solveCorrectiveAndTwistBones(1);
+      this.root.updateMatrixWorld(true);
+      this.springSolver.update(fishing.dt, fishing.elapsed, 0.85, 0);
+    }
+    return handled;
   }
 
   protected override onGetAppendageSettleEnergy(): number {
     return (
-      (this.tailChain?.tip.v.length() ?? 0) +
-      Math.abs(this.tailChain?.strikeBlend.v ?? 0) +
-      Math.abs(this.tailChain?.press.v ?? 0) +
-      Math.abs(this.sHairLagX.v) +
-      Math.abs(this.sHairLagY.v) +
-      Math.abs(this.sSkirtLag.v)
+      (this.isAwakeStandShow ? 0.08 : 0) +
+      Math.abs(this.sStandShow.v) * 2.0 +
+      Math.abs(this.sTailWag.v) +
+      Math.abs(this.sTailLift.v) +
+      Math.abs(this.sTailStrike.v) +
+      Math.abs(this.sTailPress.v) +
+      this.tailTipSpring.v.length() +
+      this.springSolver.getSettleEnergy() * 2.5 +
+      Math.abs(this.sBreastYL.v) +
+      Math.abs(this.sBreastYR.v) +
+      Math.abs(this.sBreastXL.v) +
+      Math.abs(this.sBreastXR.v) +
+      Math.abs(this.sEarLag.v) +
+      Math.abs(this.sMouthOpen.v) +
+      Math.abs(this.sSmile.v)
     );
   }
 
+  public override dispose(): void {
+    if (this.nteMixer && this.nteSceneRef) {
+      this.nteMixer.stopAllAction();
+      this.nteMixer.uncacheRoot(this.nteSceneRef);
+    }
+    this.nteMixer = null;
+    this.nteAction = null;
+    this.nteSceneRef = null;
+    this.nteBones.length = 0;
+    this.bindSnapshots.clear();
+    super.dispose();
+  }
+
   protected override onHitTestAppendages(ray: THREE.Ray, _rootQuat: THREE.Quaternion): CustomModelHitZone {
-    if (!this.tailChain) return null;
+    if (this.tailRigs.length < 2) return null;
     const closest = TMP_V1;
     const segClosest = TMP_V2;
-    for (let i = 0; i < this.tailChain.bones.length - 1; i++) {
-      const a = this.tailChain.bones[i].getWorldPosition(TMP_V3);
-      const b = this.tailChain.bones[i + 1].getWorldPosition(TMP_V4);
-      if (ray.distanceSqToSegment(a, b, closest, segClosest) <= 0.15 * 0.15) {
+    for (let i = 0; i < this.tailRigs.length - 1; i++) {
+      const a = this.tailRigs[i].bone.getWorldPosition(TMP_V3);
+      const b = this.tailRigs[i + 1].bone.getWorldPosition(TMP_V4);
+      if (ray.distanceSqToSegment(a, b, closest, segClosest) <= 0.16 * 0.16) {
         return 'tail';
       }
     }
     return null;
+  }
+
+  protected override onProjectAppendageHitRegions(
+    camera: THREE.Camera,
+    _aspect: number,
+    out: ProjectedCustomModelHitRegions,
+  ): void {
+    if (this.tailRigs.length < 2) return;
+    const midIdx = Math.floor(this.tailRigs.length * 0.45);
+    const tipIdx = this.tailRigs.length - 1;
+    const pMid = this.tailRigs[midIdx].bone.getWorldPosition(TMP_V1);
+    const pTip = this.tailRigs[tipIdx].bone.getWorldPosition(TMP_V2);
+    const dist = Math.max(0.5, camera.position.distanceTo(pTip));
+    const halfFov = camera instanceof THREE.PerspectiveCamera ? (camera.fov * Math.PI) / 360 : 0.2;
+    const r = 0.22 / Math.max(0.2, 2 * Math.tan(halfFov) * dist);
+    pMid.project(camera);
+    pTip.project(camera);
+    out.tail[0] = pMid.x * 0.5 + 0.5;
+    out.tail[1] = -pMid.y * 0.5 + 0.5;
+    out.tail[2] = pTip.x * 0.5 + 0.5;
+    out.tail[3] = -pTip.y * 0.5 + 0.5;
+    out.tail[4] = r;
   }
 }

@@ -2,10 +2,10 @@ import * as THREE from 'three';
 import { clamp, mix } from '../keyboard3d';
 
 export interface ProceduralBlinkRig {
-  /** All skinned meshes that received synthesized `[blink, happy]` morph targets. */
+  /** All skinned meshes that received synthesized `[blink, happy, pout]` morph targets. */
   meshes: THREE.SkinnedMesh[];
-  /** Apply smooth eye closure weights (`0..1` each). */
-  setWeights(blink: number, happy: number): void;
+  /** Apply smooth eye closure & pout weights (`0..1` each). */
+  setWeights(blink: number, happy: number, pout?: number): void;
 }
 
 interface EyeFrame {
@@ -358,6 +358,7 @@ export function buildProceduralBlinkRig(
     mesh: THREE.SkinnedMesh,
     blinkDeltas: Float32Array,
     happyDeltas: Float32Array,
+    poutDeltas: Float32Array,
   ): void => {
     const geom = mesh.geometry;
     geom.morphTargetsRelative = true;
@@ -365,20 +366,39 @@ export function buildProceduralBlinkRig(
     geom.morphAttributes.position = [
       new THREE.BufferAttribute(blinkDeltas, 3),
       new THREE.BufferAttribute(happyDeltas, 3),
+      new THREE.BufferAttribute(poutDeltas, 3),
     ];
     mesh.updateMorphTargets();
     if (mesh.morphTargetInfluences) {
       mesh.morphTargetInfluences[0] = 0;
       mesh.morphTargetInfluences[1] = 0;
+      mesh.morphTargetInfluences[2] = 0;
     }
     morphedMeshes.push(mesh);
   };
+
+  // Shared head-local reference frame for procedural mouth & brow pout morphs
+  const eyeMid = new THREE.Vector3()
+    .addVectors(refProfiles[0].eye.center, refProfiles[1].eye.center)
+    .multiplyScalar(0.5);
+  const faceRight = new THREE.Vector3()
+    .subVectors(refProfiles[0].eye.center, refProfiles[1].eye.center)
+    .normalize();
+  const faceUp = refProfiles[0].eye.upAxis.clone();
+  const faceFwd = refProfiles[0].eye.fwdAxis.clone();
+  // Center between the mouth row (-0.416) and upper-lip row (-0.293) so both rows shift together
+  // without vertically stretching or blurring the painted mouth texture, while keeping the chin untouched!
+  const mouthCenterV = -0.355 * eyeDist;
+  const mouthHalfW = 0.22 * eyeDist;
+  const mouthHalfH = 0.12 * eyeDist;
 
   // Process every non-iris SkinnedMesh on the head:
   // 1. Socket rim meshes (Skin, Outline) -> seal upper & lower boundary loops cleanly along vMeet
   // 2. Small isolated eye-region components:
   //    - Sclera (spans below center, sits inside socket) -> collapse cleanly behind vMeet
   //    - 3D Upper Eyelashes (sits along upper rim) -> ride the exact upper rim down into closed/happy curve
+  //    - 3D Eyebrows (sits above eyes) -> slant into cute `> <` pout brows in morph target 2
+  // 3. Lower-face mouth region on Skin/Outline -> smoothly warp painted smile into a cute `:<` pout!
   const allCandidateMap = new Map(candidateMeshes.map((c) => [c.mesh, c]));
 
   scene.traverse((obj) => {
@@ -391,15 +411,78 @@ export function buildProceduralBlinkRig(
     const worldPos = cached ? cached.worldPos : computeMeshWorldPositions(sm);
     const blinkBuf = new Float32Array(pos.count * 3);
     const happyBuf = new Float32Array(pos.count * 3);
+    const poutBuf = new Float32Array(pos.count * 3);
     let touched = false;
 
-    // Step A: Check for small isolated connected components sitting on the left/right eyes
-    // (sculpted 3D eyelashes & white sclera cups)
+    // Step A: Check for small isolated connected components sitting on the left/right eyes & eyebrows
+    // (sculpted 3D eyelashes, white sclera cups, and 3D sculpted eyebrows)
     const comps = buildConnectedComponents(sm.geometry);
     const handledVerts = new Uint8Array(pos.count);
 
     for (const comp of comps) {
       if (comp.length < 4 || comp.length > 140) continue;
+
+      // Check if this small component is a 3D sculpted eyebrow sitting directly above eyeL or eyeR
+      if (comp.length <= 24) {
+        let browEyeIdx = -1;
+        for (let ei = 0; ei < 2; ei++) {
+          const eye = refProfiles[ei].eye;
+          let insideBrow = 0;
+          for (const vi of comp) {
+            TMP_V1.set(
+              worldPos[vi * 3] - eye.center.x,
+              worldPos[vi * 3 + 1] - eye.center.y,
+              worldPos[vi * 3 + 2] - eye.center.z,
+            );
+            const u = TMP_V1.dot(eye.outAxis);
+            const v = TMP_V1.dot(eye.upAxis);
+            const w = TMP_V1.dot(eye.fwdAxis);
+            if (
+              Math.abs(u) < eyeDist * 0.45 &&
+              v > eyeDist * 0.26 &&
+              v < eyeDist * 0.65 &&
+              w > eyeDist * 0.02
+            ) {
+              insideBrow++;
+            }
+          }
+          if (insideBrow >= comp.length * 0.85) {
+            browEyeIdx = ei;
+            break;
+          }
+        }
+        if (browEyeIdx >= 0) {
+          const eye = refProfiles[browEyeIdx].eye;
+          let uMin = Infinity;
+          let uMax = -Infinity;
+          for (const vi of comp) {
+            TMP_V1.set(
+              worldPos[vi * 3] - eye.center.x,
+              worldPos[vi * 3 + 1] - eye.center.y,
+              worldPos[vi * 3 + 2] - eye.center.z,
+            );
+            const u = TMP_V1.dot(eye.outAxis);
+            if (u < uMin) uMin = u;
+            if (u > uMax) uMax = u;
+          }
+          const uSpan = Math.max(1e-4, uMax - uMin);
+          for (const vi of comp) {
+            TMP_V1.set(
+              worldPos[vi * 3] - eye.center.x,
+              worldPos[vi * 3 + 1] - eye.center.y,
+              worldPos[vi * 3 + 2] - eye.center.z,
+            );
+            const u = TMP_V1.dot(eye.outAxis);
+            const t = clamp((u - uMin) / uSpan, 0, 1);
+            // Slant inner corner down & outer corner slightly up into cute `> <` pout brows
+            const dv = mix(-0.075 * eyeDist, 0.045 * eyeDist, t);
+            deltaWorld.set(0, 0, 0).addScaledVector(eye.upAxis, dv);
+            writeWorldDeltaToBindBuffer(sm, vi, deltaWorld, poutBuf);
+          }
+          touched = true;
+          continue;
+        }
+      }
       // Determine if this entire small component belongs to eyeL or eyeR
       let bestEyeIdx = -1;
       for (let ei = 0; ei < 2; ei++) {
@@ -506,10 +589,43 @@ export function buildProceduralBlinkRig(
           touched = true;
         }
       }
+
+      // Step C: Smoothly warp lower-face mouth vertices on Skin/Outline into a cute `:<` pout!
+      for (let vi = 0; vi < pos.count; vi++) {
+        if (handledVerts[vi]) continue;
+        TMP_V1.set(
+          worldPos[vi * 3] - eyeMid.x,
+          worldPos[vi * 3 + 1] - eyeMid.y,
+          worldPos[vi * 3 + 2] - eyeMid.z,
+        );
+        const w = TMP_V1.dot(faceFwd);
+        if (w < eyeDist * 0.04) continue;
+        const s = TMP_V1.dot(faceRight);
+        const v = TMP_V1.dot(faceUp);
+        // Keep chin (v < -0.48 * eyeDist) and eyes (v > -0.22 * eyeDist) completely untouched!
+        if (v < -0.48 * eyeDist || v > -0.22 * eyeDist) continue;
+        const nx = s / mouthHalfW;
+        const ny = (v - mouthCenterV) / mouthHalfH;
+        if (Math.abs(nx) > 1.8 || Math.abs(ny) > 1.6) continue;
+
+        const env = Math.exp(-0.5 * (nx * nx * 0.95 + ny * ny * 1.4));
+        if (env < 0.015) continue;
+
+        // Center lifts up & corners pull down in the face tangent plane (zero Z-tilt -> crisp, unblurred texture!)
+        const poutCurve = (1 - 2.3 * nx * nx) * Math.exp(-0.65 * nx * nx);
+        const dv = poutCurve * 0.072 * eyeDist * env;
+        const ds = -Math.sign(s) * Math.min(1, Math.abs(nx)) * 0.016 * eyeDist * env;
+        deltaWorld
+          .set(0, 0, 0)
+          .addScaledVector(faceRight, ds)
+          .addScaledVector(faceUp, dv);
+        writeWorldDeltaToBindBuffer(sm, vi, deltaWorld, poutBuf);
+        touched = true;
+      }
     }
 
     if (touched) {
-      attachMorphs(sm, blinkBuf, happyBuf);
+      attachMorphs(sm, blinkBuf, happyBuf, poutBuf);
     }
   });
 
@@ -517,14 +633,16 @@ export function buildProceduralBlinkRig(
 
   return {
     meshes: morphedMeshes,
-    setWeights(blink: number, happy: number): void {
+    setWeights(blink: number, happy: number, pout = 0): void {
       const b = clamp(blink, 0, 1);
       const h = clamp(happy, 0, 1);
+      const p = clamp(pout, 0, 1);
       for (let i = 0; i < morphedMeshes.length; i++) {
         const inf = morphedMeshes[i].morphTargetInfluences;
-        if (inf && inf.length >= 2) {
+        if (inf && inf.length >= 3) {
           inf[0] = b;
           inf[1] = h;
+          inf[2] = p;
         }
       }
     },

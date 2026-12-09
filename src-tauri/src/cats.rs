@@ -673,7 +673,7 @@ pub fn builtin_cats() -> Vec<CatSkinConfig> {
             model3d: Some(CatModel3DConfig {
                 model_file: "mint_swimsuit_animated-_neverness_to_everness.glb".to_string(),
                 rig_profile: Some("biped-catgirl-tail".to_string()),
-                target_height: Some(2.5),
+                target_height: Some(3.65),
                 facing_yaw: Some(0.0),
                 base_offset: None,
                 hide_cat_decor: Some(true),

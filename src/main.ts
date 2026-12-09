@@ -2975,6 +2975,11 @@ function activateRenderEngine(): void {
           void invoke('trim_idle_memory').catch(() => {});
         };
         engine3d.onInteractionSync = syncPetInteractionToLive;
+        engine3d.onCustomModelHitRegions = (regions) => {
+          if (isTauriRuntime) {
+            void invoke('set_custom_model_hit_regions', { regions }).catch(() => {});
+          }
+        };
         engine3d.onTreatUpdate = (st) => handleTreatEngineUpdate('3d', st);
         engine3d.setKnittingState(knittingPersisted);
         engine3d.onKnittingChange = (snap, reason) => {
@@ -4268,6 +4273,8 @@ async function bootstrap(): Promise<void> {
       const q = new URLSearchParams(window.location.search);
       const qCat = q.get('cat')?.trim();
       if (qCat) settings.catBreed = qCat;
+      const qLayout = q.get('layout')?.trim();
+      if (qLayout && isKeyboardLayoutId(qLayout)) settings.keyboardLayout = qLayout;
       settings.renderMode = q.get('mode') === '2d' ? '2d' : '3d';
       await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
       onLocaleLoaded(() => {

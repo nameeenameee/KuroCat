@@ -15,6 +15,7 @@ import type {
   CustomModelUpdateState,
   KeyRouteResult,
   KeyRoutingContext,
+  ProjectedCustomModelHitRegions,
 } from './types';
 
 export interface BaseFrameContext {
@@ -95,6 +96,24 @@ export abstract class BaseModel3D {
   protected readonly basePos = new THREE.Vector3(0.20, -1.12, 0.10);
   protected headLocalY = 2.02;
   protected maxShiftX = 0.12;
+  /** Multiplier for the camera-elevation backward tilt applied during idle pose. */
+  protected idleRootTiltScale = 1;
+  /** Multiplier for procedural root idle sway/bob/tilt (set < 1 when driven by an embedded idle clip). */
+  protected idleRootMotionScale = 1;
+  /** Multiplier for cartoon whole-body squash & stretch (lower preserves realistic anime head/body proportions). */
+  protected rootSquashScale = 1;
+  /** Root Z-tilt angle (rad) when peeking from the screen edge. */
+  protected peekTiltRad = 1.12;
+  /** Inward X offset from the screen edge for the character's head during peek. */
+  protected peekHeadInward = 0.28;
+  /** Optional vertical head offset during peek. */
+  protected peekHeadOffsetY = 0;
+  /** Downward root Y settle when fully asleep. */
+  protected sleepRootDropY = 0.24;
+  /** Forward root Z settle when fully asleep. */
+  protected sleepRootFwdZ = 0.08;
+  /** Forward lean target when fully asleep. */
+  protected sleepTargetLean = 0.42;
 
   // ---- Shared root & weight springs ----
   protected readonly sBodyX = new Spring1D(0, 2.8, 0.52);
@@ -173,7 +192,7 @@ export abstract class BaseModel3D {
 
     const onSuccess = (gltf: GLTF): void => {
       if (this.disposed) return;
-      this.setupLoadedScene(gltf.scene);
+      this.setupLoadedScene(gltf.scene, gltf.animations ?? []);
     };
     const onError = (err: unknown): void => {
       this.loading = false;
@@ -204,7 +223,7 @@ export abstract class BaseModel3D {
     });
   }
 
-  private setupLoadedScene(scene: THREE.Group): void {
+  private setupLoadedScene(scene: THREE.Group, animations: THREE.AnimationClip[] = []): void {
     const toRemove: THREE.Object3D[] = [];
     scene.traverse((obj) => {
       if ((obj as THREE.Light).isLight || (obj as THREE.Camera).isCamera) {
@@ -238,7 +257,7 @@ export abstract class BaseModel3D {
       this.root.add(this.scopedLights.group);
     }
 
-    this.onPreSetupScene(scene);
+    this.onPreSetupScene(scene, animations);
 
     // Face +Z toward camera & keyboard
     scene.rotation.y = this.config.facingYaw ?? -Math.PI / 2;
@@ -514,7 +533,7 @@ export abstract class BaseModel3D {
     const bodyX = this.sBodyX.step(wantShiftX, dt);
     const targetLean =
       clamp(frame.wantLean, 0, 0.38) * calm +
-      sleep * 0.42 * calm +
+      sleep * this.sleepTargetLean * calm +
       drowsy * 0.11 * calm +
       dozeNod * 0.14 * calm +
       curious * 0.10 * calm +
@@ -527,7 +546,6 @@ export abstract class BaseModel3D {
     const lean = this.sLean.step(targetLean, dt);
     const targetBodyYaw =
       clamp(-bodyX * 0.65, -0.22, 0.22) * calm +
-      huff * 0.26 * cross * (1 - typingAmt) +
       tailPoke * 0.18 * calm;
     const bodyYaw = this.sBodyYaw.step(targetBodyYaw, dt);
     const bounceY = this.sIdleBounce.step(0, dt) * calm;
@@ -552,14 +570,16 @@ export abstract class BaseModel3D {
     frame.hopY = hopY;
     frame.wobble = wobble;
 
-    const sy = clamp(1 - squash * 0.22, 0.78, 1.24);
-    const sxz = clamp(1 + squash * 0.14, 0.84, 1.20);
+    const sqScaled = squash * this.rootSquashScale;
+    const sy = clamp(1 - sqScaled * 0.22, 0.78, 1.24);
+    const sxz = clamp(1 + sqScaled * 0.14, 0.84, 1.20);
     this.modelHolder.scale.set(sxz, sy, sxz);
 
+    const idleRootLife = idleLife * this.idleRootMotionScale;
     const sleepBreath = Math.sin(elapsed * 1.15) * 0.018 * sleep * (1 - peek);
     const drowsySway = Math.sin(elapsed * 0.75) * 0.025 * drowsy * calm;
-    const idleSway = Math.sin(elapsed * 1.15) * 0.022 * idleLife + drowsySway;
-    const idleBob = Math.sin(elapsed * 2.15) * 0.014 * idleLife + sleepBreath * 0.6;
+    const idleSway = Math.sin(elapsed * 1.15) * 0.022 * idleRootLife + drowsySway;
+    const idleBob = Math.sin(elapsed * 2.15) * 0.014 * idleRootLife + sleepBreath * 0.6;
     const angryHuffBob = Math.abs(Math.sin(elapsed * 8.5)) * 0.014 * cross;
     const dizzySwayX = Math.sin(dizzyPhase * 0.65) * 0.045 * dizzy * (1 - peek);
 
@@ -574,15 +594,17 @@ export abstract class BaseModel3D {
       bounceY +
       hopY +
       angryHuffBob -
-      sleep * 0.24 -
+      sleep * this.sleepRootDropY -
       drowsy * 0.02 +
       scruff * 0.16 +
       (1 - Math.cos(scruffRoll)) * (scruffPivotY * 0.55) -
       scruffBob * 0.11;
-    const baseRootZ = this.basePos.z + sleep * 0.08 * calm;
+    const baseRootZ = this.basePos.z + sleep * this.sleepRootFwdZ * calm;
 
     const idleRootRotX =
       -clamp((s.cameraElevRad ?? 0.42) - 0.06, 0, 0.42) *
+        this.idleRootTiltScale *
+        this.idleRootMotionScale *
         clamp(idlePoseRaw, -0.05, 1.06) *
         (1 - sleep * 0.65) *
         calm +
@@ -592,11 +614,11 @@ export abstract class BaseModel3D {
     if (peek > 0.004) {
       const extraPop = (s.peekHover ?? 0) * 0.12 + peekOvershoot * 0.26;
       const alivePeekSway = Math.sin(elapsed * 1.7) * 0.024 * peek;
-      const goalRotZ = s.peekSign * (1.12 + peekOvershoot * 0.16) + alivePeekSway + wobble * 0.08 * peek;
-      const wantHeadX = peekEdgeX + peekInwardDir * (0.28 + extraPop);
+      const goalRotZ = s.peekSign * (this.peekTiltRad + peekOvershoot * 0.14) + alivePeekSway + wobble * 0.08 * peek;
+      const wantHeadX = peekEdgeX + peekInwardDir * (this.peekHeadInward + extraPop);
       const goalRootX = wantHeadX + Math.sin(goalRotZ) * this.headLocalY;
       const goalRootY =
-        peekHeadY - Math.cos(goalRotZ) * this.headLocalY - Math.max(0, peekSlip) * 0.07 + (s.peekHover ?? 0) * 0.035;
+        peekHeadY + this.peekHeadOffsetY - Math.cos(goalRotZ) * this.headLocalY - Math.max(0, peekSlip) * 0.07 + (s.peekHover ?? 0) * 0.035;
       this.root.position.set(
         mix(baseRootX, goalRootX, peek),
         mix(baseRootY, goalRootY, peek),
@@ -612,6 +634,7 @@ export abstract class BaseModel3D {
       this.root.rotation.set(idleRootRotX, bodyYaw + idleSway * 1.4, scruffRoll + wobble * 0.06 + dizzyRoll);
     }
 
+    this.onUpdatePostRoot(s, frame);
     this.onUpdateRig(s, frame);
 
     this.settleEnergy =
@@ -664,12 +687,13 @@ export abstract class BaseModel3D {
   }
 
   // ---- Subclass hooks ----
-  protected onPreSetupScene(_scene: THREE.Group): void {}
+  protected onPreSetupScene(_scene: THREE.Group, _animations?: THREE.AnimationClip[]): void {}
   protected onPostNormalizeScene(_scene: THREE.Group): void {}
   protected abstract onSetupRig(scene: THREE.Group): void;
   protected onImpulse(_kind: CustomModelImpulse, _dir: 1 | -1): void {}
   protected onDozeStartle(): void {}
   protected onUpdatePreRoot(_s: CustomModelUpdateState, _frame: BaseFrameContext): void {}
+  protected onUpdatePostRoot(_s: CustomModelUpdateState, _frame: BaseFrameContext): void {}
   protected abstract onUpdateRig(s: CustomModelUpdateState, frame: BaseFrameContext): void;
   protected onGetSettleEnergy(): number {
     return 0;
@@ -697,6 +721,18 @@ export abstract class BaseModel3D {
   }
 
   public abstract hitTestRay(raycaster: THREE.Raycaster, isPeeking?: boolean): CustomModelHitZone;
+
+  /**
+   * Optional normalized `[0..1] x [0..1]` viewport silhouette projection for OS click-through
+   * hit-testing. Returns `true` when `out` was populated.
+   */
+  public getProjectedHitRegions(
+    _camera: THREE.Camera,
+    _aspect: number,
+    _out: ProjectedCustomModelHitRegions,
+  ): boolean {
+    return false;
+  }
 
   public dispose(): void {
     this.disposed = true;

@@ -22,6 +22,7 @@ import type {
   CustomModelHitZone,
   CustomModelImpulse,
   CustomModelUpdateState,
+  ProjectedCustomModelHitRegions,
 } from './types';
 
 export interface ArmGoalsResult {
@@ -208,6 +209,16 @@ export abstract class HumanoidModel3D extends BaseModel3D {
   protected armMode: 'ik' | 'idle-only' = 'ik';
   /** Outward X weight on the two-bone IK elbow pole during normal typing/mousing. */
   protected elbowOutBias = 0.65;
+  /** Downward Y weight on the two-bone IK elbow pole during normal typing/mousing. */
+  protected elbowDownBias = 0.62;
+  /** Backward Z weight on the two-bone IK elbow pole during normal typing/mousing. */
+  protected elbowBackBias = 0.72;
+  /** Horizontal half-spread of crossed arms in front of chest. */
+  protected crossArmSpread = 0.16;
+  /** When true, an arm with no active IK target relaxes to its rest pose even while the other arm is active. */
+  protected relaxUnusedArm = false;
+  /** Multiplier for extra forward spine slump during sleep (lower keeps taller models from clipping into the keyboard). */
+  protected sleepSpineLeanScale = 1.0;
 
   protected readonly goalL = new THREE.Vector3();
   protected readonly goalR = new THREE.Vector3();
@@ -216,7 +227,13 @@ export abstract class HumanoidModel3D extends BaseModel3D {
   protected useHandBackOrientation = false;
   protected readonly handBackL = new THREE.Vector3(0, 1, 0.25);
   protected readonly handBackR = new THREE.Vector3(0, 1, 0.25);
+  protected customPoleL: THREE.Vector3 | null = null;
+  protected customPoleR: THREE.Vector3 | null = null;
+  private readonly headGoalsScratch = { yaw: 0, pitch: 0, roll: 0 };
+  private readonly ikBlendsScratch = { L: 0, R: 0 };
   protected pressDropY = 0.03;
+  /** Downward wrist pitch added when a key/mouse button is pressed (override lower to keep wrists ergonomically level). */
+  protected pressWristPitch = 0.35;
   private readonly fingerTmp = new THREE.Vector3();
   private readonly wristGoalTmp = new THREE.Vector3();
   private readonly tmpGpL = new THREE.Vector3();
@@ -586,11 +603,16 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     }
   }
 
-  protected applyEyelidState(closeAmt: number, happyAmt: number, forceSleepStyle: boolean): void {
+  protected applyEyelidState(
+    closeAmt: number,
+    happyAmt: number,
+    forceSleepStyle: boolean,
+    poutAmt = 0,
+  ): void {
     const close = clamp(closeAmt, 0, 1);
     if (this.proceduralBlink) {
       const happyBlend = forceSleepStyle ? 0 : clamp(happyAmt, 0, 1);
-      this.proceduralBlink.setWeights(close * (1 - happyBlend), close * happyBlend);
+      this.proceduralBlink.setWeights(close * (1 - happyBlend), close * happyBlend, clamp(poutAmt, 0, 1));
       const hideIris = close > 0.86;
       for (const m of this.irisMeshes) {
         m.visible = !hideIris;
@@ -845,14 +867,14 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     const idleSpineSway = Math.cos(elapsed * 1.15) * 0.028 * idleLife;
     applyBoneAngles(
       this.spineLow,
-      -lean * 0.45 - sleep * 0.26 + idleChestBreath * 0.4 + angryChest * 0.4,
-      idleSway * 0.9 + huff * 0.08 * cross * (1 - typingAmt),
+      -lean * 0.45 - sleep * 0.26 * this.sleepSpineLeanScale + idleChestBreath * 0.4 + angryChest * 0.4,
+      idleSway * 0.9,
       sideLean * 0.5 + idleSpineSway * 0.5 + wobble * 0.10 - scruffSwing * 0.08,
     );
     applyBoneAngles(
       this.spineMid,
-      -lean * 0.55 - sleep * 0.30 + idleChestBreath * 0.8 + angryChest,
-      idleSway * 0.6 + huff * 0.12 * cross * (1 - typingAmt),
+      -lean * 0.55 - sleep * 0.30 * this.sleepSpineLeanScale + idleChestBreath * 0.8 + angryChest,
+      idleSway * 0.6,
       sideLean * 0.5 + idleSpineSway * 0.6 + wobble * 0.12 - scruffSwing * 0.10,
     );
     const shSleep = sleep * (1 - scruff) * (1 - peek);
@@ -882,7 +904,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     }
 
     // Head + eyes
-    const wantCrossArms = cross > 0.05 && !recentlyTyping && sleep < 0.1 ? cross : 0;
+    const wantCrossArms = cross > 0.05 && !recentlyTyping && sleep < 0.35 ? cross : 0;
     const crossBlend = clamp(this.sCrossArms.step(wantCrossArms, dt), 0, 1);
 
     const idleHeadYaw = Math.sin(elapsed * 0.85) * 0.035 * idleLife;
@@ -896,26 +918,25 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       (s.lookX * 0.24 + peekLookBias) *
         (1 - privacy) *
         (1 - sleep * 0.75) *
-        (1 - crossBlend * 0.85) *
+        (1 - crossBlend * 0.92) *
         (1 - thinking * 0.75) *
         (1 - tailPoke * 0.8) -
       bodyYaw * 0.6 +
       idleHeadYaw +
-      huff * 0.42 * crossBlend +
       dizzyHeadYaw +
       tailPoke * 0.34 +
       thinking * (-0.16 + Math.sin(elapsed * 0.9) * 0.06) +
       Math.sin(elapsed * 2.4) * 0.08 * chin +
       Math.sin(elapsed * 5.2) * 0.08 * happy;
     const goalPitch =
-      s.lookY * 0.16 * (1 - sleep) * (1 - crossBlend * 0.85) * (1 - chin * 0.8) +
+      s.lookY * 0.16 * (1 - sleep) * (1 - crossBlend * 0.92) * (1 - chin * 0.8) +
       lean * 0.55 +
       sleep * 0.48 -
       drowsy * 0.16 -
       dozeNod * 0.34 +
       yawn * 0.24 +
-      stretch * 0.14 +
-      crossBlend * 0.24 -
+      stretch * 0.14 -
+      crossBlend * 0.08 -
       scruff * 0.14 -
       privacy * 0.14 -
       boop * 0.26 -
@@ -925,14 +946,14 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       idleBreath * 0.35 * activePose +
       idleHeadPitch;
     const goalRoll =
-      -s.lookX * 0.06 * (1 - privacy) * (1 - sleep) +
+      -s.lookX * 0.06 * (1 - privacy) * (1 - sleep) * (1 - crossBlend * 0.85) +
       Math.sin(elapsed * 1.4) * 0.025 * s.petEnergy +
       idleHeadRoll +
       sleep * 0.06 +
       scruffSwing * 0.16 +
       Math.sin(elapsed * 5.0) * 0.05 * scruff +
       Math.sin(elapsed * 0.9) * 0.08 * drowsy +
-      huff * 0.12 * crossBlend +
+      huff * 0.04 * crossBlend +
       s.peekSign * 0.12 * (s.peekHover ?? 0) * peek -
       wobble * 0.10 +
       dizzyHeadRoll +
@@ -943,9 +964,14 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       Math.sin(elapsed * 14.0) * 0.07 * boop +
       groom * 0.14;
 
-    const headYaw = this.sHeadYaw.step(goalYaw, dt);
-    const headPitch = this.sHeadPitch.step(goalPitch, dt);
-    applyBoneAngles(this.headBone, headPitch, headYaw, goalRoll);
+    this.headGoalsScratch.yaw = goalYaw;
+    this.headGoalsScratch.pitch = goalPitch;
+    this.headGoalsScratch.roll = goalRoll;
+    this.onAdjustHeadGoals(s, frame, this.headGoalsScratch);
+
+    const headYaw = this.sHeadYaw.step(this.headGoalsScratch.yaw, dt);
+    const headPitch = this.sHeadPitch.step(this.headGoalsScratch.pitch, dt);
+    applyBoneAngles(this.headBone, headPitch, headYaw, this.headGoalsScratch.roll);
 
     // Natural periodic blink when awake
     const canBlink = sleep < 0.2 && privacy < 0.2 && dozeLid < 0.2 && scruff < 0.2;
@@ -974,6 +1000,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
         clamp((privacy - 0.08) / 0.55, 0, 1),
         dozeLid,
         drowsy * 0.30,
+        cross * 0.10,
         clamp((yawn - 0.08) / 0.48, 0, 1),
         blinkClose,
       ),
@@ -992,7 +1019,8 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       0,
       1,
     );
-    const forceSleepStyle = sleep > 0.35 || privacy > 0.35 || dozeLid > 0.45 || drowsy > 0.35 || yawn > 0.35;
+    const forceSleepStyle =
+      sleep > 0.35 || privacy > 0.35 || dozeLid > 0.45 || drowsy > 0.35 || yawn > 0.35 || cross > 0.25;
     const happyAmt = clamp(this.sHappyEye.step(forceSleepStyle ? 0 : happySquintRaw, dt), 0, 1);
 
     const targetClose = Math.max(sleepCloseTarget, happyAmt);
@@ -1000,7 +1028,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     this.sEyeOpen.hz = isBlinking ? 24 : sleep > 0.2 || drowsy > 0.2 || dozeLid > 0.2 ? 8.5 : 13;
     this.sEyeOpen.damping = isBlinking ? 0.90 : 0.85;
     const eyeOpen = clamp(this.sEyeOpen.step(1 - targetClose, dt), 0, 1);
-    this.applyEyelidState(1 - eyeOpen, happyAmt, forceSleepStyle);
+    this.applyEyelidState(1 - eyeOpen, happyAmt, forceSleepStyle, crossBlend);
 
     const scruffEyeX = scruff > 0.15 ? (Math.cos(elapsed * 8.5) * 0.008 + scruffSwing * 0.006) * scruff : 0;
     const scruffEyeY = scruff > 0.15 ? (Math.sin(elapsed * 8.5) * 0.006 + scruffBob * 0.004) * scruff : 0;
@@ -1008,9 +1036,8 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     const dizzyEyeY = dizzy > 0.05 ? Math.sin(dizzyPhase) * 0.009 * dizzy : 0;
 
     const rawEyeTargetX =
-      (s.lookX * 0.024 * (1 - crossBlend * 0.85) * (1 - thinking * 0.85) +
+      (s.lookX * 0.024 * (1 - crossBlend * 0.92) * (1 - thinking * 0.85) +
         peek * -s.peekSign * 0.012 +
-        huff * 0.014 * crossBlend +
         thinking * (Math.sin(elapsed * 0.7) * 0.010 - 0.008)) *
         (1 - privacy) *
         (1 - sleep) *
@@ -1018,8 +1045,8 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       scruffEyeX +
       dizzyEyeX;
     const rawEyeTargetY =
-      (s.lookY * 0.015 * (1 - crossBlend * 0.85) * (1 - thinking * 0.85) +
-        crossBlend * 0.011 +
+      (s.lookY * 0.015 * (1 - crossBlend * 0.92) * (1 - thinking * 0.85) +
+        crossBlend * 0.004 +
         thinking * 0.012) *
         (1 - privacy) *
         (1 - sleep) *
@@ -1082,8 +1109,8 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       const chestX = (shL.x + shR.x) * 0.5;
       const chestY = (shL.y + shR.y) * 0.5 - 0.14;
       const chestZ = (shL.z + shR.z) * 0.5 + 0.24;
-      this.goalL.lerp(TMP_V4.set(chestX - 0.16, chestY + 0.02, chestZ + 0.01), crossBlend);
-      this.goalR.lerp(TMP_V4.set(chestX + 0.16, chestY - 0.01, chestZ + 0.045), crossBlend);
+      this.goalL.lerp(TMP_V4.set(chestX - this.crossArmSpread, chestY + 0.02, chestZ + 0.01), crossBlend);
+      this.goalR.lerp(TMP_V4.set(chestX + this.crossArmSpread, chestY - 0.01, chestZ + 0.045), crossBlend);
       fingerL.lerp(TMP_V4.set(-0.92, 0.18, -0.34).normalize(), crossBlend).normalize();
       fingerR.lerp(TMP_V4.set(0.92, 0.18, -0.34).normalize(), crossBlend).normalize();
     }
@@ -1128,7 +1155,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     }
 
     if (stretch > 0.01 && !recentlyTyping && scruff < 0.1 && peek < 0.1) {
-      const syLift = this.basePos.y + 1.88;
+      const syLift = this.basePos.y + this.headLocalY * 0.93;
       this.goalL.lerp(TMP_V4.set(this.basePos.x + 0.38, syLift, this.basePos.z + 0.22), stretch);
       this.goalR.lerp(TMP_V4.set(this.basePos.x - 0.38, syLift, this.basePos.z + 0.22), stretch);
       fingerL.lerp(TMP_V4.set(0.2, 0.95, 0.2).normalize(), stretch).normalize();
@@ -1141,7 +1168,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       const flailWaveR = Math.sin(elapsed * 12.5 + 1.9) * armFlailAmp;
       const armTrailX = scruffSwing * 0.16;
       const armTrailY = scruffBob * 0.09 + Math.abs(scruffSwing) * 0.04;
-      const hipY = this.root.position.y + 0.88;
+      const hipY = this.root.position.y + this.headLocalY * 0.44;
       this.goalL.lerp(TMP_V4.set(this.root.position.x + 0.34 + armTrailX, hipY + armTrailY + flailWaveL, this.root.position.z + 0.18), scruff);
       this.goalR.lerp(TMP_V4.set(this.root.position.x - 0.34 + armTrailX, hipY + armTrailY + flailWaveR, this.root.position.z + 0.18), scruff);
       fingerL.lerp(TMP_V4.set(0.2, -0.85, 0.45).normalize(), scruff).normalize();
@@ -1215,16 +1242,22 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       0,
       1,
     );
+    this.ikBlendsScratch.L = ikBlendL;
+    this.ikBlendsScratch.R = ikBlendR;
+    this.customPoleL = null;
+    this.customPoleR = null;
+    this.onAdjustSpecialArmGoals(s, frame, wave, this.ikBlendsScratch);
     const allowPress = this.armMode === 'ik' && crossBlend < 0.2;
     const pressRight = allowPress && this.armGoalsOut.screenRightPress;
     const pressLeft = allowPress && this.armGoalsOut.screenLeftPress;
 
-    for (const [arm, goal, finger, handBack, pressed, ikBlend] of [
-      [this.armL, this.goalL, fingerL, this.handBackL, pressRight, ikBlendL],
-      [this.armR, this.goalR, fingerR, this.handBackR, pressLeft, ikBlendR],
+    for (const [arm, goal, finger, handBack, pressed, ikBlend, customPole] of [
+      [this.armL, this.goalL, fingerL, this.handBackL, pressRight, this.ikBlendsScratch.L, this.customPoleL],
+      [this.armR, this.goalR, fingerR, this.handBackR, pressLeft, this.ikBlendsScratch.R, this.customPoleR],
     ] as const) {
       if (!arm) continue;
-      const armIdleRest = clamp((this.armMode === 'idle-only' ? 1 : idlePose) * (1 - ikBlend), 0, 1);
+      const baseRest = this.armMode === 'idle-only' || this.relaxUnusedArm ? 1 : idlePose;
+      const armIdleRest = clamp(baseRest * (1 - ikBlend), 0, 1);
       if (!arm.hasWrist) {
         arm.wrist.x.copy(goal);
         arm.wrist.v.set(0, 0, 0);
@@ -1236,13 +1269,15 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       g.y += Math.min(0.08, travel * 0.50) - press * this.pressDropY * (1 - privacy) + breathe;
       const w = arm.wrist.step(g, dt);
       const fd = this.fingerTmp.copy(finger);
-      fd.y -= press * 0.35 * (1 - privacy);
+      fd.y -= press * this.pressWristPitch * (1 - privacy);
       fd.normalize();
-      const pole = TMP_POLE.set(
-        mix(arm.side * mix(this.elbowOutBias, 0.96, Math.max(crossBlend, stretch, sleep)) * (1 - privacy * 0.45), s.peekSign * 0.55, peek),
-        mix(mix(mix(mix(-0.62, -0.85, privacy), 0.25, stretch), -0.08, sleep), -0.35, peek),
-        mix(mix(mix(mix(-0.72, 0.35, crossBlend), 0.45, stretch), 0.15, sleep), -0.75, peek),
-      ).normalize();
+      const pole = customPole
+        ? TMP_POLE.copy(customPole).normalize()
+        : TMP_POLE.set(
+            mix(arm.side * mix(this.elbowOutBias, 0.96, Math.max(crossBlend, stretch, sleep)) * (1 - privacy * 0.45), s.peekSign * 0.55, peek),
+            mix(mix(mix(mix(-this.elbowDownBias, -0.85, privacy), 0.25, stretch), -0.08, sleep), -0.35, peek),
+            mix(mix(mix(mix(-this.elbowBackBias, 0.35, crossBlend), 0.45, stretch), 0.15, sleep), -0.75, peek),
+          ).normalize();
       solveTwoBoneIK(arm, w, pole, fd, this.useHandBackOrientation ? handBack : undefined);
       if (armIdleRest > 0.001) {
         arm.upper.quaternion.slerp(arm.upperRest, armIdleRest);
@@ -1357,8 +1392,125 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     return this.hitTestArmsAndTorso(ray, rootQuat);
   }
 
+  public override getProjectedHitRegions(
+    camera: THREE.Camera,
+    aspect: number,
+    out: ProjectedCustomModelHitRegions,
+  ): boolean {
+    if (!this.loaded || !this.root.visible) return false;
+    this.root.updateMatrixWorld(true);
+    camera.updateMatrixWorld();
+
+    const projPt = (world: THREE.Vector3, dst: THREE.Vector3): void => {
+      dst.copy(world).project(camera);
+      dst.x = dst.x * 0.5 + 0.5;
+      dst.y = -dst.y * 0.5 + 0.5;
+    };
+
+    const radiusAt = (world: THREE.Vector3, worldRadius: number): number => {
+      const dist = Math.max(0.5, camera.position.distanceTo(world));
+      const halfFovRad =
+        camera instanceof THREE.PerspectiveCamera ? (camera.fov * Math.PI) / 360 : 0.2;
+      const halfH = Math.tan(halfFovRad) * dist;
+      return worldRadius / Math.max(0.2, 2 * halfH);
+    };
+
+    const safeAspect = Math.max(0.4, aspect);
+
+    // 1) Head + ears
+    const headBase = this.headBone
+      ? this.headBone.bone.getWorldPosition(TMP_V1)
+      : TMP_V1.copy(this.root.position).setY(this.root.position.y + this.headLocalY);
+    const rootQuat = this.root.getWorldQuaternion(TMP_Q1);
+    const headCfg = this.boneMapCache.headHit;
+    const headCenter = TMP_V2.set(0, headCfg?.offsetY ?? 0.24, 0).applyQuaternion(rootQuat).add(headBase);
+    projPt(headCenter, TMP_V3);
+    const headRy = radiusAt(headCenter, (headCfg?.radius ?? 0.36) * 1.15);
+    out.head[0] = TMP_V3.x;
+    out.head[1] = TMP_V3.y;
+    out.head[2] = headRy / safeAspect;
+    out.head[3] = headRy;
+
+    // 2) Torso
+    const torsoW = this.spineMid
+      ? this.spineMid.bone.getWorldPosition(TMP_V1)
+      : TMP_V1.copy(headCenter).setY(headCenter.y - 0.65);
+    projPt(torsoW, TMP_V3);
+    const torsoRy = radiusAt(torsoW, 0.38);
+    out.torso[0] = TMP_V3.x;
+    out.torso[1] = TMP_V3.y;
+    out.torso[2] = (torsoRy * 1.15) / safeAspect;
+    out.torso[3] = torsoRy;
+
+    // 3) Arms (upperArm -> hand)
+    const projectArm = (arm: ArmChain | null, dst: [number, number, number, number, number]): void => {
+      if (!arm) {
+        dst[0] = dst[1] = dst[2] = dst[3] = dst[4] = 0;
+        return;
+      }
+      const pU = arm.upper.getWorldPosition(TMP_V1);
+      const pH = arm.hand.getWorldPosition(TMP_V2);
+      projPt(pU, TMP_V3);
+      projPt(pH, TMP_V4);
+      dst[0] = TMP_V3.x;
+      dst[1] = TMP_V3.y;
+      dst[2] = TMP_V4.x;
+      dst[3] = TMP_V4.y;
+      dst[4] = radiusAt(pH, 0.20);
+    };
+    projectArm(this.armL, out.armL);
+    projectArm(this.armR, out.armR);
+
+    // 4) Legs bounding box
+    let minLX = 1;
+    let minLY = 1;
+    let maxLX = 0;
+    let maxLY = 0;
+    let hasLegs = false;
+    for (const leg of [this.thighL, this.thighR, this.shinL, this.shinR]) {
+      if (!leg) continue;
+      hasLegs = true;
+      const pw = leg.bone.getWorldPosition(TMP_V1);
+      projPt(pw, TMP_V3);
+      const r = radiusAt(pw, 0.22);
+      minLX = Math.min(minLX, TMP_V3.x - r / safeAspect);
+      maxLX = Math.max(maxLX, TMP_V3.x + r / safeAspect);
+      minLY = Math.min(minLY, TMP_V3.y - r);
+      maxLY = Math.max(maxLY, TMP_V3.y + r * 2.2);
+    }
+    if (hasLegs) {
+      out.legs[0] = minLX;
+      out.legs[1] = minLY;
+      out.legs[2] = maxLX;
+      out.legs[3] = Math.max(maxLY, 0.99);
+    } else {
+      out.legs[0] = out.legs[1] = out.legs[2] = out.legs[3] = 0;
+    }
+
+    out.tail[0] = out.tail[1] = out.tail[2] = out.tail[3] = out.tail[4] = 0;
+    this.onProjectAppendageHitRegions(camera, aspect, out);
+    return true;
+  }
+
+  protected onProjectAppendageHitRegions(
+    _camera: THREE.Camera,
+    _aspect: number,
+    _out: ProjectedCustomModelHitRegions,
+  ): void {}
+
   // ---- Appendage hooks for subclasses ----
   protected onSetupAppendages(_scene: THREE.Group): void {}
+  protected onAdjustHeadGoals(
+    _s: CustomModelUpdateState,
+    _frame: BaseFrameContext,
+    _goals: { yaw: number; pitch: number; roll: number },
+  ): void {}
+  protected onAdjustSpecialArmGoals(
+    _s: CustomModelUpdateState,
+    _frame: BaseFrameContext,
+    _wave: number,
+    _ikBlends: { L: number; R: number },
+  ): void {}
   protected onUpdatePostHumanoid(_s: CustomModelUpdateState, _frame: BaseFrameContext): void {}
   protected onGetAppendageSettleEnergy(): number {
     return 0;

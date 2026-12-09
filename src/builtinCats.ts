@@ -293,7 +293,7 @@ export const BUILTIN_WEB_CATS: CatSkinConfig[] = [
     model3d: {
       modelFile: 'mint_swimsuit_animated-_neverness_to_everness.glb',
       rigProfile: 'biped-catgirl-tail',
-      targetHeight: 2.5,
+      targetHeight: 3.65,
       facingYaw: 0,
       hideCatDecor: true,
     },

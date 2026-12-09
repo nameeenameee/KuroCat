@@ -112,7 +112,23 @@ export interface CustomModelUpdateState {
   tailPoke?: number;
   /** AI companion thinking mode 0..1 */
   thinking?: number;
+  /** Seconds elapsed since last user input (keyboard, mouse, gamepad, interaction). */
+  idleSec?: number;
   /** Idle vignettes: groom & knead 0..1 */
   groom?: number;
   knead?: number;
+}
+
+/**
+ * Live normalized `[0..1] x [0..1]` viewport hit regions projected from the active 3D model
+ * and desk so the OS click-through / cursor-capture hitbox always hugs the rendered silhouette.
+ */
+export interface ProjectedCustomModelHitRegions {
+  head: [number, number, number, number];
+  torso: [number, number, number, number];
+  armL: [number, number, number, number, number];
+  armR: [number, number, number, number, number];
+  legs: [number, number, number, number];
+  tail: [number, number, number, number, number];
+  desk: [number, number, number, number];
 }

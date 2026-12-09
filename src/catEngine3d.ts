@@ -47,6 +47,7 @@ import {
   type BaseModel3D,
   type CustomModelDevice,
   type DeskTargetProvider,
+  type ProjectedCustomModelHitRegions,
 } from './models3d';
 import {
   DEFAULT_KNITTING_PERSISTED,
@@ -1407,6 +1408,7 @@ function createResilientWebGLRenderer(canvas: HTMLCanvasElement): THREE.WebGLRen
 export class KuroCatEngine3D {
   public showKeyBubbles = true;
   public privacyMode = false;
+  public onCustomModelHitRegions: ((regions: ProjectedCustomModelHitRegions | null) => void) | null = null;
 
   private readonly canvas: HTMLCanvasElement;
   private readonly renderer: THREE.WebGLRenderer;
@@ -1687,6 +1689,27 @@ export class KuroCatEngine3D {
   private currentSkin: CatSkinConfig | null = null;
   private customModel: BaseModel3D | null = null;
   private customModelKey = '';
+  private lastCustomHitSyncAt = -100;
+  private customHitRegionsActive = false;
+  private readonly projectedHitRegions: ProjectedCustomModelHitRegions = {
+    head: [0, 0, 0, 0],
+    torso: [0, 0, 0, 0],
+    armL: [0, 0, 0, 0, 0],
+    armR: [0, 0, 0, 0, 0],
+    legs: [0, 0, 0, 0],
+    tail: [0, 0, 0, 0, 0],
+    desk: [0, 0, 0, 0],
+  };
+  private readonly lastSentHitRegions: ProjectedCustomModelHitRegions = {
+    head: [0, 0, 0, 0],
+    torso: [0, 0, 0, 0],
+    armL: [0, 0, 0, 0, 0],
+    armR: [0, 0, 0, 0, 0],
+    legs: [0, 0, 0, 0],
+    tail: [0, 0, 0, 0, 0],
+    desk: [0, 0, 0, 0],
+  };
+  private readonly tmpDeskProj = new THREE.Vector3();
   private readonly tmpCustomTargetL = new THREE.Vector3();
   private readonly tmpCustomTargetR = new THREE.Vector3();
   private readonly tmpCustomRestL = new THREE.Vector3();
@@ -1803,7 +1826,7 @@ export class KuroCatEngine3D {
   private lastSlam = -100;
   private curiousUntil = -100;
   private idleAct: IdleAct3D | null = null;
-  private nextIdleAct = 4.5;
+  private nextIdleAct = 8.0;
 
   // Rich idle vignettes + interactive states (3D parity with 2D!)
   private dozeLidClose = 0;
@@ -2087,7 +2110,7 @@ export class KuroCatEngine3D {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.localClippingEnabled = true;
 
-    this.camera = new THREE.PerspectiveCamera(22, 1.35, 0.1, 100);
+    this.camera = new THREE.PerspectiveCamera(22, 1.35, 0.8, 60);
     this.desk = new KeyboardAndMouse3D(this.scene);
     this.desk.setGamepadHome(this.homePos.x, this.homePos.z + 0.98);
     this.pawMat = this.furSystem.createMaterial('PAW');
@@ -4665,6 +4688,10 @@ export class KuroCatEngine3D {
     if (this.customModel) {
       this.customModel.setVisible(false);
     }
+    if (this.customHitRegionsActive) {
+      this.customHitRegionsActive = false;
+      this.onCustomModelHitRegions?.(null);
+    }
 
     if (this.activeCustomAdapter && this.activeCustomAdapter !== this.plazaCustomAdapter) {
       this.activeCustomAdapter.setVisible(false);
@@ -5577,7 +5604,7 @@ export class KuroCatEngine3D {
       asleep: this.asleep,
       sleepAmt: this.sleepAmt,
       idleSec: Math.max(0, this.elapsed - this.lastInput),
-      sleepAfterSec: this.embedded ? 18 : 28,
+      sleepAfterSec: this.embedded ? 30 : 68,
     };
   }
 
@@ -5760,7 +5787,7 @@ export class KuroCatEngine3D {
     this.groomSparkleFired = false;
     this.kneadPhase = 0;
     this.idleAct = { kind, t0: this.elapsed, dur: durSec, side };
-    this.nextIdleAct = this.elapsed + durSec + 3.6 + Math.random() * 4.0;
+    this.nextIdleAct = this.elapsed + durSec + 7.5 + Math.random() * 6.0;
     this.wakeRendering();
   }
 
@@ -6832,6 +6859,90 @@ export class KuroCatEngine3D {
     return Boolean(this.activeCustomAdapter && this.activeCustomAdapter.isReady?.() !== false);
   }
 
+  private syncCustomModelHitRegions(t: number): void {
+    const cb = this.onCustomModelHitRegions;
+    if (!cb || !this.customModel) return;
+    if (t - this.lastCustomHitSyncAt < 0.05) return;
+
+    const ok = this.customModel.getProjectedHitRegions(this.camera, this.camera.aspect, this.projectedHitRegions);
+    if (!ok) return;
+
+    // Project desk (keyboard + mouse/pad) bounds
+    this.desk.deskGroup.updateMatrixWorld(true);
+    const halfW = this.desk.getBoardWidth() * 0.5 + 0.08;
+    const mW = this.desk.mouseTopWorld(this.tmpCustomMouse);
+    const restL = this.desk.keyTopWorld('f', this.tmpCustomRestL);
+    const restR = this.desk.keyTopWorld('j', this.tmpCustomRestR);
+    const boardCenterX = (restL.x + restR.x) * 0.5;
+    const boardCenterZ = (restL.z + restR.z) * 0.5;
+    const minX = Math.min(mW.x - 0.25, boardCenterX - halfW);
+    const maxX = Math.max(mW.x + 0.25, boardCenterX + halfW);
+    const minY = 0.0;
+    const maxY = Math.max(restL.y, restR.y) + 0.08;
+    const minZ = Math.min(mW.z - 0.28, boardCenterZ - 0.54);
+    const maxZ = Math.max(mW.z + 0.28, boardCenterZ + 0.56);
+
+    let sx0 = 1;
+    let sy0 = 1;
+    let sx1 = 0;
+    let sy1 = 0;
+    for (const x of [minX, maxX]) {
+      for (const y of [minY, maxY]) {
+        for (const z of [minZ, maxZ]) {
+          this.tmpDeskProj.set(x, y, z).project(this.camera);
+          const nx = this.tmpDeskProj.x * 0.5 + 0.5;
+          const ny = -this.tmpDeskProj.y * 0.5 + 0.5;
+          if (nx < sx0) sx0 = nx;
+          if (nx > sx1) sx1 = nx;
+          if (ny < sy0) sy0 = ny;
+          if (ny > sy1) sy1 = ny;
+        }
+      }
+    }
+    this.projectedHitRegions.desk[0] = sx0;
+    this.projectedHitRegions.desk[1] = sy0;
+    this.projectedHitRegions.desk[2] = sx1;
+    this.projectedHitRegions.desk[3] = sy1;
+
+    const changed = (a: number[], b: number[]): boolean => {
+      for (let i = 0; i < a.length; i++) {
+        if (Math.abs(a[i] - b[i]) > 0.008) return true;
+      }
+      return false;
+    };
+    const p = this.projectedHitRegions;
+    const l = this.lastSentHitRegions;
+    if (
+      !this.customHitRegionsActive ||
+      changed(p.head, l.head) ||
+      changed(p.torso, l.torso) ||
+      changed(p.armL, l.armL) ||
+      changed(p.armR, l.armR) ||
+      changed(p.legs, l.legs) ||
+      changed(p.tail, l.tail) ||
+      changed(p.desk, l.desk)
+    ) {
+      this.lastCustomHitSyncAt = t;
+      this.customHitRegionsActive = true;
+      l.head = [...p.head];
+      l.torso = [...p.torso];
+      l.armL = [...p.armL];
+      l.armR = [...p.armR];
+      l.legs = [...p.legs];
+      l.tail = [...p.tail];
+      l.desk = [...p.desk];
+      cb({
+        head: [...p.head],
+        torso: [...p.torso],
+        armL: [...p.armL],
+        armR: [...p.armR],
+        legs: [...p.legs],
+        tail: [...p.tail],
+        desk: [...p.desk],
+      });
+    }
+  }
+
   private getActiveAccessoryFit(): Character3DAccessoryFit | null {
     if (this.currentSkin?.model3d?.modelFile && this.customModel) {
       return this.customModel.getAccessoryFit();
@@ -7053,7 +7164,9 @@ export class KuroCatEngine3D {
 
   private canActiveBreedKnit(): boolean {
     if (
+      Boolean(this.currentSkin?.model3d?.modelFile) ||
       this.currentSkin?.id === 'chibi-catgirl' ||
+      this.currentSkin?.id === 'mint' ||
       this.currentSkin?.model3d?.rigProfile === 'rigify-catgirl'
     ) {
       return false;
@@ -7769,14 +7882,14 @@ export class KuroCatEngine3D {
       this.sSquash.kick(-1.1);
     }
     if (mode === 'abrupt' && recentlyWoken && !this.privacyMode && !this.petting && !this.isCross) {
-      // Grumpy wake-up ("起床气"): ~3.2s airplane ears + 3-beat tail desk-thump when rudely jolted from sleep!
+      // Grumpy wake-up ("起床气"): full 4.5s (4s+ after sitting up) airplane ears + crossed arms when rudely jolted from sleep!
       this.isCross = true;
       this.crossSince = t;
       this.crossHuffDir = this.cursorNdc.x >= 0 ? -1 : 1;
       this.thumpPhase = 0;
       this.curiousUntil = -100;
       this.idleAct = null;
-      this.annoy = Math.max(this.annoy, 0.56);
+      this.annoy = Math.max(this.annoy, 1.0);
       this.lastPoke = t - 0.9;
       this.wakeAt = -100;
       this.sSquash.kick(-1.35);
@@ -7925,6 +8038,15 @@ export class KuroCatEngine3D {
       const tanHalfFov = Math.tan((this.camera.fov * Math.PI) / 360);
       const aspectFitDist = reqHalfW / (tanHalfFov * Math.max(0.55, this.camera.aspect));
       const dist = Math.max(baseDist, aspectFitDist) / Math.max(0.25, this.renderScale);
+      // Dynamically tighten camera near/far planes around the active view distance to maximize
+      // depth-buffer precision and prevent z-fighting on thin layered anime geometry.
+      const desiredNear = clamp(dist * 0.12, 0.5, 2.0);
+      const desiredFar = Math.max(40, dist + 25);
+      if (Math.abs(this.camera.near - desiredNear) > 0.05 || Math.abs(this.camera.far - desiredFar) > 0.5) {
+        this.camera.near = desiredNear;
+        this.camera.far = desiredFar;
+        this.camera.updateProjectionMatrix();
+      }
       this.camera.position.set(
         this.camAnchor.x + Math.sin(effAz) * Math.cos(el) * dist,
         this.camAnchor.y + Math.sin(el) * dist,
@@ -8093,7 +8215,7 @@ export class KuroCatEngine3D {
     this.updateTreatState3D(dt, t);
 
     const knitAfterSec = 10;
-    const sleepAfterSec = this.embedded ? 20 : 28;
+    const sleepAfterSec = this.embedded ? 30 : 68;
     const idleSec = t - this.lastInput;
     const blockingSleepExternal =
       this.agentThinking ||
@@ -8177,9 +8299,10 @@ export class KuroCatEngine3D {
       }
     }
 
+    const drowsyStartSec = this.embedded ? 14.0 : 54.5;
     const wantDrowsy =
-      !this.asleep && !this.knittingActive && !this.privacyMode && !blockingSleepExternal && !this.isCross && idleSec > 9.0
-        ? clamp((idleSec - 9.0) / Math.max(4.0, sleepAfterSec - 9.0), 0, 1)
+      !this.asleep && !this.knittingActive && !this.privacyMode && !blockingSleepExternal && !this.isCross && idleSec > drowsyStartSec
+        ? clamp((idleSec - drowsyStartSec) / Math.max(4.0, sleepAfterSec - drowsyStartSec), 0, 1)
         : 0;
     this.drowsyAmt += (wantDrowsy - this.drowsyAmt) * approach(wantDrowsy > 0 ? 2.4 : 8.0, dt);
     if (this.drowsyAmt < 0.002 && wantDrowsy === 0) this.drowsyAmt = 0;
@@ -8231,9 +8354,10 @@ export class KuroCatEngine3D {
     if (!isNaiwa && !this.privacyMode && !this.asleep && !scruffWanted) {
       if (this.isCross) {
         // Always cool down even while the user keeps typing so the cat never stays stuck angry (#188).
+        // Hold grumpy state for a full 4.0s (up to 4.5s at max annoyance) so angry reactions read clearly.
         this.annoy = Math.max(0, this.annoy - 0.18 * dt);
         const crossAge = t - this.crossSince;
-        if (crossAge >= 4.5 || (crossAge > 3.2 && this.annoy < 0.26)) {
+        if (crossAge >= 4.5 || (crossAge >= 4.0 && this.annoy < 0.26)) {
           this.isCross = false;
           this.annoy = 0;
           this.crossCooldownUntil = t + 8.0;
@@ -8283,36 +8407,35 @@ export class KuroCatEngine3D {
       !this.isCross &&
       !curiousNow
     ) {
-      const hour = new Date().getHours();
-      const isLateNight = hour >= 23 || hour < 5;
-      const dozeStartSec = this.embedded ? 13.5 : isLateNight ? 16.0 : 20.5;
-      const yawnStartSec = this.embedded ? 10.0 : isLateNight ? 11.5 : 14.5;
+      const dozeStartSec = this.embedded ? 21.0 : 64.8;
+      const yawnStartSec = this.embedded ? 14.0 : 55.4;
+      const randomVignetteCutoff = this.embedded ? dozeStartSec - 2.5 : yawnStartSec - 3.6;
 
       if (this.hadHeartyPet && t - this.petEndedAt > 1.2 && t - this.petEndedAt < 6.0) {
         this.hadHeartyPet = false;
         this.kneadPhase = 0;
         this.idleAct = { kind: 'knead', t0: t, dur: 3.8, side: 1 };
-        this.nextIdleAct = t + 5.6;
+        this.nextIdleAct = t + 9.5;
       } else if (
         this.yawnCountThisIdle < 2 &&
-        idleSec > yawnStartSec + this.yawnCountThisIdle * 4.4 &&
+        idleSec > yawnStartSec + this.yawnCountThisIdle * 6.5 &&
         idleSec < sleepAfterSec - 2.0
       ) {
         this.yawnCountThisIdle++;
-        this.idleAct = { kind: 'yawn', t0: t, dur: 2.5, side: Math.random() < 0.5 ? -1 : 1 };
-        this.nextIdleAct = t + 3.6;
+        this.idleAct = { kind: 'yawn', t0: t, dur: this.embedded ? 2.5 : 2.3, side: Math.random() < 0.5 ? -1 : 1 };
+        this.nextIdleAct = t + 6.5;
       } else if (!this.dozeDoneThisIdle && idleSec > dozeStartSec && idleSec < sleepAfterSec + 2.0) {
         this.dozeDoneThisIdle = true;
         this.dozeJoltFired = false;
-        this.idleAct = { kind: 'doze', t0: t, dur: 3.5, side: Math.random() < 0.5 ? -1 : 1 };
-        this.nextIdleAct = t + 4.8;
+        this.idleAct = { kind: 'doze', t0: t, dur: this.embedded ? 3.5 : 2.4, side: Math.random() < 0.5 ? -1 : 1 };
+        this.nextIdleAct = t + 7.5;
       } else if (
         t >= this.nextIdleAct &&
-        idleSec > 2.6 &&
-        (this.dozeDoneThisIdle ? idleSec < sleepAfterSec - 4.5 : idleSec < dozeStartSec - 2.0)
+        idleSec > 5.0 &&
+        (this.dozeDoneThisIdle ? idleSec < sleepAfterSec - 4.5 : idleSec < randomVignetteCutoff)
       ) {
         const pool: IdleAct3D['kind'][] =
-          idleSec > 7.5
+          idleSec > 12.0
             ? ['tilt', 'ear', 'slowBlink', 'look', 'tail', 'groom', 'groom', 'stretch', 'knead', 'yawn']
             : ['tilt', 'tilt', 'ear', 'slowBlink', 'look', 'tail'];
         const kind = pool[Math.floor(Math.random() * pool.length)];
@@ -8332,7 +8455,7 @@ export class KuroCatEngine3D {
         this.groomSparkleFired = false;
         this.kneadPhase = 0;
         this.idleAct = { kind, t0: t, dur: durMap[kind], side: Math.random() < 0.5 ? -1 : 1 };
-        this.nextIdleAct = t + durMap[kind] + 3.2 + Math.random() * 4.2;
+        this.nextIdleAct = t + durMap[kind] + 8.0 + Math.random() * 6.5;
       }
     }
     const act = this.idleAct;
@@ -8582,6 +8705,7 @@ export class KuroCatEngine3D {
       this.customModel.update({
         dt,
         elapsed: t,
+        idleSec,
         device,
         pawLeftTarget,
         pawRightTarget,
@@ -8631,6 +8755,7 @@ export class KuroCatEngine3D {
         groom: this.groomAmt,
         knead: this.kneadAmt,
       });
+      this.syncCustomModelHitRegions(t);
       if (this.santaHat3d) {
         const customHeadTopReady = Boolean(
           this.getActiveAccessoryFit()?.allowedSlots.includes('headTop'),
