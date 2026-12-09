@@ -39,6 +39,15 @@ on:
         description: 'Optional tag label for artifact naming (e.g. v5.1.7)'
         type: string
         default: ''
+      macos_runner:
+        description: 'GitHub-hosted macOS runner pool for Universal build'
+        type: choice
+        options:
+          - macos-latest
+          - macos-15
+          - macos-15-intel
+          - macos-26-intel
+        default: macos-latest
 
 permissions:
   contents: write
@@ -239,7 +248,7 @@ jobs:
 
   build-macos:
     if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.linux_only || inputs.windows_only || inputs.loongarch64_only || inputs.kylin_only)) }}
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

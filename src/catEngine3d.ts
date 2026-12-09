@@ -3899,6 +3899,186 @@ export class KuroCatEngine3D {
     if (!this.disposed && !this.isContextLost()) this.renderScene();
   }
 
+  /**
+   * Captures a high-resolution transparent PNG of the user's currently active 3D cat/character,
+   * all worn accessories, and active desk peripheral (keyboard / MacBook / gamepad) in a single
+   * synchronous render pass, then immediately restores live scene state with zero visible flicker.
+   */
+  public capturePoseDataUrl(
+    pose: 'exhausted' | 'sleep' | 'happy' | 'current' = 'exhausted',
+    targetW = 960,
+    targetH = 640,
+  ): string {
+    if (this.disposed || this.isContextLost()) return '';
+
+    const prevBg = this.scene.background;
+    const prevShadowVis = this.catShadow.visible;
+    const prevDpr = this.renderer.getPixelRatio();
+    const prevW = this.viewportSize.x || this.canvas.clientWidth || 420;
+    const prevH = this.viewportSize.y || this.canvas.clientHeight || 440;
+    const prevAspect = this.camera.aspect;
+    const prevView = this.camera.view ? { ...this.camera.view } : null;
+
+    const prevRootPos = this.catRoot.position.clone();
+    const prevRootRot = this.catRoot.rotation.clone();
+    const prevHeadRot = this.headMount.rotation.clone();
+    const prevBlushOp = this.blushMat.opacity;
+    const prevEyeStates = this.eyes.map((e) => ({
+      mesh: e.mesh.visible,
+      closed: e.closedArc.visible,
+      happy: e.happyArc.visible,
+      squint: e.squintSlit.visible,
+      blush: e.blush.visible,
+    }));
+    const prevEarRots = this.ears.map((e) => ({
+      x: e.group.rotation.x,
+      z: e.group.rotation.z,
+    }));
+
+    let dataUrl = '';
+    try {
+      this.scene.background = null;
+      this.renderer.setClearColor(0x000000, 0);
+      this.catShadow.visible = false;
+
+      // Apply expressive pose override for built-in / parametric cats without mutating simulation timers
+      if (!this.activeCustomAdapter && pose !== 'current') {
+        if (pose === 'exhausted' || pose === 'sleep') {
+          for (const e of this.eyes) {
+            e.mesh.visible = false;
+            e.closedArc.visible = true;
+            e.happyArc.visible = false;
+            e.squintSlit.visible = false;
+            e.blush.visible = true;
+          }
+          this.blushMat.opacity = Math.max(prevBlushOp, 0.24);
+          // Lean the cat softly onto the keyboard with droopy ears ("趴键盘累瘫")
+          this.catRoot.position.y = prevRootPos.y - 0.085;
+          this.catRoot.position.z = prevRootPos.z + 0.06;
+          this.catRoot.rotation.x = prevRootRot.x + 0.14;
+          this.headMount.rotation.x = prevHeadRot.x + 0.22;
+          for (let i = 0; i < this.ears.length; i++) {
+            const ear = this.ears[i];
+            ear.group.rotation.z = prevEarRots[i].z - ear.s * 0.22;
+            ear.group.rotation.x = prevEarRots[i].x - 0.1;
+          }
+        } else if (pose === 'happy') {
+          for (const e of this.eyes) {
+            e.mesh.visible = false;
+            e.closedArc.visible = false;
+            e.happyArc.visible = true;
+            e.squintSlit.visible = false;
+            e.blush.visible = true;
+          }
+          this.blushMat.opacity = Math.max(prevBlushOp, 0.52);
+        }
+      }
+
+      const renderW = Math.max(480, Math.min(1280, Math.round(targetW)));
+      const renderH = Math.max(360, Math.min(960, Math.round(targetH)));
+      const aspect = prevW / Math.max(1, prevH);
+      const fitH = Math.min(renderH, Math.round(renderW / Math.max(0.5, aspect)));
+      const fitW = Math.max(320, Math.round(fitH * aspect));
+
+      if (this.camera.view?.enabled) this.camera.clearViewOffset();
+      this.camera.aspect = fitW / Math.max(1, fitH);
+      this.camera.updateProjectionMatrix();
+      this.renderer.setPixelRatio(1);
+      this.renderer.setSize(fitW, fitH, false);
+      this.renderer.render(this.scene, this.camera);
+
+      // Copy & softly trim excessive transparent margins so cat sits centered and lush in report cards
+      const srcCanvas = this.renderer.domElement;
+      const scratch = document.createElement('canvas');
+      scratch.width = srcCanvas.width;
+      scratch.height = srcCanvas.height;
+      const sctx = scratch.getContext('2d');
+      if (sctx) {
+        sctx.drawImage(srcCanvas, 0, 0);
+        const imgData = sctx.getImageData(0, 0, scratch.width, scratch.height).data;
+        let minX = scratch.width;
+        let minY = scratch.height;
+        let maxX = 0;
+        let maxY = 0;
+        for (let y = 0; y < scratch.height; y += 2) {
+          const row = y * scratch.width * 4;
+          for (let x = 0; x < scratch.width; x += 2) {
+            if (imgData[row + x * 4 + 3] > 28) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        if (maxX > minX + 16 && maxY > minY + 16) {
+          const pad = 6;
+          const cx = Math.max(0, minX - pad);
+          const cy = Math.max(0, minY - pad);
+          const cw = Math.min(scratch.width - cx, maxX - minX + pad * 2);
+          const ch = Math.min(scratch.height - cy, maxY - minY + pad * 2);
+          const cropped = document.createElement('canvas');
+          cropped.width = cw;
+          cropped.height = ch;
+          const cctx = cropped.getContext('2d');
+          if (cctx) {
+            cctx.drawImage(scratch, cx, cy, cw, ch, 0, 0, cw, ch);
+            dataUrl = cropped.toDataURL('image/png');
+          }
+        }
+        if (!dataUrl) {
+          dataUrl = scratch.toDataURL('image/png');
+        }
+      } else {
+        dataUrl = srcCanvas.toDataURL('image/png');
+      }
+    } finally {
+      this.scene.background = prevBg;
+      this.catShadow.visible = prevShadowVis;
+      if (this.chromaKeyBg) {
+        this.renderer.setClearColor(new THREE.Color(this.chromaKeyBg), 1);
+      } else {
+        this.renderer.setClearColor(0x000000, 0);
+      }
+      this.catRoot.position.copy(prevRootPos);
+      this.catRoot.rotation.copy(prevRootRot);
+      this.headMount.rotation.copy(prevHeadRot);
+      this.blushMat.opacity = prevBlushOp;
+      for (let i = 0; i < this.eyes.length; i++) {
+        const st = prevEyeStates[i];
+        const e = this.eyes[i];
+        e.mesh.visible = st.mesh;
+        e.closedArc.visible = st.closed;
+        e.happyArc.visible = st.happy;
+        e.squintSlit.visible = st.squint;
+        e.blush.visible = st.blush;
+      }
+      for (let i = 0; i < this.ears.length; i++) {
+        this.ears[i].group.rotation.x = prevEarRots[i].x;
+        this.ears[i].group.rotation.z = prevEarRots[i].z;
+      }
+      this.renderer.setPixelRatio(prevDpr);
+      this.renderer.setSize(prevW, prevH, false);
+      this.camera.aspect = prevAspect;
+      if (prevView && prevView.enabled) {
+        this.camera.setViewOffset(
+          prevView.fullWidth,
+          prevView.fullHeight,
+          prevView.offsetX,
+          prevView.offsetY,
+          prevView.width,
+          prevView.height,
+        );
+      } else {
+        this.camera.clearViewOffset();
+        this.camera.updateProjectionMatrix();
+      }
+      this.renderer.render(this.scene, this.camera);
+    }
+
+    return dataUrl;
+  }
+
   public onDesktopStageCancelled(id: number): void {
     if (this.desktopStage?.owns(id)) this.cancelHandover();
   }
@@ -8583,6 +8763,7 @@ export class KuroCatEngine3D {
           this.desk.boardGroup.position.z !== 1.08
         ) {
           this.desk.boardGroup.position.set(0.24, 0.015, 1.08);
+          this.desk.setGamepadHome(this.homePos.x, this.homePos.z + 0.98);
         }
         this.desk.deskGroup.position.set(0, deskHopY - peek * 1.65, 0);
       }

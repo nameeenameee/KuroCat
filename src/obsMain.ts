@@ -201,25 +201,49 @@ function loadWardrobeAccModule(): Promise<typeof import('./wardrobeAccessories')
   return wardrobeAccModPromise;
 }
 
+function collectObsCustomSlotOwnerIds(state: WardrobeState = wardrobeState): string[] {
+  const out: string[] = [];
+  const cmeta = state.activeAccessories?.customSlotMeta;
+  if (cmeta) {
+    for (const m of Object.values(cmeta)) {
+      if (m?.sourceSkinId && !out.includes(m.sourceSkinId)) {
+        out.push(m.sourceSkinId);
+      }
+    }
+  }
+  return out;
+}
+
 function getEffectiveObsWardrobeLoadout(breedId: string): AccessoryLoadout {
   const base: AccessoryLoadout = {
     ...createEmptyLoadout(),
     ...(wardrobeState.activeAccessories || {}),
   };
   const assetOwnerId = wardrobeState.activeAssetSkinId || breedId;
-  const cachedAssets = assetOwnerId ? wardrobeAssetsCache.get(assetOwnerId) : undefined;
-  if (cachedAssets?.customSlotAccessories && base.customSlotMeta) {
+  if (base.customSlotMeta) {
     const activeSlots: Partial<Record<AccessoryTabSlot, CustomSlotAccessory | null>> = {};
     for (const slot of Object.keys(base.customSlotMeta) as AccessoryTabSlot[]) {
-      const entry = cachedAssets.customSlotAccessories[slot];
+      const meta = base.customSlotMeta[slot];
+      const slotOwnerId = meta?.sourceSkinId || assetOwnerId;
+      const entry =
+        (slotOwnerId ? wardrobeAssetsCache.get(slotOwnerId)?.customSlotAccessories?.[slot] : undefined) ??
+        (assetOwnerId && assetOwnerId !== slotOwnerId
+          ? wardrobeAssetsCache.get(assetOwnerId)?.customSlotAccessories?.[slot]
+          : undefined) ??
+        (breedId && breedId !== slotOwnerId && breedId !== assetOwnerId
+          ? wardrobeAssetsCache.get(breedId)?.customSlotAccessories?.[slot]
+          : undefined);
       if (entry?.dataUrl) activeSlots[slot] = entry;
     }
     if (Object.keys(activeSlots).length > 0) {
       base.customSlotAccessories = activeSlots;
     }
   }
-  if (cachedAssets?.customSticker?.dataUrl) {
-    base.customSticker = cachedAssets.customSticker;
+  const stickerAssets =
+    (assetOwnerId ? wardrobeAssetsCache.get(assetOwnerId) : undefined) ??
+    (breedId && breedId !== assetOwnerId ? wardrobeAssetsCache.get(breedId) : undefined);
+  if (stickerAssets?.customSticker?.dataUrl) {
+    base.customSticker = stickerAssets.customSticker;
   }
   if (base.communitySlotMeta) {
     const activeCommunity: Partial<Record<AccessorySlot, CommunitySlotAccessory | null>> = {};
@@ -359,7 +383,8 @@ function filterObsWardrobeLoadoutForBreed(
 
 function hasAnyActiveObsWardrobeAccessory(lo: AccessoryLoadout): boolean {
   const hasCustomSlot = Boolean(
-    lo.customSlotAccessories && Object.values(lo.customSlotAccessories).some((x) => Boolean(x?.dataUrl)),
+    (lo.customSlotAccessories && Object.values(lo.customSlotAccessories).some((x) => Boolean(x?.dataUrl))) ||
+      (lo.customSlotMeta && Object.keys(lo.customSlotMeta).length > 0),
   );
   const hasCommunitySlot = Boolean(
     (lo.communitySlotAccessories && Object.values(lo.communitySlotAccessories).some((x) => Boolean(x?.spec))) ||
@@ -459,6 +484,9 @@ function pruneUnusedObsWardrobeAssets(activeBreedId: string): void {
     const keep = new Set<string>();
     if (activeBreedId) keep.add(activeBreedId);
     if (wardrobeState.activeAssetSkinId) keep.add(wardrobeState.activeAssetSkinId);
+    for (const ownerId of collectObsCustomSlotOwnerIds()) {
+      keep.add(ownerId);
+    }
     for (const key of Array.from(wardrobeAssetsCache.keys())) {
       if (!keep.has(key)) {
         wardrobeAssetsCache.delete(key);
@@ -518,17 +546,24 @@ function ensureObsWardrobeAssetsLoaded(activeBreedId: string): void {
   pruneUnusedObsWardrobeAssets(activeBreedId);
   const ids = new Set<string>();
   const curSkin = (wardrobeState.importedSkins || []).find((s) => s.id === activeBreedId);
+  const curSkinHasCustomSlots = Boolean(
+    curSkin?.accessories?.customSlotMeta && Object.keys(curSkin.accessories.customSlotMeta).length > 0,
+  );
   if (
     curSkin?.hasCustomParts2D ||
     curSkin?.hasCustomParts3D ||
     curSkin?.hasSprite2D ||
     curSkin?.hasProcedural3D ||
-    curSkin?.hasGlb3D
+    curSkin?.hasGlb3D ||
+    curSkinHasCustomSlots
   ) {
-    ids.add(curSkin.id);
+    ids.add(curSkin!.id);
   }
   if (wardrobeState.activeAssetSkinId) {
     ids.add(wardrobeState.activeAssetSkinId);
+  }
+  for (const ownerId of collectObsCustomSlotOwnerIds()) {
+    ids.add(ownerId);
   }
 
   for (const id of ids) {
@@ -536,7 +571,11 @@ function ensureObsWardrobeAssetsLoaded(activeBreedId: string): void {
     wardrobeAssetsPending.add(id);
     void fetchObsWardrobeSkinAssets(id)
       .then((assets) => {
-        if (id !== getActiveObsBreedId() && id !== wardrobeState.activeAssetSkinId) return;
+        const stillNeeded =
+          id === getActiveObsBreedId() ||
+          id === wardrobeState.activeAssetSkinId ||
+          collectObsCustomSlotOwnerIds().includes(id);
+        if (!stillNeeded) return;
         wardrobeAssetsCache.set(id, assets || {});
         applyState();
       })
@@ -585,10 +624,20 @@ function applyIncomingWardrobeState(next: WardrobeState, triggerApply: boolean):
   for (const s of wardrobeState.importedSkins) {
     const prevTs = wardrobeSkinTimestamps.get(s.id);
     const cached = wardrobeAssetsCache.get(s.id);
+    const skinHasCustomSlots = Boolean(
+      s.accessories?.customSlotMeta && Object.keys(s.accessories.customSlotMeta).length > 0,
+    );
+    const cachedHasCustomSlots = Boolean(
+      cached?.customSlotAccessories &&
+        Object.values(cached.customSlotAccessories).some((x) => Boolean(x?.dataUrl)),
+    );
     const missingOpenAssets =
       (s.hasSprite2D && !cached?.sprite2d) ||
       (s.hasProcedural3D && !cached?.procedural3d) ||
-      (s.hasGlb3D && !cached?.glb3d);
+      (s.hasGlb3D && !cached?.glb3d) ||
+      (s.hasCustomParts2D && !cached?.customParts2D) ||
+      (s.hasCustomParts3D && !cached?.customParts3D) ||
+      (skinHasCustomSlots && !cachedHasCustomSlots);
     if ((prevTs !== undefined && prevTs !== s.importedAt) || (cached && missingOpenAssets)) {
       wardrobeAssetsCache.delete(s.id);
     }
@@ -971,8 +1020,7 @@ function computeObsTabletOn(activeCat: CatSkinConfig | undefined): boolean {
   return tabletActive;
 }
 
-function computeObsGamepadOn(activeCat: CatSkinConfig | undefined): boolean {
-  if (isNonCatBreedId(activeCat?.id)) return false;
+function computeObsGamepadOn(_activeCat: CatSkinConfig | undefined): boolean {
   const gm =
     overrideGamepad ||
     (currentSettings.gamepadMode === 'off' || currentSettings.gamepadMode === 'on'
@@ -1047,6 +1095,7 @@ function syncObs3D(
     const hasPlazaNeck = Boolean(
       effectiveAcc.neck ||
         effectiveAcc.customSlotAccessories?.neck?.dataUrl ||
+        effectiveAcc.customSlotMeta?.neck ||
         effectiveAcc.communitySlotAccessories?.neck?.spec ||
         effectiveAcc.communitySlotMeta?.neck,
     );
@@ -1205,6 +1254,7 @@ function applyState(): void {
   const hasPlazaNeck2d = Boolean(
     effectiveAcc2d.neck ||
       effectiveAcc2d.customSlotAccessories?.neck?.dataUrl ||
+      effectiveAcc2d.customSlotMeta?.neck ||
       effectiveAcc2d.communitySlotAccessories?.neck?.spec ||
       effectiveAcc2d.communitySlotMeta?.neck,
   );

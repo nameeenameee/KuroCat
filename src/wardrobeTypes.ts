@@ -95,9 +95,12 @@ export type ProceduralMount = 'body' | 'head' | 'leftArm' | 'rightArm' | 'tail' 
 export interface ProceduralPrimitive {
   mount: ProceduralMount;
   shape: ProceduralShape;
-  pos: [number, number, number];
+  pos?: [number, number, number];
   rot?: [number, number, number];
-  scale: [number, number, number];
+  scale?: [number, number, number];
+  from?: [number, number, number];
+  to?: [number, number, number];
+  radius?: number;
   color: string;
   emissive?: string;
   roughness?: number;
@@ -213,7 +216,12 @@ export interface AccessoryLoadout {
   customSticker?: CustomStickerConfig | null;
   transforms?: Partial<Record<AccessoryTabSlot, AccessoryTransform>>;
   customSlotAccessories?: Partial<Record<AccessoryTabSlot, CustomSlotAccessory | null>>;
-  customSlotMeta?: Partial<Record<AccessoryTabSlot, { id: string; slot: AccessoryTabSlot; name: string }>>;
+  customSlotMeta?: Partial<
+    Record<
+      AccessoryTabSlot,
+      { id: string; slot: AccessoryTabSlot; name: string; imageHash?: string; sourceSkinId?: string }
+    >
+  >;
   communitySlotAccessories?: Partial<Record<AccessorySlot, CommunitySlotAccessory | null>>;
   communitySlotMeta?: Partial<Record<AccessorySlot, CommunitySlotMeta>>;
 }
@@ -319,6 +327,7 @@ export interface WardrobeImportedAccessory {
   accent?: string | null;
   transform?: AccessoryTransform | null;
   hasCustomImage: boolean;
+  imageHash?: string | null;
   importedAt: number;
 }
 

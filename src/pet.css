@@ -1148,6 +1148,441 @@ html.win7-ulw-mode .santa-hat-bubble::after {
   color: #ffffff;
 }
 
+/* ---- Desktop 3D Cat Café Mode ---- */
+.cafe-hud-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 12;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.cafe-hud-canvas.hidden,
+.cafe-top-bar.hidden,
+.kc-cafe-popover.hidden {
+  display: none !important;
+}
+
+.cafe-top-bar {
+  position: absolute;
+  bottom: 8px;
+  top: auto;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  width: calc(100% - 12px);
+  max-width: 360px;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.kc-cafe-topbar-inner {
+  box-sizing: border-box;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 4px 7px;
+  border-radius: 999px;
+  background: rgba(28, 19, 13, 0.86);
+  border: 1px solid rgba(236, 186, 126, 0.34);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.38);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  white-space: nowrap;
+}
+
+.kc-cafe-pill-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 236, 208, 0.14);
+  background: rgba(255, 240, 220, 0.08);
+  color: #f7ebd9;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.kc-cafe-pill-btn:hover {
+  background: rgba(255, 240, 220, 0.18);
+  border-color: rgba(245, 184, 108, 0.45);
+}
+
+.kc-cafe-drag-btn {
+  cursor: grab;
+  padding: 3px 6px;
+  color: #d6bfa6;
+}
+
+.kc-cafe-drag-btn:active {
+  cursor: grabbing;
+}
+
+.kc-cafe-amb-btn.is-on {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.6);
+  color: #fde68a;
+}
+
+.kc-cafe-exit-btn {
+  padding: 3px 7px;
+  color: #fca5a5;
+}
+
+.kc-cafe-exit-btn:hover {
+  background: rgba(244, 63, 94, 0.22);
+  border-color: rgba(244, 63, 94, 0.55);
+}
+
+.kc-cafe-status-pill {
+  position: relative;
+  appearance: none;
+  overflow: hidden;
+  border: 1px solid rgba(245, 184, 108, 0.34);
+  background: rgba(255, 244, 230, 0.08);
+  color: #fff7eb;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  max-width: 175px;
+}
+
+.kc-cafe-status-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 0%;
+  background: linear-gradient(90deg, rgba(217, 122, 54, 0.48), rgba(245, 184, 108, 0.52));
+  transition: width 0.22s linear;
+  pointer-events: none;
+}
+
+.kc-cafe-status-txt {
+  position: relative;
+  z-index: 1;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kc-cafe-popover {
+  box-sizing: border-box;
+  pointer-events: auto;
+  width: min(306px, 100%);
+  padding: 8px 9px;
+  border-radius: 14px;
+  background: rgba(24, 16, 11, 0.95);
+  border: 1px solid rgba(236, 186, 126, 0.38);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.52);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: #fff5e6;
+  overflow: hidden;
+}
+
+.kc-cafe-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 800;
+  margin-bottom: 6px;
+  color: #f6dec0;
+}
+
+.kc-cafe-auto-chip {
+  appearance: none;
+  flex-shrink: 0;
+  border: 1px solid rgba(245, 184, 108, 0.35);
+  background: rgba(255, 244, 230, 0.08);
+  color: #f6dec0;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 9px;
+  cursor: pointer;
+}
+
+.kc-cafe-auto-chip.active {
+  background: #f59e0b;
+  border-color: #f59e0b;
+  color: #1b120b;
+}
+
+.kc-cafe-pop-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 5px;
+  overflow: hidden;
+}
+
+.kc-cafe-drink-item {
+  box-sizing: border-box;
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
+  border: 1px solid rgba(255, 236, 208, 0.12);
+  background: rgba(255, 240, 220, 0.06);
+  color: #f5e9da;
+  border-radius: 8px;
+  padding: 4px 6px;
+  font-size: 10.5px;
+  line-height: 1.25;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.kc-cafe-drink-item:hover {
+  border-color: rgba(245, 184, 108, 0.55);
+  background: rgba(255, 240, 220, 0.14);
+}
+
+.kc-cafe-drink-item.selected {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.22);
+}
+
+.kc-cd-em {
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.kc-cd-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kc-cd-art {
+  font-size: 10px;
+  line-height: 1;
+  flex-shrink: 0;
+  opacity: 0.92;
+}
+
+.kc-cd-cnt {
+  font-size: 10px;
+  font-weight: 700;
+  color: #fbbf24;
+  flex-shrink: 0;
+}
+
+.kc-cafe-latte-btn {
+  background: linear-gradient(135deg, #f59e0b, #ea580c);
+  border-color: rgba(254, 240, 138, 0.85);
+  color: #fffdf8;
+  box-shadow: 0 0 12px rgba(245, 158, 11, 0.55);
+  animation: kcLattePulse 1.4s ease-in-out infinite;
+}
+
+.kc-cafe-latte-btn.hidden {
+  display: none !important;
+}
+
+@keyframes kcLattePulse {
+  0%,
+  100% {
+    transform: scale(1);
+    filter: brightness(1);
+  }
+  50% {
+    transform: scale(1.05);
+    filter: brightness(1.12);
+  }
+}
+
+/* Zoomed-In Interactive Top-Down Latte Art Studio Overlay */
+.cafe-latte-studio {
+  position: absolute;
+  inset: 0;
+  z-index: 28;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  box-sizing: border-box;
+  pointer-events: auto;
+}
+
+.cafe-latte-studio.hidden {
+  display: none !important;
+}
+
+.kc-latte-studio-card {
+  box-sizing: border-box;
+  width: min(326px, 100%);
+  padding: 10px 12px 11px;
+  border-radius: 18px;
+  background: rgba(26, 17, 11, 0.95);
+  border: 1.5px solid rgba(245, 194, 122, 0.58);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  color: #fff6e8;
+}
+
+.kc-latte-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kc-latte-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: #fde6be;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kc-latte-close {
+  appearance: none;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 236, 208, 0.22);
+  background: rgba(255, 240, 220, 0.08);
+  color: #fca5a5;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.kc-latte-close:hover {
+  background: rgba(244, 63, 94, 0.24);
+}
+
+.kc-latte-cup-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 22px 6px 6px;
+}
+
+.kc-latte-cup-rim {
+  position: relative;
+  width: min(224px, 60vw);
+  height: min(224px, 60vw);
+  padding: 9px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 32% 28%, #fffdf8, #ece0cc 74%, #c9b59a);
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.5),
+    inset 0 2px 6px rgba(255, 255, 255, 0.9),
+    inset 0 -4px 8px rgba(120, 82, 48, 0.28);
+  z-index: 2;
+}
+
+.kc-latte-cup-handle {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 44px;
+  border-radius: 0 22px 22px 0;
+  border: 9px solid #efe4d2;
+  border-left: 0;
+  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.38);
+  z-index: 1;
+}
+
+.kc-latte-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  cursor: crosshair;
+  touch-action: none;
+  box-shadow: inset 0 4px 12px rgba(28, 14, 6, 0.55);
+}
+
+.kc-latte-hint {
+  font-size: 10.5px;
+  color: #e7cfa8;
+  text-align: center;
+  line-height: 1.3;
+}
+
+.kc-latte-tools {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.kc-latte-tool-btn,
+.kc-latte-done-btn {
+  appearance: none;
+  border-radius: 999px;
+  padding: 4px 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.kc-latte-tool-btn {
+  border: 1px solid rgba(255, 236, 208, 0.18);
+  background: rgba(255, 240, 220, 0.08);
+  color: #f6e7d4;
+}
+
+.kc-latte-tool-btn:hover {
+  background: rgba(255, 240, 220, 0.18);
+}
+
+.kc-latte-tool-btn.active {
+  background: rgba(245, 158, 11, 0.26);
+  border-color: #fbbf24;
+  color: #fef08a;
+}
+
+.kc-latte-done-btn {
+  border: 1px solid rgba(254, 240, 138, 0.85);
+  background: linear-gradient(135deg, #f59e0b, #ea580c);
+  color: #fffdf8;
+  padding: 4px 10px;
+}
+
+.kc-latte-done-btn:hover {
+  filter: brightness(1.08);
+}
+
 .kc-fish-test-wrap {
   position: relative;
   display: inline-flex;

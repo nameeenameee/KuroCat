@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod activity_stats;
 mod bubble_headroom;
 mod cats;
 mod companion_hooks;
@@ -21,6 +22,8 @@ mod mcp;
 mod obs;
 mod privacy;
 mod progress;
+mod skills;
+mod skills_image;
 mod tray;
 #[cfg(target_os = "macos")]
 mod trackpad;
@@ -3314,9 +3317,26 @@ async fn set_active_wardrobe_accessories(
                 })
                 .unwrap_or(false);
             if wardrobe::loadout_has_custom_slot_meta(&w.active_accessories) {
-                if asset_skin_id.is_some() {
-                    w.active_asset_skin_id = asset_skin_id;
-                }
+                let explicit_owner = asset_skin_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                w.active_asset_skin_id = explicit_owner
+                    .or_else(|| {
+                        wardrobe::resolve_custom_asset_owner(
+                            &w,
+                            &active_dim,
+                            &w.active_accessories,
+                        )
+                    })
+                    .or_else(|| {
+                        if owns_parts {
+                            Some(active_breed.clone())
+                        } else {
+                            w.active_asset_skin_id.clone()
+                        }
+                    });
             } else if owns_parts {
                 w.active_asset_skin_id = Some(active_breed.clone());
             } else {
@@ -3454,6 +3474,324 @@ fn open_plaza_url(url: String) -> Result<(), String> {
     }
     updater::open_url_in_browser(trimmed);
     Ok(())
+}
+
+// --- KuroCat Skills & Daily Activity Stats IPC ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatSnapshotReply {
+    data_url: String,
+    mode: String,
+    breed: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatSnapshotRequestEvent {
+    req_id: u64,
+    pose: String,
+    width: u32,
+    height: u32,
+}
+
+static SNAPSHOT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+static SNAPSHOT_WAITERS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<CatSnapshotReply>>>,
+> = std::sync::OnceLock::new();
+
+fn snapshot_waiters() -> &'static Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<CatSnapshotReply>>> {
+    SNAPSHOT_WAITERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[tauri::command]
+fn skills_list() -> Vec<skills::InstalledSkillMeta> {
+    skills::list_installed_skills()
+}
+
+#[tauri::command]
+async fn skills_install(app: AppHandle, code: String) -> Result<skills::SkillInstallResult, String> {
+    let res = tauri::async_runtime::spawn_blocking(move || skills::install_skill_by_code(&code))
+        .await
+        .map_err(|e| format!("技能安装任务异常: {e}"))??;
+    let _ = app.emit("kuro-skills-updated", &res.installed);
+    if res.updated && app.get_webview_window("skill-host").is_some() {
+        let _ = app.emit_to("skill-host", "kuro-skill-select", &res.skill.id);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn skills_set_enabled(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+) -> Result<Vec<skills::InstalledSkillMeta>, String> {
+    let list = skills::set_skill_enabled(&id, enabled)?;
+    let _ = app.emit("kuro-skills-updated", &list);
+    if app.get_webview_window("skill-host").is_some() {
+        let snap = activity_stats::get_day_snapshot(None);
+        let _ = app.emit_to("skill-host", "kuro-activity-tick", snap);
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+fn skills_uninstall(
+    app: AppHandle,
+    id: String,
+) -> Result<Vec<skills::InstalledSkillMeta>, String> {
+    let list = skills::uninstall_skill(&id)?;
+    if let Some(win) = app.get_webview_window("skill-host") {
+        let _ = win.close();
+    }
+    let _ = app.emit("kuro-skills-updated", &list);
+    Ok(list)
+}
+
+#[tauri::command]
+fn skills_load_package(id: String) -> Result<skills::SkillPackage, String> {
+    skills::load_skill_package(&id)
+}
+
+#[tauri::command]
+fn skills_storage_get(id: String, key: String) -> Result<serde_json::Value, String> {
+    skills::get_skill_storage(&id, &key)
+}
+
+#[tauri::command]
+fn skills_storage_set(id: String, key: String, value: serde_json::Value) -> Result<(), String> {
+    skills::set_skill_storage(&id, &key, value)
+}
+
+#[tauri::command]
+fn skills_open_plaza_url() {
+    updater::open_url_in_browser("https://kurocat.org/skills/");
+}
+
+#[tauri::command]
+fn skills_open_source_url(id: String) -> Result<(), String> {
+    let meta = skills::get_installed_skill(&id).ok_or_else(|| "技能未安装".to_string())?;
+    let url = meta.source_url.trim();
+    if !(url.starts_with("https://github.com/qianyiai/KuroCat-Skills")
+        || url.starts_with("https://cnb.cool/kurocat/"))
+    {
+        return Err("仅允许打开官方开源技能仓库源码链接".to_string());
+    }
+    updater::open_url_in_browser(url);
+    Ok(())
+}
+
+fn open_skill_host_window_inner(app: &AppHandle, skill_id: &str) -> Result<(), String> {
+    let clean_id = skills::sanitize_skill_id(skill_id);
+    let meta = skills::get_installed_skill(&clean_id).ok_or_else(|| "技能未安装".to_string())?;
+    let win_w = meta.window.width.clamp(380.0, 960.0);
+    let win_h = meta.window.height.clamp(480.0, 960.0);
+    let min_w = meta.window.min_width.clamp(360.0, win_w);
+    let min_h = meta.window.min_height.clamp(420.0, win_h);
+    let title = meta
+        .name
+        .get("zh-CN")
+        .or_else(|| meta.name.get("en-US"))
+        .cloned()
+        .unwrap_or_else(|| "KuroCat Skill".to_string());
+    let full_title = format!("KuroCat · {title}");
+
+    if let Some(existing) = app.get_webview_window("skill-host") {
+        let _ = existing.set_title(&full_title);
+        let _ = existing.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+            min_w, min_h,
+        ))));
+        let _ = existing.set_size(tauri::Size::Logical(tauri::LogicalSize::new(win_w, win_h)));
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        let _ = app.emit_to("skill-host", "kuro-skill-select", &clean_id);
+        return Ok(());
+    }
+
+    let url_path = format!("skill-host.html?skill={clean_id}");
+    let created = tauri::WebviewWindowBuilder::new(
+        app,
+        "skill-host",
+        tauri::WebviewUrl::App(url_path.into()),
+    )
+    .title(&full_title)
+    .inner_size(win_w, win_h)
+    .min_inner_size(min_w, min_h)
+    .resizable(meta.window.resizable)
+    .decorations(true)
+    .transparent(false)
+    .center()
+    .visible(true)
+    .additional_browser_args(WEBVIEW_BROWSER_ARGS)
+    .build()
+    .map_err(|e| format!("无法打开技能窗口: {e}"))?;
+
+    #[cfg(windows)]
+    win_apply_webview_low_memory(&created);
+    #[cfg(target_os = "macos")]
+    macos_window::apply_webview_low_memory(&created);
+    #[cfg(target_os = "linux")]
+    linux_webview::apply_low_memory(&created);
+
+    let _ = created.set_focus();
+    Ok(())
+}
+
+#[tauri::command]
+async fn skills_open_window(app: AppHandle, id: String) -> Result<(), String> {
+    close_context_menu_inner(&app);
+    let handle = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(open_skill_host_window_inner(&handle, &id));
+    })
+    .map_err(|e| format!("调度打开技能窗口失败: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "打开技能窗口超时".to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn activity_get_day(date: Option<String>) -> activity_stats::DailyActivitySnapshot {
+    activity_stats::get_day_snapshot(date.as_deref())
+}
+
+#[tauri::command]
+fn activity_get_history(limit: Option<usize>) -> Vec<activity_stats::DailyHistorySummary> {
+    activity_stats::get_recent_history(limit.unwrap_or(90))
+}
+
+#[tauri::command]
+fn activity_clock_out(app: AppHandle) -> Result<activity_stats::DailyActivitySnapshot, String> {
+    let snap = activity_stats::clock_out_today()?;
+    if app.get_webview_window("skill-host").is_some() {
+        let _ = app.emit_to("skill-host", "kuro-activity-tick", &snap);
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
+fn activity_clear_clock_out(app: AppHandle) -> Result<activity_stats::DailyActivitySnapshot, String> {
+    let snap = activity_stats::clear_clock_out_today()?;
+    if app.get_webview_window("skill-host").is_some() {
+        let _ = app.emit_to("skill-host", "kuro-activity-tick", &snap);
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
+fn activity_get_workday_config() -> activity_stats::WorkdayConfig {
+    activity_stats::get_workday_config()
+}
+
+#[tauri::command]
+fn activity_set_workday_config(
+    config: activity_stats::WorkdayConfig,
+) -> Result<activity_stats::WorkdayConfig, String> {
+    activity_stats::set_workday_config(config)
+}
+
+#[tauri::command]
+async fn skill_save_png(data_url: String, filename: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        skills_image::save_png_data_url(&data_url, &filename)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn skill_copy_png(data_url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || skills_image::copy_png_data_url(&data_url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn skill_request_cat_snapshot(
+    app: AppHandle,
+    pose: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<CatSnapshotReply, String> {
+    let req_id = SNAPSHOT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = std::sync::mpsc::channel::<CatSnapshotReply>();
+    {
+        let mut map = snapshot_waiters()
+            .lock()
+            .map_err(|_| "Snapshot lock poisoned".to_string())?;
+        map.insert(req_id, tx);
+    }
+    let req_ev = CatSnapshotRequestEvent {
+        req_id,
+        pose: pose.unwrap_or_else(|| "exhausted".to_string()),
+        width: width.unwrap_or(960).clamp(320, 1440),
+        height: height.unwrap_or(640).clamp(240, 1080),
+    };
+    if let Err(e) = app.emit_to("main", "kuro-capture-cat-snapshot", req_ev) {
+        if let Ok(mut map) = snapshot_waiters().lock() {
+            map.remove(&req_id);
+        }
+        return Err(format!("无法向主宠物窗口请求抓拍: {e}"));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = rx.recv_timeout(Duration::from_secs(4));
+        if let Ok(mut map) = snapshot_waiters().lock() {
+            map.remove(&req_id);
+        }
+        res.map_err(|_| "抓拍猫咪图像超时".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn skill_deliver_cat_snapshot(
+    req_id: u64,
+    data_url: String,
+    mode: String,
+    breed: String,
+) {
+    if let Ok(mut map) = snapshot_waiters().lock() {
+        if let Some(tx) = map.remove(&req_id) {
+            let _ = tx.send(CatSnapshotReply {
+                data_url,
+                mode,
+                breed,
+            });
+        }
+    }
+}
+
+fn start_skills_workday_watcher(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(20));
+        activity_stats::flush_if_dirty(false);
+        if let Some(due) = activity_stats::check_workday_reminder_due() {
+            if let Some(skill) = skills::has_enabled_reminder_skill() {
+                if due.auto_open {
+                    let h = app.clone();
+                    let sid = skill.id.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        let _ = open_skill_host_window_inner(&h, &sid);
+                    });
+                }
+                let payload = serde_json::json!({
+                    "skillId": skill.id,
+                    "clockOutTime": due.clock_out_time,
+                    "autoOpen": due.auto_open,
+                    "totalKeys": due.total_keys,
+                    "totalClicks": due.total_clicks,
+                });
+                let _ = app.emit_to("main", "kuro-skill-workday-reminder", payload);
+            }
+        }
+    });
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -5456,6 +5794,7 @@ fn is_allowed_release_url(url: &str) -> bool {
     }
     u.starts_with("https://github.com/qianyiai/KuroCat/")
         || u.starts_with("https://kurocat.org/")
+        || u.starts_with("https://cnb.cool/kurocat/KuroCat/")
         || u.starts_with("https://qianyi.one/kurocat/")
 }
 
@@ -5540,6 +5879,25 @@ async fn restart_as_admin(app: AppHandle) {
         let _ = app;
     })
     .await;
+}
+
+/// One-click Wayland input authorization: adds the user to the `input` group and grants an ACL
+/// on the live `/dev/input/event*` nodes via a polkit (`pkexec`) dialog, so the hook loop
+/// hot-switches to system-wide `evdev` capture within seconds (#178).
+#[tauri::command]
+async fn linux_grant_input_access() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "linux")]
+        {
+            input_hook::linux_hook::grant_input_access()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("unsupported platform".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("input grant task failed: {e}"))?
 }
 
 /// Detects OS off-screen sentinel coordinates such as Windows minimized (`-32000, -32000`)
@@ -5706,6 +6064,7 @@ fn get_pause_hotkey_status() -> String {
 
 #[tauri::command]
 async fn quit_app(app: AppHandle) {
+    activity_stats::flush_if_dirty(true);
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         shutdown_pet_windows();
@@ -10564,6 +10923,8 @@ pub fn run() {
 
     let is_first_run = !config::config_path().exists();
     updater::init_first_run_flag(is_first_run);
+    activity_stats::init_from_disk();
+    skills::sync_activity_tracking_flag();
     let mut initial_settings = load_settings();
     let mut initial_wardrobe = wardrobe::load_wardrobe_state();
     let dropin_updated_settings =
@@ -11008,6 +11369,7 @@ pub fn run() {
             #[cfg(windows)]
             win_start_single_instance_wake_listener(handle.clone());
             updater::start_background_update_checker(handle.clone());
+            start_skills_workday_watcher(handle.clone());
             std::thread::spawn(|| {
                 companion_hooks::repair_legacy_companion_hooks_on_startup();
             });
@@ -11136,6 +11498,7 @@ pub fn run() {
             get_admin_status,
             diagnose_macos_input,
             restart_as_admin,
+            linux_grant_input_access,
             get_mcp_config,
             get_agent_hooks_config,
             get_obs_url,
@@ -11162,6 +11525,26 @@ pub fn run() {
             save_wardrobe_thumb,
             delete_wardrobe_thumb_prefix,
             open_plaza_url,
+            skills_list,
+            skills_install,
+            skills_set_enabled,
+            skills_uninstall,
+            skills_load_package,
+            skills_storage_get,
+            skills_storage_set,
+            skills_open_plaza_url,
+            skills_open_source_url,
+            skills_open_window,
+            activity_get_day,
+            activity_get_history,
+            activity_clock_out,
+            activity_clear_clock_out,
+            activity_get_workday_config,
+            activity_set_workday_config,
+            skill_save_png,
+            skill_copy_png,
+            skill_request_cat_snapshot,
+            skill_deliver_cat_snapshot,
             get_pet_runtime_status,
             set_pet_visible_from_menu,
             toggle_pause_guard_from_menu,
@@ -11216,6 +11599,12 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             app.run(|_app_handle, _event| {
+                if matches!(
+                    _event,
+                    tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+                ) {
+                    activity_stats::flush_if_dirty(true);
+                }
                 #[cfg(target_os = "macos")]
                 if let tauri::RunEvent::Reopen { .. } = _event {
                     wake_and_recover_pet_window(_app_handle);

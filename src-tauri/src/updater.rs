@@ -5,10 +5,18 @@ use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
 const OFFICIAL_API_LATEST: &str = "https://kurocat.org/releases/latest.json";
+const CNB_API_LATEST: &str = "https://cnb.cool/kurocat/KuroCat/-/git/raw/main/latest.json";
 const QIANYI_API_LATEST: &str = "https://qianyi.one/kurocat/releases/latest.json";
 const REPO_API_LATEST: &str = "https://api.github.com/repos/qianyiai/KuroCat/releases/latest";
 const REPO_RELEASES_PAGE: &str = "https://github.com/qianyiai/KuroCat/releases/latest";
+const OFFICIAL_RELEASES_BASE: &str = "https://kurocat.org/releases";
+const CNB_RELEASES_BASE: &str = "https://cnb.cool/kurocat/KuroCat/-/releases/download";
+const GH_RELEASES_BASE: &str = "https://github.com/qianyiai/KuroCat/releases/download";
 const FIRST_RUN_MARKER_FILE: &str = ".first-run-pending";
+
+const DOWNLOAD_MIN_SPEED_BYTES_PER_SEC: u64 = 30 * 1024;
+const DOWNLOAD_SPEED_WINDOW_SECS: u64 = 5;
+const DOWNLOAD_MAX_TOTAL_SECS: u64 = 180;
 
 const BG_UPDATE_INITIAL_DELAY_SECS: u64 = 8;
 const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
@@ -86,6 +94,8 @@ pub struct UpdateInfo {
     pub changelog_url: String,
     pub asset_name: Option<String>,
     pub download_url: Option<String>,
+    #[serde(default)]
+    pub download_urls: Vec<String>,
     pub asset_sha256: Option<String>,
     pub asset_size: Option<u64>,
     pub install_kind: String,
@@ -119,6 +129,8 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    mirror_urls: Vec<String>,
     size: Option<u64>,
     digest: Option<String>,
 }
@@ -698,6 +710,113 @@ fn resolve_changelog_url(rel: &GhRelease, latest_clean: &str) -> String {
     }
 }
 
+fn normalize_release_tag(raw: &str) -> String {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    if clean.is_empty() {
+        String::new()
+    } else {
+        format!("v{}", clean)
+    }
+}
+
+fn is_valid_https_download_url(url: &str) -> bool {
+    let u = url.trim();
+    u.starts_with("https://") && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn is_win7_portable_asset(install_kind: &str, asset_name: &str) -> bool {
+    let lower = asset_name.to_ascii_lowercase();
+    install_kind == "windows-win7"
+        || install_kind == "windows-win7-x86"
+        || (lower.contains("win7") && lower.ends_with(".zip"))
+}
+
+fn push_unique_https_url(out: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if !is_valid_https_download_url(trimmed) {
+        return;
+    }
+    if !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn build_download_candidates(
+    tag_name: &str,
+    asset: &GhAsset,
+    install_kind: &str,
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    push_unique_https_url(&mut urls, &asset.browser_download_url);
+    for mirror in &asset.mirror_urls {
+        push_unique_https_url(&mut urls, mirror);
+    }
+
+    let tag = normalize_release_tag(tag_name);
+    let asset_name = asset.name.trim();
+    if !tag.is_empty() && !asset_name.is_empty() {
+        if !is_win7_portable_asset(install_kind, asset_name) {
+            push_unique_https_url(
+                &mut urls,
+                &format!("{}/{}/{}", CNB_RELEASES_BASE, tag, asset_name),
+            );
+        }
+        push_unique_https_url(
+            &mut urls,
+            &format!("{}/{}/{}", OFFICIAL_RELEASES_BASE, tag, asset_name),
+        );
+        push_unique_https_url(
+            &mut urls,
+            &format!("{}/{}/{}", GH_RELEASES_BASE, tag, asset_name),
+        );
+    }
+    urls
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn collect_install_download_candidates(info: &UpdateInfo) -> Vec<String> {
+    let mut urls = Vec::new();
+    for u in &info.download_urls {
+        push_unique_https_url(&mut urls, u);
+    }
+    if let Some(primary) = info.download_url.as_deref() {
+        push_unique_https_url(&mut urls, primary);
+    }
+    let tag = normalize_release_tag(&info.latest_version);
+    if let Some(name) = info.asset_name.as_deref().map(str::trim) {
+        if !tag.is_empty() && !name.is_empty() {
+            if !is_win7_portable_asset(&info.install_kind, name) {
+                push_unique_https_url(
+                    &mut urls,
+                    &format!("{}/{}/{}", CNB_RELEASES_BASE, tag, name),
+                );
+            }
+            push_unique_https_url(
+                &mut urls,
+                &format!("{}/{}/{}", OFFICIAL_RELEASES_BASE, tag, name),
+            );
+            push_unique_https_url(
+                &mut urls,
+                &format!("{}/{}/{}", GH_RELEASES_BASE, tag, name),
+            );
+        }
+    }
+    urls
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn describe_mirror_label(url: &str) -> &'static str {
+    if url.starts_with("https://cnb.cool/") {
+        "国内加速镜像 (CNB)"
+    } else if url.starts_with("https://kurocat.org/") || url.starts_with("https://qianyi.one/") {
+        "官方主线路"
+    } else if url.starts_with("https://github.com/") {
+        "GitHub 备用源"
+    } else {
+        "备用加速镜像"
+    }
+}
+
 fn build_update_info_from_release(
     rel: &GhRelease,
     current_version: &str,
@@ -710,6 +829,13 @@ fn build_update_info_from_release(
         .to_string();
     let has_update = is_newer_version(&latest_clean, current_version);
     let asset = select_asset(&rel.assets, install_kind);
+    let download_urls = asset
+        .map(|a| build_download_candidates(&rel.tag_name, a, install_kind))
+        .unwrap_or_default();
+    let download_url = download_urls
+        .first()
+        .cloned()
+        .or_else(|| asset.map(|a| a.browser_download_url.clone()));
     let changelog_url = resolve_changelog_url(rel, &latest_clean);
     let release_notes = extract_release_notes(rel.body.as_deref().unwrap_or(""), &rel.highlights);
     let notes_summary = build_notes_summary(&release_notes);
@@ -724,7 +850,8 @@ fn build_update_info_from_release(
             .unwrap_or_else(|| REPO_RELEASES_PAGE.to_string()),
         changelog_url,
         asset_name: asset.map(|a| a.name.clone()),
-        download_url: asset.map(|a| a.browser_download_url.clone()),
+        download_url,
+        download_urls,
         asset_sha256: asset.and_then(|a| extract_sha256(&a.digest)),
         asset_size: asset.and_then(|a| a.size),
         install_kind: install_kind.to_string(),
@@ -772,7 +899,6 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
 }
 
 /// Compact pure-Rust FIPS 180-4 SHA-256 hasher (zero external crate overhead, zero PowerShell).
-#[cfg(any(windows, test))]
 struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
@@ -780,7 +906,6 @@ struct Sha256 {
     total_bytes: u64,
 }
 
-#[cfg(any(windows, test))]
 impl Sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -906,6 +1031,12 @@ impl Sha256 {
     }
 }
 
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish_hex()
+}
+
 #[cfg(windows)]
 mod winhttp_client {
     use super::parse_http_url;
@@ -913,13 +1044,33 @@ mod winhttp_client {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpGetIEProxyConfigForCurrentUser, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_FLAG_SECURE,
         WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
         WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct Timeouts {
+        pub resolve_ms: i32,
+        pub connect_ms: i32,
+        pub send_ms: i32,
+        pub receive_ms: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ProxyMode {
+        System,
+        Direct,
+    }
 
     struct Handle(*mut c_void);
 
@@ -937,49 +1088,96 @@ mod winhttp_client {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Performs a native WinHTTP GET request (no PowerShell / curl child process),
-    /// streaming response chunks into `on_chunk`. Supports Win7 SP1 through Win11
-    /// and honors system / PAC proxies automatically.
-    pub fn get_stream(
+    fn has_configured_system_proxy() -> bool {
+        let mut cfg: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = unsafe { std::mem::zeroed() };
+        if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut cfg) } == 0 {
+            return false;
+        }
+        let has_proxy = !cfg.lpszProxy.is_null() || !cfg.lpszAutoConfigUrl.is_null();
+        unsafe {
+            if !cfg.lpszAutoConfigUrl.is_null() {
+                let _ = GlobalFree(cfg.lpszAutoConfigUrl as *mut c_void);
+            }
+            if !cfg.lpszProxy.is_null() {
+                let _ = GlobalFree(cfg.lpszProxy as *mut c_void);
+            }
+            if !cfg.lpszProxyBypass.is_null() {
+                let _ = GlobalFree(cfg.lpszProxyBypass as *mut c_void);
+            }
+        }
+        has_proxy
+    }
+
+    fn is_proxy_subsystem_error(code: u32) -> bool {
+        matches!(code, 12015 | 12166 | 12167 | 12178 | 12180)
+    }
+
+    fn open_session(ua_w: &[u16], proxy_mode: ProxyMode) -> *mut c_void {
+        unsafe {
+            match proxy_mode {
+                ProxyMode::Direct => {
+                    WinHttpOpen(ua_w.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0)
+                }
+                ProxyMode::System => {
+                    // Win8.1/10/11: AUTOMATIC_PROXY reads user IE/system proxy & PAC automatically.
+                    // Win7 SP1 fallback: DEFAULT_PROXY.
+                    let h = WinHttpOpen(
+                        ua_w.as_ptr(),
+                        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                        null(),
+                        null(),
+                        0,
+                    );
+                    if !h.is_null() {
+                        h
+                    } else {
+                        WinHttpOpen(
+                            ua_w.as_ptr(),
+                            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                            null(),
+                            null(),
+                            0,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    enum AttemptError {
+        PreResponse { code: u32, message: String },
+        Fatal(String),
+    }
+
+    fn get_stream_once(
         url: &str,
         user_agent: &str,
         extra_headers: Option<&str>,
-        receive_timeout_ms: i32,
-        mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let (is_https, host, port, path) = parse_http_url(url)?;
+        timeouts: Timeouts,
+        proxy_mode: ProxyMode,
+        on_chunk: &mut impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), AttemptError> {
+        let (is_https, host, port, path) = parse_http_url(url).map_err(AttemptError::Fatal)?;
         let ua_w = to_wide(user_agent);
 
-        // Win8.1/10/11: AUTOMATIC_PROXY reads user IE/system proxy & PAC automatically.
-        // Win7 SP1 fallback: DEFAULT_PROXY.
-        let session_raw = unsafe {
-            let h = WinHttpOpen(
-                ua_w.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                null(),
-                null(),
-                0,
-            );
-            if !h.is_null() {
-                h
-            } else {
-                WinHttpOpen(
-                    ua_w.as_ptr(),
-                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                    null(),
-                    null(),
-                    0,
-                )
-            }
-        };
+        let session_raw = open_session(&ua_w, proxy_mode);
         if session_raw.is_null() {
             let err = unsafe { GetLastError() };
-            return Err(format!("初始化 WinHTTP 会话失败 (错误码 {})", err));
+            return Err(AttemptError::PreResponse {
+                code: err,
+                message: format!("初始化 WinHTTP 会话失败 (错误码 {})", err),
+            });
         }
         let session = Handle(session_raw);
 
         unsafe {
-            let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, receive_timeout_ms);
+            let _ = WinHttpSetTimeouts(
+                session.0,
+                timeouts.resolve_ms,
+                timeouts.connect_ms,
+                timeouts.send_ms,
+                timeouts.receive_ms,
+            );
             let mut protocols =
                 WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
             if WinHttpSetOption(
@@ -1003,7 +1201,10 @@ mod winhttp_client {
         let connect_raw = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
         if connect_raw.is_null() {
             let err = unsafe { GetLastError() };
-            return Err(format!("连接更新服务器失败 (错误码 {})", err));
+            return Err(AttemptError::PreResponse {
+                code: err,
+                message: format!("连接 {} 失败 (错误码 {})", host, err),
+            });
         }
         let connect = Handle(connect_raw);
 
@@ -1023,7 +1224,10 @@ mod winhttp_client {
         };
         if req_raw.is_null() {
             let err = unsafe { GetLastError() };
-            return Err(format!("创建更新请求失败 (错误码 {})", err));
+            return Err(AttemptError::PreResponse {
+                code: err,
+                message: format!("创建更新请求失败 (错误码 {})", err),
+            });
         }
         let request = Handle(req_raw);
 
@@ -1038,13 +1242,19 @@ mod winhttp_client {
         };
         if sent == 0 {
             let err = unsafe { GetLastError() };
-            return Err(format!("连接 GitHub 检查更新失败，请检查网络或代理 (错误码 {})", err));
+            return Err(AttemptError::PreResponse {
+                code: err,
+                message: format!("连接 {} 超时或失败 (错误码 {})", host, err),
+            });
         }
 
         let received = unsafe { WinHttpReceiveResponse(request.0, null_mut()) };
         if received == 0 {
             let err = unsafe { GetLastError() };
-            return Err(format!("等待 GitHub 响应失败，请检查网络或代理 (错误码 {})", err));
+            return Err(AttemptError::PreResponse {
+                code: err,
+                message: format!("等待 {} 响应失败 (错误码 {})", host, err),
+            });
         }
 
         let mut status_code: u32 = 0;
@@ -1061,10 +1271,16 @@ mod winhttp_client {
         };
         if got_status == 0 {
             let err = unsafe { GetLastError() };
-            return Err(format!("读取 HTTP 状态码失败 (错误码 {})", err));
+            return Err(AttemptError::Fatal(format!(
+                "读取 {} HTTP 状态码失败 (错误码 {})",
+                host, err
+            )));
         }
         if !(200..=299).contains(&status_code) {
-            return Err(format!("服务器返回 HTTP {}", status_code));
+            return Err(AttemptError::Fatal(format!(
+                "{} 返回 HTTP {}",
+                host, status_code
+            )));
         }
 
         let mut buf = vec![0u8; 32 * 1024];
@@ -1072,7 +1288,10 @@ mod winhttp_client {
             let mut available: u32 = 0;
             if unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } == 0 {
                 let err = unsafe { GetLastError() };
-                return Err(format!("读取网络数据流失败 (错误码 {})", err));
+                return Err(AttemptError::Fatal(format!(
+                    "读取网络数据流失败 (错误码 {})",
+                    err
+                )));
             }
             if available == 0 {
                 break;
@@ -1091,25 +1310,208 @@ mod winhttp_client {
                 } == 0
                 {
                     let err = unsafe { GetLastError() };
-                    return Err(format!("读取响应内容失败 (错误码 {})", err));
+                    return Err(AttemptError::Fatal(format!(
+                        "读取响应内容失败 (错误码 {})",
+                        err
+                    )));
                 }
                 if bytes_read == 0 {
                     break;
                 }
-                on_chunk(&buf[..bytes_read as usize])?;
+                on_chunk(&buf[..bytes_read as usize]).map_err(AttemptError::Fatal)?;
                 remaining = remaining.saturating_sub(bytes_read as usize);
             }
         }
 
         Ok(())
     }
+
+    /// Performs a native WinHTTP GET request (no PowerShell / curl child process),
+    /// streaming response chunks into `on_chunk`. Supports Win7 SP1 through Win11,
+    /// honors system / PAC proxies automatically, and self-heals stale/dead local
+    /// proxies by retrying direct (`NO_PROXY`) before failing over.
+    pub fn get_stream(
+        url: &str,
+        user_agent: &str,
+        extra_headers: Option<&str>,
+        timeouts: Timeouts,
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match get_stream_once(url, user_agent, extra_headers, timeouts, ProxyMode::System, &mut on_chunk) {
+            Ok(()) => Ok(()),
+            Err(AttemptError::Fatal(msg)) => Err(msg),
+            Err(AttemptError::PreResponse { code, message }) => {
+                if has_configured_system_proxy() || is_proxy_subsystem_error(code) {
+                    let direct_timeouts = Timeouts {
+                        resolve_ms: timeouts.resolve_ms.min(2_500),
+                        connect_ms: timeouts.connect_ms.min(2_500),
+                        send_ms: timeouts.send_ms.min(5_000),
+                        receive_ms: timeouts.receive_ms,
+                    };
+                    match get_stream_once(
+                        url,
+                        user_agent,
+                        extra_headers,
+                        direct_timeouts,
+                        ProxyMode::Direct,
+                        &mut on_chunk,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(AttemptError::PreResponse { message: m2, .. }) => Err(m2),
+                        Err(AttemptError::Fatal(m2)) => Err(m2),
+                    }
+                } else {
+                    Err(message)
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    fn post_json_once(
+        url: &str,
+        user_agent: &str,
+        json_body: &[u8],
+        timeouts: Timeouts,
+        proxy_mode: ProxyMode,
+    ) -> Result<(), AttemptError> {
+        let (is_https, host, port, path) = parse_http_url(url).map_err(AttemptError::Fatal)?;
+        let ua_w = to_wide(user_agent);
+        let session_raw = open_session(&ua_w, proxy_mode);
+        if session_raw.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(AttemptError::PreResponse {
+                code: err,
+                message: format!("WinHTTP session error {}", err),
+            });
+        }
+        let session = Handle(session_raw);
+        unsafe {
+            let _ = WinHttpSetTimeouts(
+                session.0,
+                timeouts.resolve_ms,
+                timeouts.connect_ms,
+                timeouts.send_ms,
+                timeouts.receive_ms,
+            );
+            let mut protocols =
+                WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+            if WinHttpSetOption(
+                session.0,
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                &protocols as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            ) == 0
+            {
+                protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+                let _ = WinHttpSetOption(
+                    session.0,
+                    WINHTTP_OPTION_SECURE_PROTOCOLS,
+                    &protocols as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+        let host_w = to_wide(&host);
+        let connect_raw = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
+        if connect_raw.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(AttemptError::PreResponse {
+                code: err,
+                message: format!("WinHTTP connect error {}", err),
+            });
+        }
+        let connect = Handle(connect_raw);
+        let verb_w = to_wide("POST");
+        let path_w = to_wide(&path);
+        let flags = if is_https { WINHTTP_FLAG_SECURE } else { 0 };
+        let req_raw = unsafe {
+            WinHttpOpenRequest(
+                connect.0,
+                verb_w.as_ptr(),
+                path_w.as_ptr(),
+                null(),
+                null(),
+                null(),
+                flags,
+            )
+        };
+        if req_raw.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(AttemptError::PreResponse {
+                code: err,
+                message: format!("WinHTTP request error {}", err),
+            });
+        }
+        let request = Handle(req_raw);
+        let headers_w = to_wide("Content-Type: application/json\r\nAccept: application/json\r\n");
+        let body_len = json_body.len() as u32;
+        let sent = unsafe {
+            WinHttpSendRequest(
+                request.0,
+                headers_w.as_ptr(),
+                (headers_w.len().saturating_sub(1)) as u32,
+                json_body.as_ptr() as *const c_void,
+                body_len,
+                body_len,
+                0,
+            )
+        };
+        if sent == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(AttemptError::PreResponse {
+                code: err,
+                message: format!("WinHTTP send error {}", err),
+            });
+        }
+        if unsafe { WinHttpReceiveResponse(request.0, null_mut()) } == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(AttemptError::PreResponse {
+                code: err,
+                message: format!("WinHTTP recv error {}", err),
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn post_json(url: &str, user_agent: &str, json_body: &[u8], timeouts: Timeouts) {
+        if let Err(AttemptError::PreResponse { code, .. }) =
+            post_json_once(url, user_agent, json_body, timeouts, ProxyMode::System)
+        {
+            if has_configured_system_proxy() || is_proxy_subsystem_error(code) {
+                let _ = post_json_once(url, user_agent, json_body, timeouts, ProxyMode::Direct);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn get_stream_with_mode(
+        url: &str,
+        user_agent: &str,
+        extra_headers: Option<&str>,
+        timeouts: Timeouts,
+        proxy_mode: ProxyMode,
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match get_stream_once(url, user_agent, extra_headers, timeouts, proxy_mode, &mut on_chunk) {
+            Ok(()) => Ok(()),
+            Err(AttemptError::PreResponse { message, .. }) | Err(AttemptError::Fatal(message)) => {
+                Err(message)
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
-fn fetch_json_from_url(url: &str, accept: Option<&str>, timeout_ms: i32) -> Result<String, String> {
+fn fetch_json_from_url(
+    url: &str,
+    accept: Option<&str>,
+    timeouts: winhttp_client::Timeouts,
+) -> Result<String, String> {
     let ua = user_agent_value();
     let mut body = Vec::with_capacity(8192);
-    winhttp_client::get_stream(url, &ua, accept, timeout_ms, |chunk| {
+    winhttp_client::get_stream(url, &ua, accept, timeouts, |chunk| {
         if body.len() + chunk.len() > 2 * 1024 * 1024 {
             return Err("更新接口响应过大".to_string());
         }
@@ -1125,31 +1527,154 @@ fn fetch_json_from_url(url: &str, accept: Option<&str>, timeout_ms: i32) -> Resu
 }
 
 #[cfg(windows)]
-fn fetch_latest_release_json() -> Result<String, String> {
-    // Primary: official kurocat.org CDN mirror (zero GitHub API rate limit, fresh no-cache check)
+pub(crate) fn fetch_text_from_url(
+    url: &str,
+    connect_timeout_ms: u32,
+    receive_timeout_ms: u32,
+) -> Result<String, String> {
+    let ua = user_agent_value();
+    let mut body = Vec::with_capacity(8192);
+    winhttp_client::get_stream(
+        url,
+        &ua,
+        Some("Accept: application/json, text/plain, */*\r\nCache-Control: no-cache\r\n"),
+        winhttp_client::Timeouts {
+            resolve_ms: connect_timeout_ms as i32,
+            connect_ms: connect_timeout_ms as i32,
+            send_ms: 5_000,
+            receive_ms: receive_timeout_ms as i32,
+        },
+        |chunk| {
+            if body.len() + chunk.len() > 2 * 1024 * 1024 {
+                return Err("下载内容超过 2 MB 安全上限".to_string());
+            }
+            body.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    String::from_utf8(body).map_err(|_| "下载内容不是有效的 UTF-8 文本".to_string())
+}
+
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn post_json_fire_and_forget(url: &str, json_body: &str) {
+    let ua = user_agent_value();
+    winhttp_client::post_json(
+        url,
+        &ua,
+        json_body.as_bytes(),
+        winhttp_client::Timeouts {
+            resolve_ms: 2_500,
+            connect_ms: 2_500,
+            send_ms: 2_500,
+            receive_ms: 2_500,
+        },
+    );
+}
+
+#[cfg(windows)]
+fn fetch_latest_release_json(background: bool) -> Result<String, String> {
+    // 1. Official kurocat.org (Cloudflare free + exact DAU + ?first=1 tracking)
+    // 2. CNB China mainland mirror (Tencent Cloud direct, zero-auth raw latest.json)
+    // 3. Legacy qianyi.one mirror
+    // 4. GitHub Releases API fallback
     let is_first = has_pending_first_run();
-    let hdrs = if is_first {
+    let mirror_hdrs = if is_first {
         Some("Accept: application/json\r\nCache-Control: no-cache\r\nX-KuroCat-First-Run: 1\r\n")
     } else {
         Some("Accept: application/json\r\nCache-Control: no-cache\r\n")
     };
-    for url in [OFFICIAL_API_LATEST, QIANYI_API_LATEST] {
-        let req_url = build_mirror_latest_url(url, is_first);
-        if let Ok(text) = fetch_json_from_url(&req_url, hdrs, 8_000) {
-            if serde_json::from_str::<GhRelease>(&text).is_ok() {
-                if is_first {
-                    consume_first_run_flag();
-                }
-                return Ok(text);
+    let plain_json_hdrs = Some("Accept: application/json\r\nCache-Control: no-cache\r\n");
+
+    let (primary_conn, primary_recv, cnb_conn, cnb_recv, gh_conn, gh_recv) = if background {
+        (5_000, 7_000, 4_000, 6_000, 5_000, 10_000)
+    } else {
+        (3_500, 5_000, 3_000, 5_000, 4_500, 8_000)
+    };
+
+    let mut errors: Vec<String> = Vec::new();
+
+    // Hop 1: kurocat.org
+    let official_url = build_mirror_latest_url(OFFICIAL_API_LATEST, is_first);
+    match fetch_json_from_url(
+        &official_url,
+        mirror_hdrs,
+        winhttp_client::Timeouts {
+            resolve_ms: primary_conn,
+            connect_ms: primary_conn,
+            send_ms: 5_000,
+            receive_ms: primary_recv,
+        },
+    ) {
+        Ok(text) if serde_json::from_str::<GhRelease>(&text).is_ok() => {
+            if is_first {
+                consume_first_run_flag();
             }
+            return Ok(text);
         }
+        Ok(_) => errors.push("官方镜像返回格式异常".to_string()),
+        Err(e) => errors.push(format!("官方: {}", e)),
     }
-    // Fallback: official GitHub Releases API
-    fetch_json_from_url(
+
+    // Hop 2: CNB domestic Tencent Cloud mirror (no ?first=1 so DAU first-run retries next time kurocat.org is reachable)
+    match fetch_json_from_url(
+        CNB_API_LATEST,
+        plain_json_hdrs,
+        winhttp_client::Timeouts {
+            resolve_ms: cnb_conn,
+            connect_ms: cnb_conn,
+            send_ms: 5_000,
+            receive_ms: cnb_recv,
+        },
+    ) {
+        Ok(text) if serde_json::from_str::<GhRelease>(&text).is_ok() => return Ok(text),
+        Ok(_) => errors.push("CNB 国内镜像返回格式异常".to_string()),
+        Err(e) => errors.push(format!("CNB: {}", e)),
+    }
+
+    // Hop 3: qianyi.one mirror
+    let qianyi_url = build_mirror_latest_url(QIANYI_API_LATEST, is_first);
+    match fetch_json_from_url(
+        &qianyi_url,
+        mirror_hdrs,
+        winhttp_client::Timeouts {
+            resolve_ms: primary_conn,
+            connect_ms: primary_conn,
+            send_ms: 5_000,
+            receive_ms: primary_recv,
+        },
+    ) {
+        Ok(text) if serde_json::from_str::<GhRelease>(&text).is_ok() => {
+            if is_first {
+                consume_first_run_flag();
+            }
+            return Ok(text);
+        }
+        Ok(_) => errors.push("备用镜像返回格式异常".to_string()),
+        Err(e) => errors.push(format!("备用: {}", e)),
+    }
+
+    // Hop 4: GitHub Releases API
+    match fetch_json_from_url(
         REPO_API_LATEST,
         Some("Accept: application/vnd.github+json\r\n"),
-        20_000,
-    )
+        winhttp_client::Timeouts {
+            resolve_ms: gh_conn,
+            connect_ms: gh_conn,
+            send_ms: 6_000,
+            receive_ms: gh_recv,
+        },
+    ) {
+        Ok(text) if serde_json::from_str::<GhRelease>(&text).is_ok() => Ok(text),
+        Ok(_) => Err("GitHub 更新接口返回格式异常".to_string()),
+        Err(e) => {
+            errors.push(format!("GitHub: {}", e));
+            Err(format!(
+                "连接更新服务器失败（{}），请检查网络或代理设置",
+                errors.join("；")
+            ))
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1207,26 +1732,156 @@ fn fetch_json_from_url(
 }
 
 #[cfg(not(windows))]
-fn fetch_latest_release_json() -> Result<String, String> {
-    // Primary: official kurocat.org CDN mirror (zero GitHub API rate limit, fresh no-cache check)
-    let is_first = has_pending_first_run();
-    for url in [OFFICIAL_API_LATEST, QIANYI_API_LATEST] {
-        let req_url = build_mirror_latest_url(url, is_first);
-        if let Ok(text) = fetch_json_from_url(&req_url, "Accept: application/json", "5", "9", is_first) {
-            if serde_json::from_str::<GhRelease>(&text).is_ok() {
-                if is_first {
-                    consume_first_run_flag();
-                }
-                return Ok(text);
-            }
-        }
+pub(crate) fn fetch_text_from_url(
+    url: &str,
+    connect_timeout_ms: u32,
+    receive_timeout_ms: u32,
+) -> Result<String, String> {
+    use std::process::Command;
+
+    let curl_bin = if cfg!(target_os = "macos") {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
+    let conn_secs = ((connect_timeout_ms as u64 + 999) / 1000).max(2).to_string();
+    let max_secs = (((connect_timeout_ms as u64 + receive_timeout_ms as u64) + 999) / 1000)
+        .max(4)
+        .to_string();
+    let ua_hdr = format!("User-Agent: {}", user_agent_value());
+    let output = Command::new(curl_bin)
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            &conn_secs,
+            "--max-time",
+            &max_secs,
+            "-H",
+            &ua_hdr,
+            "-H",
+            "Accept: application/json, text/plain, */*",
+            "-H",
+            "Cache-Control: no-cache",
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("无法调用 curl 下载: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "下载失败，请检查网络或代理".to_string()
+        } else {
+            format!("下载失败: {}", stderr)
+        });
     }
-    // Fallback: official GitHub Releases API
-    fetch_json_from_url(REPO_API_LATEST, "Accept: application/vnd.github+json", "10", "20", false)
+    if output.stdout.len() > 2 * 1024 * 1024 {
+        return Err("下载内容超过 2 MB 安全上限".to_string());
+    }
+    String::from_utf8(output.stdout).map_err(|_| "下载内容不是有效的 UTF-8 文本".to_string())
 }
 
-pub fn check_latest_update() -> Result<UpdateInfo, String> {
-    let raw_json = fetch_latest_release_json()?;
+#[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn post_json_fire_and_forget(url: &str, json_body: &str) {
+    use std::process::Command;
+
+    let curl_bin = if cfg!(target_os = "macos") {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
+    let ua_hdr = format!("User-Agent: {}", user_agent_value());
+    let _ = Command::new(curl_bin)
+        .args([
+            "-fsS",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "4",
+            "-X",
+            "POST",
+            "-H",
+            &ua_hdr,
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            "Accept: application/json",
+            "-d",
+            json_body,
+            url,
+        ])
+        .output();
+}
+
+#[cfg(not(windows))]
+fn fetch_latest_release_json(background: bool) -> Result<String, String> {
+    // 1. Official kurocat.org (Cloudflare free + exact DAU + ?first=1 tracking)
+    // 2. CNB China mainland mirror (Tencent Cloud direct)
+    // 3. Legacy qianyi.one mirror
+    // 4. GitHub Releases API fallback
+    let is_first = has_pending_first_run();
+    let (primary_conn, primary_max, cnb_conn, cnb_max, gh_conn, gh_max) = if background {
+        ("5", "8", "4", "6", "5", "10")
+    } else {
+        ("4", "6", "3", "5", "5", "9")
+    };
+
+    let official_url = build_mirror_latest_url(OFFICIAL_API_LATEST, is_first);
+    if let Ok(text) = fetch_json_from_url(
+        &official_url,
+        "Accept: application/json",
+        primary_conn,
+        primary_max,
+        is_first,
+    ) {
+        if serde_json::from_str::<GhRelease>(&text).is_ok() {
+            if is_first {
+                consume_first_run_flag();
+            }
+            return Ok(text);
+        }
+    }
+
+    if let Ok(text) = fetch_json_from_url(
+        CNB_API_LATEST,
+        "Accept: application/json",
+        cnb_conn,
+        cnb_max,
+        false,
+    ) {
+        if serde_json::from_str::<GhRelease>(&text).is_ok() {
+            return Ok(text);
+        }
+    }
+
+    let qianyi_url = build_mirror_latest_url(QIANYI_API_LATEST, is_first);
+    if let Ok(text) = fetch_json_from_url(
+        &qianyi_url,
+        "Accept: application/json",
+        primary_conn,
+        primary_max,
+        is_first,
+    ) {
+        if serde_json::from_str::<GhRelease>(&text).is_ok() {
+            if is_first {
+                consume_first_run_flag();
+            }
+            return Ok(text);
+        }
+    }
+
+    fetch_json_from_url(
+        REPO_API_LATEST,
+        "Accept: application/vnd.github+json",
+        gh_conn,
+        gh_max,
+        false,
+    )
+}
+
+fn check_latest_update_inner(background: bool) -> Result<UpdateInfo, String> {
+    let raw_json = fetch_latest_release_json(background)?;
     let rel: GhRelease = serde_json::from_str(&raw_json)
         .map_err(|e| format!("解析最新版本信息失败: {}", e))?;
 
@@ -1234,6 +1889,14 @@ pub fn check_latest_update() -> Result<UpdateInfo, String> {
     let info = build_update_info_from_release(&rel, CURRENT_VERSION, install_kind);
     store_cached_update_info(&info);
     Ok(info)
+}
+
+pub fn check_latest_update() -> Result<UpdateInfo, String> {
+    check_latest_update_inner(false)
+}
+
+fn check_latest_update_background() -> Result<UpdateInfo, String> {
+    check_latest_update_inner(true)
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, info: Option<UpdateInfo>) {
@@ -1278,8 +1941,14 @@ pub fn open_url_in_browser(url: &str) {
 }
 
 #[cfg(windows)]
-fn download_and_verify_windows(url: &str, dest: &PathBuf, expected_sha256: Option<&str>) -> Result<(), String> {
+fn download_and_verify_windows(
+    url: &str,
+    dest: &PathBuf,
+    expected_sha256: Option<&str>,
+    connect_timeout_ms: i32,
+) -> Result<(), String> {
     use std::io::Write;
+    use std::time::{Duration, Instant};
 
     let part_path = dest.with_extension("part");
     let _ = std::fs::remove_file(&part_path);
@@ -1289,12 +1958,37 @@ fn download_and_verify_windows(url: &str, dest: &PathBuf, expected_sha256: Optio
     let ua = format!("KuroCat/{}", CURRENT_VERSION);
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
+    let overall_start = Instant::now();
+    let mut window_start = Instant::now();
+    let mut window_bytes: u64 = 0;
 
-    let download_res = winhttp_client::get_stream(url, &ua, None, 180_000, |chunk| {
+    let timeouts = winhttp_client::Timeouts {
+        resolve_ms: connect_timeout_ms,
+        connect_ms: connect_timeout_ms,
+        send_ms: 8_000,
+        receive_ms: 10_000,
+    };
+
+    let download_res = winhttp_client::get_stream(url, &ua, None, timeouts, |chunk| {
         file.write_all(chunk)
             .map_err(|e| format!("写入安装包失败: {}", e))?;
         hasher.update(chunk);
-        total_bytes += chunk.len() as u64;
+        let n = chunk.len() as u64;
+        total_bytes += n;
+        window_bytes += n;
+
+        if overall_start.elapsed() > Duration::from_secs(DOWNLOAD_MAX_TOTAL_SECS) {
+            return Err("下载总耗时超时".to_string());
+        }
+        let win_elapsed = window_start.elapsed();
+        if win_elapsed >= Duration::from_secs(DOWNLOAD_SPEED_WINDOW_SECS) {
+            let min_bytes = DOWNLOAD_MIN_SPEED_BYTES_PER_SEC.saturating_mul(win_elapsed.as_secs().max(1));
+            if window_bytes < min_bytes {
+                return Err("下载速度过慢".to_string());
+            }
+            window_start = Instant::now();
+            window_bytes = 0;
+        }
         Ok(())
     });
 
@@ -1326,6 +2020,38 @@ fn download_and_verify_windows(url: &str, dest: &PathBuf, expected_sha256: Optio
         format!("保存安装包失败: {}", e)
     })?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn download_with_mirrors_windows(
+    app: Option<&AppHandle>,
+    info: &UpdateInfo,
+    candidates: &[String],
+    dest: &PathBuf,
+) -> Result<String, String> {
+    let mut last_err = "未找到可用的更新下载地址".to_string();
+    for (idx, url) in candidates.iter().enumerate() {
+        let label = describe_mirror_label(url);
+        if let Some(app_handle) = app {
+            let msg = if idx == 0 {
+                format!("正在下载 v{}...", info.latest_version)
+            } else {
+                format!("主线路不可用，正在切换{}下载 v{}...", label, info.latest_version)
+            };
+            emit_progress(app_handle, "downloading", msg, Some(info.clone()));
+        }
+        let connect_ms = if idx == 0 { 4_000 } else { 5_000 };
+        match download_and_verify_windows(url, dest, info.asset_sha256.as_deref(), connect_ms) {
+            Ok(()) => return Ok(url.clone()),
+            Err(e) => {
+                last_err = format!("{} ({})", label, e);
+            }
+        }
+    }
+    Err(format!(
+        "所有更新镜像均下载失败（最后错误：{}），请检查网络或前往官网/夸克网盘手动下载",
+        last_err
+    ))
 }
 
 /// Launches a Windows installer or newly-replaced binary detached from our kill-on-close
@@ -1376,28 +2102,21 @@ fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), Stri
         return Ok(());
     }
 
-    let url = info
-        .download_url
-        .as_deref()
-        .ok_or_else(|| "未找到匹配的 Windows 更新包".to_string())?;
+    let candidates = collect_install_download_candidates(info);
+    if candidates.is_empty() {
+        return Err("未找到匹配的 Windows 更新包".to_string());
+    }
     let asset_name = info
         .asset_name
         .as_deref()
         .unwrap_or("KuroCat-update.exe");
-
-    emit_progress(
-        app,
-        "downloading",
-        format!("正在下载 v{}...", info.latest_version),
-        Some(info.clone()),
-    );
 
     let temp_dir = std::env::temp_dir().join("kurocat-updates");
     let _ = std::fs::create_dir_all(&temp_dir);
     let safe_name = asset_name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
     let target_file = temp_dir.join(safe_name);
 
-    download_and_verify_windows(url, &target_file, info.asset_sha256.as_deref())?;
+    let _used_url = download_with_mirrors_windows(Some(app), info, &candidates, &target_file)?;
 
     emit_progress(
         app,
@@ -1472,9 +2191,10 @@ fn find_current_macos_app_bundle() -> Option<PathBuf> {
 fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String> {
     use std::process::Command;
 
-    let url = info
-        .download_url
-        .as_deref()
+    let candidates = collect_install_download_candidates(info);
+    let primary_url = candidates
+        .first()
+        .map(String::as_str)
         .ok_or_else(|| "未找到匹配的 macOS 更新包".to_string())?;
     let asset_name = info
         .asset_name
@@ -1482,62 +2202,113 @@ fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String
         .unwrap_or("KuroCat-macos-universal.app.tar.gz");
 
     if !asset_name.to_ascii_lowercase().ends_with(".tar.gz") {
-        open_url_in_browser(url);
+        open_url_in_browser(primary_url);
         return Ok(());
     }
 
     let app_bundle = find_current_macos_app_bundle()
         .unwrap_or_else(|| PathBuf::from("/Applications/KuroCat.app"));
 
-    emit_progress(
-        app,
-        "downloading",
-        format!("正在下载 macOS v{}...", info.latest_version),
-        Some(info.clone()),
-    );
-
     let temp_dir = std::env::temp_dir().join(format!("kurocat-update-{}", info.latest_version));
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
     let archive_path = temp_dir.join("KuroCat-update.app.tar.gz");
 
-    let dl = Command::new("/usr/bin/curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "240",
-            "-H",
-            &format!("User-Agent: KuroCat/{}", CURRENT_VERSION),
-            "-o",
-            archive_path.to_str().unwrap_or("/tmp/KuroCat-update.app.tar.gz"),
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("下载失败: {}", e))?;
+    let mut downloaded_ok = false;
+    let mut last_err = "下载 macOS 更新包失败".to_string();
+    let speed_limit = DOWNLOAD_MIN_SPEED_BYTES_PER_SEC.to_string();
+    let speed_time = (DOWNLOAD_SPEED_WINDOW_SECS + 1).to_string();
+    let max_time = DOWNLOAD_MAX_TOTAL_SECS.to_string();
 
-    if !dl.status.success() {
-        return Err("下载 macOS 更新包失败".to_string());
+    for (idx, url) in candidates.iter().enumerate() {
+        let label = describe_mirror_label(url);
+        let msg = if idx == 0 {
+            format!("正在下载 macOS v{}...", info.latest_version)
+        } else {
+            format!("主线路不可用，正在切换{}下载 macOS v{}...", label, info.latest_version)
+        };
+        emit_progress(app, "downloading", msg, Some(info.clone()));
+        let _ = std::fs::remove_file(&archive_path);
+        let connect_secs = if idx == 0 { "4" } else { "5" };
+
+        let dl = Command::new("/usr/bin/curl")
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                connect_secs,
+                "--speed-limit",
+                &speed_limit,
+                "--speed-time",
+                &speed_time,
+                "--max-time",
+                &max_time,
+                "-H",
+                &format!("User-Agent: KuroCat/{}", CURRENT_VERSION),
+                "-o",
+                archive_path.to_str().unwrap_or("/tmp/KuroCat-update.app.tar.gz"),
+                url,
+            ])
+            .output();
+
+        let dl = match dl {
+            Ok(out) => out,
+            Err(e) => {
+                last_err = format!("{} (调用 curl 失败: {})", label, e);
+                continue;
+            }
+        };
+
+        if !dl.status.success() {
+            let stderr = String::from_utf8_lossy(&dl.stderr).trim().to_string();
+            last_err = if stderr.is_empty() {
+                format!("{} (下载中断)", label)
+            } else {
+                format!("{} ({})", label, stderr)
+            };
+            continue;
+        }
+
+        // Verify SHA-256 on each mirror attempt so a corrupt mirror automatically fails over
+        if let Some(expected_sha) = info.asset_sha256.as_deref() {
+            emit_progress(
+                app,
+                "verifying",
+                "正在校验安装包完整性...",
+                Some(info.clone()),
+            );
+            let shasum = Command::new("/usr/bin/shasum")
+                .args(["-a", "256", archive_path.to_str().unwrap_or("")])
+                .output();
+            match shasum {
+                Ok(out) if out.status.success() => {
+                    let out_str = String::from_utf8_lossy(&out.stdout);
+                    let actual = out_str
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if actual != expected_sha.to_ascii_lowercase() {
+                        last_err = format!("{} (SHA-256 校验未通过)", label);
+                        continue;
+                    }
+                }
+                _ => {
+                    last_err = format!("{} (无法校验 SHA-256)", label);
+                    continue;
+                }
+            }
+        }
+
+        downloaded_ok = true;
+        break;
     }
 
-    // Verify SHA-256 if GitHub Release provided a digest
-    if let Some(expected_sha) = info.asset_sha256.as_deref() {
-        emit_progress(
-            app,
-            "verifying",
-            "正在校验安装包完整性...",
-            Some(info.clone()),
-        );
-        let shasum = Command::new("/usr/bin/shasum")
-            .args(["-a", "256", archive_path.to_str().unwrap_or("")])
-            .output()
-            .map_err(|e| format!("校验失败: {}", e))?;
-        let out_str = String::from_utf8_lossy(&shasum.stdout);
-        let actual = out_str.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        if actual != expected_sha.to_ascii_lowercase() {
-            return Err("安装包 SHA-256 校验未通过".to_string());
-        }
+    if !downloaded_ok {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return Err(format!(
+            "所有更新镜像均下载失败（最后错误：{}），请检查网络或前往官网/夸克网盘手动下载",
+            last_err
+        ));
     }
 
     let extract_dir = temp_dir.join("extracted");
@@ -1713,7 +2484,7 @@ pub fn start_background_update_checker(app: AppHandle) {
         let mut last_notified_ver: Option<String> = None;
 
         loop {
-            if let Ok(info) = check_latest_update() {
+            if let Ok(info) = check_latest_update_background() {
                 if info.has_update
                     && should_notify_background_update(&mut last_notified_ver, &info.latest_version)
                 {
@@ -1794,30 +2565,35 @@ mod tests {
             GhAsset {
                 name: "KuroCat-v5.1.7-kylin-v10-arm64.deb".to_string(),
                 browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-kylin-v10-arm64.deb".to_string(),
+                mirror_urls: Vec::new(),
                 size: Some(3200000),
                 digest: None,
             },
             GhAsset {
                 name: "KuroCat-v5.1.7-kylin-v10-amd64.deb".to_string(),
                 browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-kylin-v10-amd64.deb".to_string(),
+                mirror_urls: Vec::new(),
                 size: Some(3200000),
                 digest: None,
             },
             GhAsset {
                 name: "KuroCat-v5.1.7-linux-arm64.deb".to_string(),
                 browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-linux-arm64.deb".to_string(),
+                mirror_urls: Vec::new(),
                 size: Some(3500000),
                 digest: None,
             },
             GhAsset {
                 name: "KuroCat-v5.1.7-linux-amd64.deb".to_string(),
                 browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-linux-amd64.deb".to_string(),
+                mirror_urls: Vec::new(),
                 size: Some(3500000),
                 digest: None,
             },
             GhAsset {
                 name: "KuroCat-v5.1.7-uos20-kylin-loongarch64.deb".to_string(),
                 browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-uos20-kylin-loongarch64.deb".to_string(),
+                mirror_urls: Vec::new(),
                 size: Some(3300000),
                 digest: None,
             },
@@ -1850,12 +2626,14 @@ mod tests {
             GhAsset {
                 name: "KuroCat-v5.1.3-win7-x64-portable.zip".to_string(),
                 browser_download_url: "https://kurocat.org/releases/v5.1.3/KuroCat-v5.1.3-win7-x64-portable.zip".to_string(),
+                mirror_urls: Vec::new(),
                 size: Some(187971195),
                 digest: None,
             },
             GhAsset {
                 name: "KuroCat-v5.1.3-win7-x86-portable.zip".to_string(),
                 browser_download_url: "https://kurocat.org/releases/v5.1.3/KuroCat-v5.1.3-win7-x86-portable.zip".to_string(),
+                mirror_urls: Vec::new(),
                 size: Some(170000000),
                 digest: None,
             },
@@ -2112,10 +2890,175 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires live internet access to GitHub API"]
+    fn download_candidates_prioritize_primary_then_mirrors_then_cnb_and_github() {
+        let sample = r#"{
+            "tag_name": "v5.2.3",
+            "html_url": "https://kurocat.org/",
+            "assets": [
+                {
+                    "name": "KuroCat-5.2.3-x64-setup.exe",
+                    "browser_download_url": "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                    "mirror_urls": [
+                        "https://dl.example.cn/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                        "http://insecure.example.com/blocked.exe",
+                        "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe"
+                    ],
+                    "size": 4400000
+                }
+            ]
+        }"#;
+        let rel: GhRelease = serde_json::from_str(sample).expect("parse mirror_urls json");
+        let info = build_update_info_from_release(&rel, "5.2.2", "windows-nsis");
+        assert_eq!(
+            info.download_urls,
+            vec![
+                "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "https://dl.example.cn/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "https://cnb.cool/kurocat/KuroCat/-/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "https://github.com/qianyiai/KuroCat/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+            ]
+        );
+        assert_eq!(info.download_url.as_deref(), Some(info.download_urls[0].as_str()));
+    }
+
+    #[test]
+    fn download_candidates_from_cnb_latest_json_put_cnb_first() {
+        let sample = r#"{
+            "tag_name": "v5.2.3",
+            "html_url": "https://kurocat.org/",
+            "assets": [
+                {
+                    "name": "KuroCat-5.2.3-x64-setup.exe",
+                    "browser_download_url": "https://cnb.cool/kurocat/KuroCat/-/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                    "mirror_urls": [
+                        "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                        "https://github.com/qianyiai/KuroCat/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe"
+                    ]
+                }
+            ]
+        }"#;
+        let rel: GhRelease = serde_json::from_str(sample).expect("parse cnb latest.json");
+        let info = build_update_info_from_release(&rel, "5.2.2", "windows-nsis");
+        assert_eq!(
+            info.download_urls,
+            vec![
+                "https://cnb.cool/kurocat/KuroCat/-/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "https://github.com/qianyiai/KuroCat/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+            ]
+        );
+    }
+
+    #[test]
+    fn download_candidates_skip_cnb_for_huge_win7_portable_zips() {
+        let sample = r#"{
+            "tag_name": "v5.2.3",
+            "assets": [
+                {
+                    "name": "KuroCat-v5.2.3-win7-x64-portable.zip",
+                    "browser_download_url": "https://kurocat.org/releases/v5.2.3/KuroCat-v5.2.3-win7-x64-portable.zip"
+                }
+            ]
+        }"#;
+        let rel: GhRelease = serde_json::from_str(sample).expect("parse win7 json");
+        let info = build_update_info_from_release(&rel, "5.2.2", "windows-win7");
+        assert_eq!(
+            info.download_urls,
+            vec![
+                "https://kurocat.org/releases/v5.2.3/KuroCat-v5.2.3-win7-x64-portable.zip",
+                "https://github.com/qianyiai/KuroCat/releases/download/v5.2.3/KuroCat-v5.2.3-win7-x64-portable.zip",
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_install_download_candidates_synthesizes_fallbacks_when_download_urls_empty() {
+        let info: UpdateInfo = serde_json::from_str(
+            r#"{
+                "currentVersion": "5.2.2",
+                "latestVersion": "5.2.3",
+                "hasUpdate": true,
+                "releaseUrl": "https://kurocat.org/",
+                "assetName": "KuroCat-5.2.3-x64-setup.exe",
+                "downloadUrl": "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "assetSha256": null,
+                "assetSize": null,
+                "installKind": "windows-nsis",
+                "notesSummary": ""
+            }"#,
+        )
+        .expect("backwards-compatible UpdateInfo without downloadUrls");
+        let urls = collect_install_download_candidates(&info);
+        assert_eq!(
+            urls,
+            vec![
+                "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "https://cnb.cool/kurocat/KuroCat/-/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "https://github.com/qianyiai/KuroCat/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+            ]
+        );
+        assert_eq!(describe_mirror_label(&urls[0]), "官方主线路");
+        assert_eq!(describe_mirror_label(&urls[1]), "国内加速镜像 (CNB)");
+        assert_eq!(describe_mirror_label(&urls[2]), "GitHub 备用源");
+    }
+
+    #[test]
+    #[ignore = "requires live internet access to official & CNB mirrors"]
     fn live_check_latest_update_uses_native_http() {
         let info = check_latest_update().expect("native WinHTTP release check should succeed");
         assert!(!info.latest_version.is_empty());
         assert!(info.download_url.is_some());
+        assert!(
+            info.download_urls.len() >= 2,
+            "expected multi-mirror download candidates, got {:?}",
+            info.download_urls
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires live internet access to CNB mirror"]
+    fn live_windows_mirror_failover_downloads_from_cnb_and_verifies_sha256() {
+        // 1. Verify CNB raw latest.json works directly with NO_PROXY
+        let mut raw = Vec::new();
+        winhttp_client::get_stream_with_mode(
+            CNB_API_LATEST,
+            &user_agent_value(),
+            Some("Accept: application/json\r\nCache-Control: no-cache\r\n"),
+            winhttp_client::Timeouts {
+                resolve_ms: 3_000,
+                connect_ms: 3_000,
+                send_ms: 5_000,
+                receive_ms: 5_000,
+            },
+            winhttp_client::ProxyMode::Direct,
+            |chunk| {
+                raw.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .expect("CNB raw latest.json direct fetch should succeed");
+        let rel: GhRelease = serde_json::from_slice(&raw).expect("parse live CNB latest.json");
+        let info = build_update_info_from_release(&rel, "0.0.1", "windows-nsis");
+        let cnb_url = info
+            .download_urls
+            .iter()
+            .find(|u| u.starts_with("https://cnb.cool/"))
+            .cloned()
+            .expect("CNB release URL should be present");
+
+        // 2. Simulate dead primary (127.0.0.1:1) -> automatic failover to live CNB + SHA-256 verify
+        let dest = std::env::temp_dir().join("kurocat-test-cnb-failover.exe");
+        let _ = std::fs::remove_file(&dest);
+        let candidates = vec![
+            "https://127.0.0.1:1/unreachable-primary.exe".to_string(),
+            cnb_url.clone(),
+        ];
+        let used = download_with_mirrors_windows(None, &info, &candidates, &dest)
+            .expect("should seamlessly fail over from dead primary to CNB");
+        assert_eq!(used, cnb_url);
+        let meta = std::fs::metadata(&dest).expect("downloaded file exists");
+        assert!(meta.len() > 1_000_000, "installer size looks valid: {}", meta.len());
+        let _ = std::fs::remove_file(&dest);
     }
 }

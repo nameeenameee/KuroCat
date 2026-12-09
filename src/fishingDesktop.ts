@@ -1195,8 +1195,8 @@ class FishingWorld3D {
     });
 
     this.waterMesh = new THREE.Mesh(waterGeo, this.waterMat);
-    this.waterMesh.scale.set(2.12, 1, 1.56);
-    this.waterMesh.position.set(0, -0.14, -0.46);
+    this.waterMesh.scale.set(1.58, 1, 1.12);
+    this.waterMesh.position.set(0, -0.14, -0.36);
     this.waterMesh.renderOrder = 3;
     this.pondGroup.add(this.waterMesh);
 
@@ -1236,7 +1236,7 @@ class FishingWorld3D {
       });
     }
 
-    this.pondGroup.position.set(0.24, 0, 1.38);
+    this.pondGroup.position.set(0.08, 0, 1.12);
     this.root.add(this.pondGroup);
   }
 
@@ -1281,7 +1281,8 @@ class FishingWorld3D {
       this.bucketFishTails.push(tail);
     }
 
-    this.bucketGroup.position.set(-0.84, 0, 0.24);
+    this.bucketGroup.position.set(-0.71, 0, 0.21);
+    this.bucketGroup.scale.setScalar(0.9);
     this.root.add(this.bucketGroup);
   }
 
@@ -1641,8 +1642,9 @@ class FishingWorld3D {
     );
     mastGroup.add(stayLine);
 
-    mastGroup.position.set(-0.98, 0.10, -0.30);
+    mastGroup.position.set(-0.85, 0.10, -0.28);
     mastGroup.rotation.set(0.02, 0.14, 0.04);
+    mastGroup.scale.setScalar(0.86);
     this.boatGroup.add(mastGroup);
 
     // 6) Coiled Anchor Rope on Right Stern Bench + Brass Gunwale Rod-Holder Sleeve (exact pier holder coords!)
@@ -1673,6 +1675,7 @@ class FishingWorld3D {
     holderGroup.add(holderSleeve, holderRim, holderHole);
     this.boatGroup.add(holderGroup);
 
+    this.boatGroup.scale.setScalar(0.85);
     this.root.add(this.boatGroup);
 
     // 7) Majestic Deep-Sea Gliding Manta Ray Shadow swimming slowly beneath the sapphire ocean!
@@ -2039,12 +2042,12 @@ class FishingWorld3D {
     const butt = this.v3;
 
     if (restingInHolder) {
-      // Resting cleanly inside the pier's right rod-holder socket:
+      // Resting cleanly inside the boat's right rod-holder socket (matched to 0.85 boat scale):
       // cork butt DOWN inside socket, slender teal shaft arcing proudly UP-RIGHT & outward over the pond!
-      butt.set(0.9, 0.03, 0.22);
-      dir.set(0.76, 0, 0.65).normalize();
-      const restLen = 1.44;
-      const restElev = 0.96;
+      butt.set(0.765, 0.026, 0.187);
+      dir.set(0.52, 0, 0.85).normalize();
+      const restLen = 1.24;
+      const restElev = 0.95;
       tip
         .copy(butt)
         .addScaledVector(dir, Math.cos(restElev) * restLen)
@@ -2090,7 +2093,7 @@ class FishingWorld3D {
       if (dir.lengthSq() < 1e-4) dir.set(0.2, 0, 1);
       dir.normalize();
 
-      const rodLen = 1.95;
+      const rodLen = 1.68;
       const elev = 0.62 + chargePull * 0.42 - Math.max(0, rodBend) * 0.24;
       tip
         .copy(gripBase)
@@ -2803,11 +2806,11 @@ export class DesktopFishingController {
   private savedOrbitEl = 24.5;
   private savedRenderScale = 1.0;
 
-  // Compact front-facing camera framing tailored for transparent 420×440 desktop window
-  private readonly fishingCamAnchor = new THREE.Vector3(0.06, 0.56, 0.52);
+  // Keep cat size nearly 1:1 with normal typing (~99%) while framing the compact 0.85-scale sailboat & ocean cleanly
+  private readonly fishingCamAnchor = new THREE.Vector3(0.02, 0.73, 0.36);
   private readonly fishingOrbitAz = 0;
   private readonly fishingOrbitEl = 24;
-  private readonly fishingRenderScale = 0.76;
+  private readonly fishingRenderScaleMul = 0.98;
 
   // Persistent progression snapshot state
   private ruleMode: FishingRuleMode;
@@ -2915,8 +2918,8 @@ export class DesktopFishingController {
   };
 
   // Cached 3D world anchors & reusable scratch vectors (zero per-frame allocations)
-  private readonly pondCenter = new THREE.Vector3(0.24, -0.07, 1.38);
-  private readonly bobberWorld = new THREE.Vector3(0.32, -0.07, 1.48);
+  private readonly pondCenter = new THREE.Vector3(0.08, -0.07, 1.12);
+  private readonly bobberWorld = new THREE.Vector3(0.20, -0.07, 1.22);
   private readonly headTopWorld = new THREE.Vector3(0.02, 2.08, 0.0);
   private readonly tmpTargetBob = new THREE.Vector3();
   private readonly tmpGripBase = new THREE.Vector3();
@@ -3171,11 +3174,11 @@ export class DesktopFishingController {
     this.intern.desk.deskGroup.visible = false;
     this.intern.desk.deskGroup.position.y = -1.9;
 
-    // Frame camera cleanly for 420×440 transparent desktop window
+    // Preserve cat size (~1:1 with normal typing) while framing the compact sailboat cleanly
     this.intern.orbitAzimuthTarget = this.fishingOrbitAz;
     this.intern.orbitElevTarget = this.fishingOrbitEl;
     this.intern.camAnchor.copy(this.fishingCamAnchor);
-    this.engine3d.setRenderScale(this.fishingRenderScale);
+    this.engine3d.setRenderScale(this.savedRenderScale * this.fishingRenderScaleMul);
     this.intern.lastCamKey = '';
     this.intern.lastInput = this.intern.elapsed;
 
@@ -3671,10 +3674,10 @@ export class DesktopFishingController {
     this.reelSpinVel *= Math.exp(-5.4 * safeDt);
     this.bucketBounce *= Math.exp(-7.0 * safeDt);
 
-    // Maintain front-facing compact desktop camera framing
+    // Maintain front-facing camera framing while preserving normal cat size
     this.intern.orbitAzimuthTarget = this.fishingOrbitAz;
     this.intern.orbitElevTarget = this.fishingOrbitEl;
-    this.engine3d.setRenderScale(this.fishingRenderScale);
+    this.engine3d.setRenderScale(this.savedRenderScale * this.fishingRenderScaleMul);
     const prevAx = this.intern.camAnchor.x;
     const prevAy = this.intern.camAnchor.y;
     const prevAz = this.intern.camAnchor.z;
@@ -3882,7 +3885,7 @@ export class DesktopFishingController {
     const isNaiwaFishing = this.intern.currentSkin?.id === 'naiwa';
     const targetBob = this.computeBobberTarget(this.tmpTargetBob);
     if (this.phase === 'caught') {
-      this.tmpGripBase.set(0.9, 0.03, 0.22);
+      this.tmpGripBase.set(0.765, 0.026, 0.187);
     } else if (isNaiwaFishing) {
       // Positioned squarely inside standing Naiwa's natural chest/belly reach envelope (ZERO arm clamping, ZERO belly clipping!)
       const chargeLift = this.phase === 'charging' ? chargePull * 0.075 : 0;
@@ -4964,17 +4967,17 @@ export class DesktopFishingController {
     const headScreen = this.worldToHud(this.headTopWorld, w, h);
     const bobberScreen = this.worldToHud(this.world3d.bobberGroup.position, w, h);
     const pondFront = this.worldToHud(
-      this.tmpBadgeWorld.set(this.pondCenter.x - 0.14, this.pondCenter.y, this.pondCenter.z + 0.96),
+      this.tmpBadgeWorld.set(this.pondCenter.x - 0.10, this.pondCenter.y, this.pondCenter.z + 0.72),
       w,
       h,
     );
     const pondLeft = this.worldToHud(
-      this.tmpBadgeWorld.set(this.pondCenter.x - 1.58, this.pondCenter.y, this.pondCenter.z),
+      this.tmpBadgeWorld.set(this.pondCenter.x - 1.32, this.pondCenter.y, this.pondCenter.z),
       w,
       h,
     );
     const pondRight = this.worldToHud(
-      this.tmpBadgeWorld.set(this.pondCenter.x + 1.58, this.pondCenter.y, this.pondCenter.z),
+      this.tmpBadgeWorld.set(this.pondCenter.x + 1.32, this.pondCenter.y, this.pondCenter.z),
       w,
       h,
     );

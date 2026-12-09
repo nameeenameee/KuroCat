@@ -901,6 +901,7 @@ interface Engine3DInternals {
   collarR?: number;
   bend?: { x: number; z: number; squash: number; bellySwell: number };
   headRot?: { pitch: number; yaw: number; roll: number };
+  wakeRendering?: () => void;
 }
 
 /**
@@ -1173,6 +1174,7 @@ export class AccessoryStage3D {
       mesh.position.set(anchorX, anchorY, anchorZ);
       mesh.renderOrder = renderOrder;
       group.add(mesh);
+      (this.engine as unknown as Engine3DInternals).wakeRendering?.();
     };
     img.src = acc.dataUrl;
   }
@@ -1230,6 +1232,7 @@ export class AccessoryStage3D {
         if (spec.anim && spec.anim !== 'none') {
           this.animatedNodes.push({ obj: mesh, kind: spec.anim, baseY: mesh.position.y });
         }
+        (this.engine as unknown as Engine3DInternals).wakeRendering?.();
       };
       img.src = src;
       return;
@@ -1271,6 +1274,7 @@ export class AccessoryStage3D {
           if (spec.anim && spec.anim !== 'none') {
             this.animatedNodes.push({ obj: pivot, kind: spec.anim, baseY: pivot.position.y });
           }
+          (this.engine as unknown as Engine3DInternals).wakeRendering?.();
         },
         undefined,
         () => {
@@ -1428,6 +1432,7 @@ export class AccessoryStage3D {
       mesh.rotation.z = (st.rotationDeg * Math.PI) / 180;
       mesh.renderOrder = 25;
       this.stickerGroup.add(mesh);
+      (this.engine as unknown as Engine3DInternals).wakeRendering?.();
     };
     img.src = st.dataUrl;
   }
@@ -1485,8 +1490,9 @@ export class AccessoryStage3D {
 
 const MAX_STICKER_IMG_CACHE = 24;
 const stickerImgCache = new Map<string, HTMLImageElement>();
+const stickerImgCallbacks = new Map<string, Set<() => void>>();
 
-function getCachedImage(dataUrl: string): HTMLImageElement | null {
+function getCachedImage(dataUrl: string, onReady?: () => void): HTMLImageElement | null {
   let img = stickerImgCache.get(dataUrl);
   if (img) {
     // Refresh LRU order
@@ -1495,13 +1501,35 @@ function getCachedImage(dataUrl: string): HTMLImageElement | null {
   } else {
     if (stickerImgCache.size >= MAX_STICKER_IMG_CACHE) {
       const oldestKey = stickerImgCache.keys().next().value;
-      if (oldestKey !== undefined) stickerImgCache.delete(oldestKey);
+      if (oldestKey !== undefined) {
+        stickerImgCache.delete(oldestKey);
+        stickerImgCallbacks.delete(oldestKey);
+      }
     }
     img = new Image();
+    img.onload = () => {
+      const cbs = stickerImgCallbacks.get(dataUrl);
+      if (cbs) {
+        stickerImgCallbacks.delete(dataUrl);
+        for (const cb of cbs) cb();
+      }
+    };
+    img.onerror = () => {
+      stickerImgCallbacks.delete(dataUrl);
+    };
     img.src = dataUrl;
     stickerImgCache.set(dataUrl, img);
   }
-  return img.complete && img.naturalWidth > 0 ? img : null;
+  if (img.complete && img.naturalWidth > 0) return img;
+  if (onReady && !img.complete) {
+    let set = stickerImgCallbacks.get(dataUrl);
+    if (!set) {
+      set = new Set();
+      stickerImgCallbacks.set(dataUrl, set);
+    }
+    set.add(onReady);
+  }
+  return null;
 }
 
 function drawCustomImage2D(
@@ -1510,8 +1538,9 @@ function drawCustomImage2D(
   cx: number,
   cy: number,
   baseHeight: number,
+  onReady?: () => void,
 ): void {
-  const img = getCachedImage(dataUrl);
+  const img = getCachedImage(dataUrl, onReady);
   if (!img) return;
   const aspect = img.naturalWidth > 0 && img.naturalHeight > 0 ? img.naturalWidth / img.naturalHeight : 1;
   const h = baseHeight;
@@ -1587,6 +1616,7 @@ export function drawAccessories2D(
     scruffAmount?: number;
     peekAmount: number;
     peekTransform: { tx: number; ty: number; rot: number; pivotX: number; pivotY: number };
+    wakeAction?: () => void;
     customSkin?: {
       contour?: {
         headWidth?: number;
@@ -1644,6 +1674,8 @@ export function drawAccessories2D(
     }
   }
 
+  const wake2d = typeof raw.wakeAction === 'function' ? () => raw.wakeAction?.() : undefined;
+
   // 1) Neckwear (snugly hugs the live neck crease, plus per-slot X/Y/scale transform!)
   const customNeck = loadout.customSlotAccessories?.neck;
   const communityNeckSpec = loadout.communitySlotAccessories?.neck?.spec;
@@ -1658,12 +1690,12 @@ export function drawAccessories2D(
     ctx.rotate(neckAngle);
     ctx.scale(nt.scale, nt.scale);
     if (customNeck?.dataUrl) {
-      drawCustomImage2D(ctx, customNeck.dataUrl, neckTurnX * 0.4, 4, 54);
+      drawCustomImage2D(ctx, customNeck.dataUrl, neckTurnX * 0.4, 4, 54, wake2d);
     } else if (communityNeckUrl) {
       const sMult = communityNeckSpec?.sticker?.scale ?? 1;
       const ox = (communityNeckSpec?.sticker?.offsetX ?? 0) * 60;
       const oy = -(communityNeckSpec?.sticker?.offsetY ?? 0) * 60;
-      drawCustomImage2D(ctx, communityNeckUrl, neckTurnX * 0.4 + ox, 4 + oy, 54 * sMult);
+      drawCustomImage2D(ctx, communityNeckUrl, neckTurnX * 0.4 + ox, 4 + oy, 54 * sMult, wake2d);
     } else if (loadout.neck) {
       const meta = getAccessoryMeta(loadout.neck);
       const col = loadout.neckColor || meta?.defaultColor || '#d93b48';
@@ -1684,7 +1716,7 @@ export function drawAccessories2D(
     ctx.save();
     ctx.translate(ht.x * 54, -18 - ht.y * 54);
     ctx.scale(ht.scale, ht.scale);
-    drawCustomImage2D(ctx, customHeadset.dataUrl, 0, 0, 96);
+    drawCustomImage2D(ctx, customHeadset.dataUrl, 0, 0, 96, wake2d);
     ctx.restore();
   } else if (loadout.headset && !shouldUseNative2DHeadset(loadout, hasCustom2DParts)) {
     const ht = getSlotTransform(loadout, 'headset');
@@ -1706,7 +1738,7 @@ export function drawAccessories2D(
     ctx.save();
     ctx.translate(turnX * 0.5 + ft.x * 48, -ft.y * 44);
     ctx.scale(ft.scale, ft.scale);
-    drawCustomImage2D(ctx, customFace.dataUrl, 0, 2, 46);
+    drawCustomImage2D(ctx, customFace.dataUrl, 0, 2, 46, wake2d);
     ctx.restore();
   } else if (communityFaceUrl) {
     const ft = getSlotTransform(loadout, 'face');
@@ -1716,7 +1748,7 @@ export function drawAccessories2D(
     ctx.save();
     ctx.translate(turnX * 0.5 + ft.x * 48, -ft.y * 44);
     ctx.scale(ft.scale, ft.scale);
-    drawCustomImage2D(ctx, communityFaceUrl, ox, 2 + oy, 46 * sMult);
+    drawCustomImage2D(ctx, communityFaceUrl, ox, 2 + oy, 46 * sMult, wake2d);
     ctx.restore();
   } else if (loadout.face) {
     const ft = getSlotTransform(loadout, 'face');
@@ -1738,7 +1770,7 @@ export function drawAccessories2D(
     ctx.save();
     ctx.translate(ht.x * 56, -54 - ht.y * 56);
     ctx.scale(ht.scale, ht.scale);
-    drawCustomImage2D(ctx, customHeadTop.dataUrl, 0, 0, 68);
+    drawCustomImage2D(ctx, customHeadTop.dataUrl, 0, 0, 68, wake2d);
     ctx.restore();
   } else if (communityHeadUrl) {
     const ht = getSlotTransform(loadout, 'headTop');
@@ -1748,7 +1780,7 @@ export function drawAccessories2D(
     ctx.save();
     ctx.translate(ht.x * 56, -54 - ht.y * 56);
     ctx.scale(ht.scale, ht.scale);
-    drawCustomImage2D(ctx, communityHeadUrl, ox, oy, 68 * sMult);
+    drawCustomImage2D(ctx, communityHeadUrl, ox, oy, 68 * sMult, wake2d);
     ctx.restore();
   } else if (loadout.headTop) {
     const ht = getSlotTransform(loadout, 'headTop');
@@ -1764,7 +1796,7 @@ export function drawAccessories2D(
   }
 
   if (loadout.customSticker?.dataUrl) {
-    const img = getCachedImage(loadout.customSticker.dataUrl);
+    const img = getCachedImage(loadout.customSticker.dataUrl, wake2d);
     if (img) {
       const st = loadout.customSticker;
       const px = st.x * 115;

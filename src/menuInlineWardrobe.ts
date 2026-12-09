@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { openSkillImportWithCode } from './menuInlineSkills';
 import {
   isNonCatBreedId,
   isPlazaAccessorySlotSupportedForBreed,
@@ -60,6 +61,7 @@ const SLOT_ORDER: readonly AccessoryTabSlot[] = ['headTop', 'face', 'neck', 'hea
 const ICON_PEN_SVG = `<svg width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
 const ICON_DELETE_SVG = `<svg width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`;
 const ICON_ADJUST_SVG = `<svg width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2"/></svg>`;
+const ICON_UNEQUIP_SVG = `<svg width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
 
 export interface InlineWardrobeHost {
   isTauri: () => boolean;
@@ -67,6 +69,7 @@ export interface InlineWardrobeHost {
   getRenderMode: () => '2d' | '3d';
   onAppliedSkin?: (nextSettings: unknown, nextWardrobe: WardrobeState) => void;
   onRefreshRequested?: () => Promise<void>;
+  onRevealImportedSkins?: (opts?: { pinnedFirst?: boolean }) => void;
 }
 
 let host: InlineWardrobeHost | null = null;
@@ -86,6 +89,9 @@ let lastRenderedAccSig = '';
 const inlineStickerThumbCache = new Map<string, string | null>();
 const inlineStickerThumbPending = new Set<string>();
 const inlineStickerThumbTimestamps = new Map<string, number>();
+const inlineCustomThumbCache = new Map<string, string | null>();
+const inlineCustomThumbPending = new Set<string>();
+const inlineCustomThumbTimestamps = new Map<string, number>();
 
 function isWin7UlwActive(): boolean {
   return (
@@ -152,6 +158,42 @@ function ensureInlineStickerThumb(item: WardrobeImportedAccessory): void {
     })
     .finally(() => {
       inlineStickerThumbPending.delete(key);
+    });
+}
+
+function inlineCustomThumbKey(item: WardrobeImportedAccessory): string {
+  return `custom:${item.sourceSkinId || ''}:${item.slot}`;
+}
+
+function ensureInlineCustomThumb(item: WardrobeImportedAccessory): void {
+  if (!host?.isTauri() || !item.hasCustomImage || !item.sourceSkinId) return;
+  const key = inlineCustomThumbKey(item);
+  const prevTs = inlineCustomThumbTimestamps.get(key);
+  if (prevTs !== undefined && prevTs !== item.importedAt) {
+    inlineCustomThumbCache.delete(key);
+  }
+  inlineCustomThumbTimestamps.set(key, item.importedAt);
+  if (inlineCustomThumbCache.has(key) || inlineCustomThumbPending.has(key)) return;
+  inlineCustomThumbPending.add(key);
+  void invoke<WardrobeSkinAssets>('get_wardrobe_skin_assets', { id: item.sourceSkinId })
+    .then((assets) => {
+      const url = (assets?.customSlotAccessories?.[item.slot]?.dataUrl || '').trim() || null;
+      inlineCustomThumbCache.set(key, url);
+      if (url && accListEl) {
+        const fallbackSvg = renderPlazaAccessorySvg(item.slot === 'headset' ? 'headset' : 'fish-clip', '#d4f044', '#52f7d4');
+        const slots = accListEl.querySelectorAll<HTMLElement>('[data-inline-acc-thumb]');
+        slots.forEach((slot) => {
+          if (slot.dataset.inlineAccThumb === key) {
+            applyInlineStickerThumbImg(slot, url, fallbackSvg);
+          }
+        });
+      }
+    })
+    .catch(() => {
+      inlineCustomThumbCache.set(key, null);
+    })
+    .finally(() => {
+      inlineCustomThumbPending.delete(key);
     });
 }
 
@@ -226,6 +268,7 @@ const adjColorRowEl = document.getElementById('m-adj-color-row') as HTMLDivEleme
 const adjPrimaryColorEl = document.getElementById('m-adj-primary-color') as HTMLInputElement | null;
 const adjAccentColorEl = document.getElementById('m-adj-accent-color') as HTMLInputElement | null;
 const adjResetColorBtnEl = document.getElementById('btn-m-adj-reset-color') as HTMLButtonElement | null;
+const adjUnequipBtnEl = document.getElementById('btn-m-adj-unequip') as HTMLButtonElement | null;
 const adjResetTfBtnEl = document.getElementById('btn-m-adj-reset-tf') as HTMLButtonElement | null;
 const adjXEl = document.getElementById('m-adj-x') as HTMLInputElement | null;
 const adjYEl = document.getElementById('m-adj-y') as HTMLInputElement | null;
@@ -293,8 +336,13 @@ function isAccessoryWorn(item: WardrobeImportedAccessory): boolean {
   if (item.hasCustomImage || item.accessoryId === 'custom') {
     const meta = active.customSlotMeta?.[item.slot];
     if (!meta) return false;
-    if (item.sourceSkinId && wardrobe.activeAssetSkinId && wardrobe.activeAssetSkinId !== item.sourceSkinId) {
-      return false;
+    if (item.imageHash && meta.imageHash) {
+      return meta.imageHash === item.imageHash;
+    }
+    if (meta.id && meta.id === item.id) return true;
+    const metaOwner = meta.sourceSkinId || wardrobe.activeAssetSkinId;
+    if (item.sourceSkinId && metaOwner) {
+      return metaOwner === item.sourceSkinId;
     }
     return true;
   }
@@ -303,6 +351,63 @@ function isAccessoryWorn(item: WardrobeImportedAccessory): boolean {
   if (item.slot === 'face') return active.face === item.accessoryId;
   if (item.slot === 'neck') return active.neck === item.accessoryId;
   return false;
+}
+
+function resolveNextAssetSkinId(next: AccessoryLoadout, fallback: string | null): string | null {
+  if (next.customSlotMeta && Object.keys(next.customSlotMeta).length > 0) {
+    for (const m of Object.values(next.customSlotMeta)) {
+      if (m?.sourceSkinId) return m.sourceSkinId;
+    }
+    return fallback;
+  }
+  const breedId = host?.getCatBreed();
+  const curImp = (wardrobe.importedSkins || []).find((s) => s.id === breedId);
+  const ownsParts = Boolean(
+    curImp?.hasCustomParts2D ||
+      curImp?.hasCustomParts3D ||
+      curImp?.hasSprite2D ||
+      curImp?.hasProcedural3D ||
+      curImp?.hasGlb3D,
+  );
+  return ownsParts && breedId ? breedId : null;
+}
+
+async function unequipAccessorySlot(slot: AccessoryTabSlot): Promise<void> {
+  const next: AccessoryLoadout = cloneWardrobeData(wardrobe.activeAccessories || createEmptyLoadout());
+  if (next.customSlotMeta?.[slot]) {
+    const metaMap = { ...next.customSlotMeta };
+    delete metaMap[slot];
+    next.customSlotMeta = Object.keys(metaMap).length > 0 ? metaMap : undefined;
+  }
+  if (slot !== 'headset' && next.communitySlotMeta?.[slot]) {
+    const cmetaMap = { ...next.communitySlotMeta };
+    delete cmetaMap[slot];
+    next.communitySlotMeta = Object.keys(cmetaMap).length > 0 ? cmetaMap : undefined;
+  }
+  if (slot === 'headset') next.headset = false;
+  else if (slot === 'headTop') next.headTop = null;
+  else if (slot === 'face') next.face = null;
+  else if (slot === 'neck') next.neck = null;
+
+  const nextAssetSkinId = resolveNextAssetSkinId(next, wardrobe.activeAssetSkinId ?? null);
+  if (selectedAdjSlot === slot) {
+    selectedAdjSlot = null;
+    adjDockOpen = false;
+  }
+  wardrobe = { ...wardrobe, activeAccessories: next, activeAssetSkinId: nextAssetSkinId };
+  syncInlineWardrobe();
+  if (!host?.isTauri()) return;
+  try {
+    const saved = await invoke<WardrobeState>('set_active_wardrobe_accessories', {
+      accessories: next,
+      assetSkinId: nextAssetSkinId,
+      persistToSkin: true,
+    });
+    wardrobe = saved;
+    syncInlineWardrobe();
+  } catch (err) {
+    console.error('Failed to unequip accessory slot:', err);
+  }
 }
 
 function hasAnyActivePlazaAccessory(): boolean {
@@ -494,7 +599,13 @@ async function toggleImportedAccessory(item: WardrobeImportedAccessory): Promise
     if (currentlyWorn) {
       delete metaMap[item.slot];
     } else {
-      metaMap[item.slot] = { id: item.id, slot: item.slot, name: item.name };
+      metaMap[item.slot] = {
+        id: item.id,
+        slot: item.slot,
+        name: item.name,
+        ...(item.imageHash ? { imageHash: item.imageHash } : {}),
+        ...(item.sourceSkinId ? { sourceSkinId: item.sourceSkinId } : {}),
+      };
       if (item.slot === 'headTop') next.headTop = null;
       else if (item.slot === 'face') next.face = null;
       else if (item.slot === 'neck') next.neck = null;
@@ -509,6 +620,7 @@ async function toggleImportedAccessory(item: WardrobeImportedAccessory): Promise
       }
     }
     next.customSlotMeta = Object.keys(metaMap).length > 0 ? metaMap : undefined;
+    nextAssetSkinId = resolveNextAssetSkinId(next, nextAssetSkinId);
   } else if (item.slot === 'headset') {
     next.headset = !currentlyWorn;
   } else if (item.slot === 'headTop') {
@@ -643,8 +755,16 @@ async function handleImportCode(inputEl: HTMLInputElement | null, statusEl: HTML
     return;
   }
 
-  // 1) Standalone Plaza accessory code (KCA-WITCH / KCA-9KP5Y2 / KCA1-...) — equips directly without replacing current cat!
+  // 0) Smart redirect if user pasted a Skill code (KCS-...) into the Appearance tab box
   const upperRaw = raw.toUpperCase();
+  if (upperRaw.includes('KCS-')) {
+    inputEl.value = '';
+    showStatus(statusEl, '', 'info');
+    openSkillImportWithCode(raw);
+    return;
+  }
+
+  // 1) Standalone Plaza accessory code (KCA-WITCH / KCA-9KP5Y2 / KCA1-...) — equips directly without replacing current cat!
   if (upperRaw.startsWith('KCA-') || upperRaw.startsWith('KCA1-')) {
     showStatus(statusEl, '正在解析饰品码…', 'info');
   }
@@ -696,6 +816,9 @@ async function handleImportCode(inputEl: HTMLInputElement | null, statusEl: HTML
       inputEl.value = '';
       if (inlineAccCollapsed) setInlineAccCollapsed(false);
       syncInlineWardrobe();
+      requestAnimationFrame(() => {
+        plazaAccSectionEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
       if (!supportsAnyPlazaAccessories(breedId)) {
         showStatus(
           statusEl,
@@ -740,11 +863,28 @@ async function handleImportCode(inputEl: HTMLInputElement | null, statusEl: HTML
     wardrobe = res.wardrobe;
     inputEl.value = '';
     if (inlineSkinsCollapsed) setInlineSkinsCollapsed(false);
+    host.onRevealImportedSkins?.({ pinnedFirst: Boolean(res.skin.pinnedFirst) });
+    const importedAcc = res.wardrobe.activeAccessories;
+    const hasImportedAcc = Boolean(
+      importedAcc &&
+        (importedAcc.headTop ||
+          importedAcc.face ||
+          importedAcc.neck ||
+          importedAcc.headset ||
+          (importedAcc.customSlotMeta && Object.keys(importedAcc.customSlotMeta).length > 0) ||
+          (importedAcc.communitySlotMeta && Object.keys(importedAcc.communitySlotMeta).length > 0)),
+    );
+    if (hasImportedAcc && inlineAccCollapsed) setInlineAccCollapsed(false);
     showStatus(statusEl, `已导入并穿戴「${res.skin.name}」`, 'ok');
     if (host.onRefreshRequested) {
       await host.onRefreshRequested();
     } else {
       syncInlineWardrobe();
+    }
+    if (!res.skin.pinnedFirst) {
+      requestAnimationFrame(() => {
+        importedSkinsWrapEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
     }
   } catch (err) {
     showStatus(statusEl, err instanceof Error ? err.message : String(err), 'err');
@@ -915,7 +1055,7 @@ function renderInlineAccessories(): void {
         const worn = isAccessoryWorn(item);
         const card = document.createElement('div');
         card.className = `inline-acc-item${worn ? ' active' : ''}`;
-        card.title = worn ? `${item.name}（点击摘下）` : `${item.name}（点击佩戴）`;
+        card.title = worn ? `${item.name}（点击单独摘下）` : `${item.name}（点击佩戴）`;
 
         const mainBtn = document.createElement('button');
         mainBtn.type = 'button';
@@ -924,7 +1064,9 @@ function renderInlineAccessories(): void {
 
         const iconWrap = document.createElement('span');
         iconWrap.className = 'inline-acc-icon';
-        const fallbackSvg = renderPlazaAccessorySvg(item.accessoryId, item.color, item.accent);
+        const fallbackSvg = item.hasCustomImage
+          ? renderPlazaAccessorySvg(item.slot === 'headset' ? 'headset' : 'fish-clip', '#d4f044', '#52f7d4')
+          : renderPlazaAccessorySvg(item.accessoryId, item.color, item.accent);
         if (item.hasCommunitySpec && item.communityMode === 'sticker_2d') {
           iconWrap.dataset.inlineAccThumb = item.accessoryId;
           const cachedUrl = inlineStickerThumbCache.get(item.accessoryId);
@@ -933,6 +1075,16 @@ function renderInlineAccessories(): void {
           } else {
             iconWrap.innerHTML = fallbackSvg;
             ensureInlineStickerThumb(item);
+          }
+        } else if (item.hasCustomImage && item.sourceSkinId) {
+          const customKey = inlineCustomThumbKey(item);
+          iconWrap.dataset.inlineAccThumb = customKey;
+          const cachedUrl = inlineCustomThumbCache.get(customKey);
+          if (cachedUrl) {
+            applyInlineStickerThumbImg(iconWrap, cachedUrl, fallbackSvg);
+          } else {
+            iconWrap.innerHTML = fallbackSvg;
+            ensureInlineCustomThumb(item);
           }
         } else {
           iconWrap.innerHTML = fallbackSvg;
@@ -950,6 +1102,18 @@ function renderInlineAccessories(): void {
         acts.className = 'inline-acc-acts';
 
         if (worn) {
+          const unequipBtn = document.createElement('button');
+          unequipBtn.type = 'button';
+          unequipBtn.className = 'inline-chip-icon-btn';
+          unequipBtn.title = '单独摘下此饰品（保留在饰品栏）';
+          unequipBtn.setAttribute('aria-label', 'Unequip accessory');
+          unequipBtn.innerHTML = ICON_UNEQUIP_SVG;
+          unequipBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            void toggleImportedAccessory(item);
+          });
+          acts.appendChild(unequipBtn);
+
           const isAdjActive = adjDockOpen && selectedAdjSlot === item.slot;
           const adjBtn = document.createElement('button');
           adjBtn.type = 'button';
@@ -974,7 +1138,7 @@ function renderInlineAccessories(): void {
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'inline-chip-icon-btn danger';
-        delBtn.title = '删除此饰品';
+        delBtn.title = '永久删除此饰品';
         delBtn.setAttribute('aria-label', 'Delete accessory');
         delBtn.innerHTML = ICON_DELETE_SVG;
         delBtn.addEventListener('click', async (e) => {
@@ -999,6 +1163,8 @@ function renderInlineAccessories(): void {
           const idSet = new Set(idsToDelete);
           if (item.hasCommunitySpec) {
             inlineStickerThumbCache.delete(item.accessoryId);
+          } else if (item.hasCustomImage && item.sourceSkinId) {
+            inlineCustomThumbCache.delete(inlineCustomThumbKey(item));
           }
           wardrobe = {
             ...wardrobe,
@@ -1036,6 +1202,18 @@ export function getPinnedFirstSkinIds(): Set<string> {
   return new Set((wardrobe.importedSkins || []).filter((s) => s.pinnedFirst).map((s) => s.id));
 }
 
+export function isOpenCharacterSkinId(id: string | undefined): boolean {
+  if (!id) return false;
+  const item = (wardrobe.importedSkins || []).find((s) => s.id === id);
+  if (!item) return false;
+  return Boolean(
+    item.hasProcedural3D ||
+      item.hasSprite2D ||
+      item.hasGlb3D ||
+      (item.characterKind && item.characterKind !== 'parametric_cat'),
+  );
+}
+
 export function setInlineWardrobeState(next: WardrobeState | null | undefined): void {
   if (!next) return;
   wardrobe = next;
@@ -1052,8 +1230,9 @@ export function initInlineWardrobe(h: InlineWardrobeHost): void {
 
   btnSkinToggleEl?.addEventListener('click', (e) => {
     e.stopPropagation();
-    skinDrawerEl?.classList.toggle('hidden');
-    if (skinDrawerEl && !skinDrawerEl.classList.contains('hidden')) {
+    const isNowHidden = skinDrawerEl?.classList.toggle('hidden') ?? true;
+    btnSkinToggleEl?.classList.toggle('is-open', !isNowHidden);
+    if (skinDrawerEl && !isNowHidden) {
       skinCodeInputEl?.focus();
     }
   });
@@ -1077,12 +1256,14 @@ export function initInlineWardrobe(h: InlineWardrobeHost): void {
 
   btnSkinsCollapseEl?.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (e.detail > 0) btnSkinsCollapseEl.blur();
     setInlineSkinsCollapsed(!inlineSkinsCollapsed);
     syncInlineWardrobe();
   });
 
   btnAccCollapseEl?.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (e.detail > 0) btnAccCollapseEl.blur();
     setInlineAccCollapsed(!inlineAccCollapsed);
     syncInlineWardrobe();
   });
@@ -1166,6 +1347,11 @@ export function initInlineWardrobe(h: InlineWardrobeHost): void {
     el?.addEventListener('input', onSliderInput);
     el?.addEventListener('change', onSliderChange);
   }
+
+  adjUnequipBtnEl?.addEventListener('click', () => {
+    if (!selectedAdjSlot) return;
+    void unequipAccessorySlot(selectedAdjSlot);
+  });
 
   adjResetTfBtnEl?.addEventListener('click', () => {
     if (!selectedAdjSlot) return;

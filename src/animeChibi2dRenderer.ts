@@ -495,6 +495,7 @@ export class AnimeChibi2DRenderer {
 
     const peekAmt = Math.max(0, Math.min(1, layout.peekAmount ?? 0));
     const isPeeking = peekAmt > 0.08;
+    const gamepadMode = Boolean(layout.gamepadActive) && !layout.privacyMode && !isHappy && !isPeeking;
     this.lastIsPeeking = isPeeking;
     this.lastPrivacyMode = layout.privacyMode;
 
@@ -511,7 +512,13 @@ export class AnimeChibi2DRenderer {
       this.bodyTiltTarget = shySway;
       this.bodyDiveTarget = 0;
       this.bodyDiveY *= Math.exp(-9 * safeDt);
-    } else if (mouseMode) {
+    } else if (gamepadMode) {
+      const gx = Math.max(-1, Math.min(1, layout.gamepadStickX ?? 0));
+      this.bodyShiftTarget = gx * 8;
+      this.bodyTiltTarget = gx * 0.055;
+      this.bodyDiveTarget = 6;
+      this.bodyDiveY += (6 - this.bodyDiveY) * (1 - Math.exp(-10 * safeDt));
+    } else if (mouseMode && !layout.gamepadActive) {
       const baseShift = isTyping ? metrics.mouseShiftTyping : metrics.mouseShiftIdle;
       this.bodyShiftTarget = baseShift + (layout.mouseNX - 0.5) * 10;
       this.bodyTiltTarget = -0.055;
@@ -714,6 +721,11 @@ export class AnimeChibi2DRenderer {
       lTargetY = shL.y + 24 + cheer;
       rTargetX = shR.x + 42;
       rTargetY = shR.y + 24 - cheer;
+    } else if (layout.gamepadActive && layout.gamepadLeftHand && layout.gamepadRightHand) {
+      lTargetX = layout.gamepadLeftHand.x;
+      lTargetY = layout.gamepadLeftHand.y;
+      rTargetX = layout.gamepadRightHand.x;
+      rTargetY = layout.gamepadRightHand.y;
     } else {
       if (mouseMode) {
         const pressOff = layout.mouseLeft || layout.mouseRight ? 2.5 : 0;
@@ -1154,7 +1166,7 @@ export class AnimeChibi2DRenderer {
       ? 'privacy'
       : isHappy
         ? 'cheer'
-        : inTypingSession
+        : layout.gamepadActive || inTypingSession
           ? 'key'
           : 'mouse';
     const rightPose: 'mouse' | 'key' | 'privacy' | 'cheer' = layout.privacyMode

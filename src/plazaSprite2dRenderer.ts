@@ -192,33 +192,38 @@ export class PlazaSprite2DRenderer {
     const boopLift = state.boopAmount > 0.02 ? -state.boopAmount * 7 : 0;
     const scruffLift = -state.scruffAmount * 22;
 
+    const showKb = this.shouldShowKeyboard();
     const mouseCfg = this.spec?.mouse;
     const hasCustomMouseLayer = this.images.has('leftPawMouse');
     const bodyShiftRatio = clampNum(
-      mouseCfg?.bodyShiftRatio ?? (hasCustomMouseLayer ? 0.24 : 0.36),
+      mouseCfg?.bodyShiftRatio ?? (hasCustomMouseLayer ? 0.22 : 0.58),
       0,
-      0.65,
+      0.72,
     );
 
     const restPawX = state.catCenterX - boxSize * 0.22;
     const restPawY = kbTop + 8;
-    const mouseDxTotal = state.mouseTarget
-      ? clampNum(state.mouseTarget.x - restPawX, -boxSize * 0.56, boxSize * 0.14)
-      : -boxSize * 0.36;
-    const mouseDyTotal = state.mouseTarget
-      ? clampNum(state.mouseTarget.y - restPawY, -boxSize * 0.16, boxSize * 0.24)
-      : boxSize * 0.05;
+    const mouseDxTotal = showKb
+      ? state.mouseTarget
+        ? clampNum(state.mouseTarget.x - restPawX, -boxSize * 0.34, boxSize * 0.14)
+        : -boxSize * 0.28
+      : 0;
+    const mouseDyTotal = showKb
+      ? state.mouseTarget
+        ? clampNum(state.mouseTarget.y - restPawY, -boxSize * 0.14, boxSize * 0.18)
+        : boxSize * 0.04
+      : 0;
 
     const mouseMoveDx =
       state.mouseTarget && state.mouseHome
-        ? clampNum(state.mouseTarget.x - state.mouseHome.x, -22, 22)
+        ? clampNum(state.mouseTarget.x - state.mouseHome.x, -16, 16)
         : 0;
     const mouseMoveDy =
       state.mouseTarget && state.mouseHome
-        ? clampNum(state.mouseTarget.y - state.mouseHome.y, -14, 14)
+        ? clampNum(state.mouseTarget.y - state.mouseHome.y, -12, 12)
         : 0;
 
-    const bodyShiftX = mouseDxTotal * bodyShiftRatio * this.mouseBlend;
+    const bodyShiftX = (showKb ? mouseDxTotal * bodyShiftRatio : mouseMoveDx * 0.32) * this.mouseBlend;
     const thinkAmt =
       !state.privacyMode && state.sleepAmount < 0.35 && state.scruffAmount < 0.15
         ? clampNum(state.thinkAmt ?? 0, 0, 1) * (1 - this.mouseBlend)
@@ -327,58 +332,65 @@ export class PlazaSprite2DRenderer {
     ctx.rotate(tf.rot);
     ctx.scale(tf.sx, tf.sy);
 
-    const strikeDrop = tf.boxSize * 0.075;
+    const showKb = this.shouldShowKeyboard();
+    const strikeDrop = tf.boxSize * 0.042;
+    const safeLeftKeyOx = clampNum(state.leftOffsetX, -tf.boxSize * 0.036, tf.boxSize * 0.036);
+    const safeRightKeyOx = clampNum(state.rightOffsetX, -tf.boxSize * 0.036, tf.boxSize * 0.036);
     const mb = this.mouseBlend;
     const mouseCfg = this.spec.mouse;
-    const extraReachX = clampNum(mouseCfg?.reachX ?? 0, -0.6, 0.6) * tf.boxSize * 0.5;
-    const extraReachY = clampNum(mouseCfg?.reachY ?? 0, -0.4, 0.4) * tf.boxSize * 0.5;
+    const extraReachX = clampNum(mouseCfg?.reachX ?? 0, -0.35, 0.35) * tf.boxSize * 0.35;
+    const extraReachY = clampNum(mouseCfg?.reachY ?? 0, -0.25, 0.25) * tf.boxSize * 0.35;
     const clickDrop = this.mousePress * tf.boxSize * 0.024;
 
     const lpRef = this.spec.layers.leftPaw;
     if (mb > 0.25 && this.images.has('leftPawMouse')) {
-      // Tier 1: Author-drawn dedicated mouse-holding paw layer with live mouse delta tracking
+      // Tier 1: Author-drawn dedicated mouse-holding paw layer with bounded live mouse delta tracking
       const mRef = this.spec.layers.leftPawMouse;
       const baseDeg = mRef?.restDeg ?? 0;
       const clickDeg = mRef?.tapDeg ?? baseDeg - 5;
       const deg = baseDeg + (clickDeg - baseDeg) * this.mousePress;
-      const followDx = tf.mouseMoveDx * 0.72 + extraReachX;
-      const followDy = tf.mouseMoveDy * 0.72 + extraReachY + clickDrop;
+      const followDx = clampNum(tf.mouseMoveDx * 0.55 + extraReachX, -tf.boxSize * 0.055, tf.boxSize * 0.055);
+      const followDy = clampNum(tf.mouseMoveDy * 0.55 + extraReachY, -tf.boxSize * 0.045, tf.boxSize * 0.045) + clickDrop;
       this.drawLayer(ctx, 'leftPawMouse', tf.boxSize, deg, followDx, followDy);
     } else if (mb > 0.01) {
-      // Tier 2: Zero-config built-in mouse reach — smoothly slides & tilts leftPaw onto the left desk mouse
+      // Tier 2: Shoulder-pinned rotation + tightly bounded micro-reach so leftPaw NEVER detaches from torso
       const restDeg = lpRef?.restDeg ?? 0;
       const tapDeg = lpRef?.tapDeg ?? -16;
       const keyDeg = restDeg + (tapDeg - restDeg) * this.leftTap;
-      const mouseTilt = clampNum(mouseCfg?.tiltDeg ?? 14, -45, 45);
+      const mouseTilt = showKb
+        ? clampNum(mouseCfg?.tiltDeg ?? 16, -45, 45)
+        : clampNum(tf.mouseMoveDx * 0.35, -8, 8);
       const mouseDeg = restDeg + mouseTilt - this.mousePress * 5;
       const deg = keyDeg * (1 - mb) + mouseDeg * mb;
 
-      const pawReachX = tf.mouseDxTotal * (1 - tf.bodyShiftRatio) + extraReachX;
-      const pawReachY = tf.mouseDyTotal * 0.85 + extraReachY + clickDrop;
-      const dx = state.leftOffsetX * (1 - mb) + pawReachX * mb;
+      const rawPawX = showKb ? tf.mouseDxTotal * (1 - tf.bodyShiftRatio) + extraReachX : tf.mouseMoveDx * 0.45;
+      const rawPawY = showKb ? tf.mouseDyTotal * 0.38 + extraReachY : tf.mouseMoveDy * 0.45;
+      const pawReachX = clampNum(rawPawX, -tf.boxSize * 0.055, tf.boxSize * 0.04);
+      const pawReachY = clampNum(rawPawY, -tf.boxSize * 0.035, tf.boxSize * 0.045) + clickDrop;
+      const dx = safeLeftKeyOx * (1 - mb) + pawReachX * mb;
       const dy = this.leftTap * strikeDrop * (1 - mb) + pawReachY * mb;
       this.drawLayer(ctx, 'leftPaw', tf.boxSize, deg, dx, dy);
     } else if (this.leftTap > 0.35 && this.images.has('leftPawDown')) {
-      this.drawLayer(ctx, 'leftPawDown', tf.boxSize, 0, state.leftOffsetX, this.leftTap * tf.boxSize * 0.02);
+      this.drawLayer(ctx, 'leftPawDown', tf.boxSize, 0, safeLeftKeyOx, this.leftTap * tf.boxSize * 0.02);
     } else {
       const restDeg = lpRef?.restDeg ?? 0;
       const tapDeg = lpRef?.tapDeg ?? -16;
       const deg = restDeg + (tapDeg - restDeg) * this.leftTap;
-      this.drawLayer(ctx, 'leftPaw', tf.boxSize, deg, state.leftOffsetX, this.leftTap * strikeDrop);
+      this.drawLayer(ctx, 'leftPaw', tf.boxSize, deg, safeLeftKeyOx, this.leftTap * strikeDrop);
     }
 
     const rpRef = this.spec.layers.rightPaw;
     if (this.rightTap > 0.35 && this.images.has('rightPawDown')) {
-      this.drawLayer(ctx, 'rightPawDown', tf.boxSize, 0, state.rightOffsetX, this.rightTap * tf.boxSize * 0.02);
+      this.drawLayer(ctx, 'rightPawDown', tf.boxSize, 0, safeRightKeyOx, this.rightTap * tf.boxSize * 0.02);
     } else {
       const restDeg = rpRef?.restDeg ?? 0;
       const tapDeg = rpRef?.tapDeg ?? 16;
       const baseDeg = restDeg + (tapDeg - restDeg) * this.rightTap;
       const ta = tf.thinkAmt * (1 - Math.min(1, this.rightTap * 5));
-      const thinkDx = -tf.boxSize * 0.045 * ta;
-      const thinkDy = (-tf.boxSize * 0.115 + Math.sin(tf.thinkPhase * 2.0) * 2.0) * ta;
+      const thinkDx = -tf.boxSize * 0.032 * ta;
+      const thinkDy = (-tf.boxSize * 0.075 + Math.sin(tf.thinkPhase * 2.0) * 1.6) * ta;
       const deg = baseDeg - 22 * ta;
-      const dx = state.rightOffsetX * (1 - ta) + thinkDx;
+      const dx = safeRightKeyOx * (1 - ta) + thinkDx;
       const dy = this.rightTap * strikeDrop * (1 - ta) + thinkDy;
       this.drawLayer(ctx, 'rightPaw', tf.boxSize, deg, dx, dy);
     }

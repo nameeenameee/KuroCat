@@ -1,10 +1,10 @@
 import { catAudio } from './audio';
-import { formatAgentUsageMeta, resolveDisplayLabel } from './agentCompanionLabel';
+import { formatAgentUsageMeta, localizeAgentStatusText, resolveDisplayLabel } from './agentCompanionLabel';
 import { t } from './i18n';
 
 function resolveCacheHitLabel(): string {
   const localized = t('agent.cache_hit');
-  return localized && localized !== 'agent.cache_hit' ? localized : '缓存';
+  return localized && localized !== 'agent.cache_hit' ? localized : 'cache';
 }
 
 export type AgentStatusKind = 'working' | 'thinking' | 'waiting' | 'done' | 'error' | 'idle';
@@ -352,7 +352,7 @@ export class AgentCompanionController {
         this.showBubble(
           sessionKey,
           displayLabel,
-          ev.text || '写代码中…',
+          ev.text || t('agent.status.writing_code'),
           meta,
           'working',
           'working',
@@ -372,7 +372,7 @@ export class AgentCompanionController {
         this.showBubble(
           sessionKey,
           displayLabel,
-          ev.text || '思考中…',
+          ev.text || t('agent.status.thinking'),
           meta,
           'thinking',
           'thinking',
@@ -387,7 +387,7 @@ export class AgentCompanionController {
         this.showBubble(
           sessionKey,
           displayLabel,
-          ev.text || '等你确认操作',
+          ev.text || t('agent.status.awaiting_confirm'),
           meta,
           'waiting',
           'waiting',
@@ -409,7 +409,7 @@ export class AgentCompanionController {
         this.showBubble(
           sessionKey,
           displayLabel,
-          ev.text || '任务完成！',
+          ev.text || t('agent.status.done'),
           meta,
           'done',
           'done',
@@ -426,7 +426,7 @@ export class AgentCompanionController {
         this.showBubble(
           sessionKey,
           displayLabel,
-          ev.text || '任务出错了',
+          ev.text || t('agent.status.error'),
           meta,
           'error',
           'error',
@@ -882,6 +882,7 @@ export class AgentCompanionController {
     ttlMs: number,
   ): void {
     if (!this.bubbleEl) return;
+    text = localizeAgentStatusText(text, t);
 
     let entry = this.bubbles.get(key);
     if (!entry) {

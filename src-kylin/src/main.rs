@@ -2,6 +2,8 @@
 
 //! KuroCat for KylinOS V10 SP1 / Ubuntu 20.04 (glibc 2.31 + GTK3 + WebKitGTK-4.0).
 
+#[path = "../../src-tauri/src/activity_stats.rs"]
+pub mod activity_stats;
 #[allow(dead_code)]
 #[path = "../../src-tauri/src/bubble_headroom.rs"]
 pub mod bubble_headroom;
@@ -39,6 +41,10 @@ pub mod privacy;
 #[allow(dead_code)]
 #[path = "../../src-tauri/src/progress.rs"]
 pub mod progress;
+#[path = "../../src-tauri/src/skills.rs"]
+pub mod skills;
+#[path = "../../src-tauri/src/skills_image.rs"]
+pub mod skills_image;
 #[path = "../../src-tauri/src/updater.rs"]
 pub mod updater;
 #[path = "../../src-tauri/src/wardrobe.rs"]

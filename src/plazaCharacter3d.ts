@@ -21,7 +21,7 @@ export type PlazaCharacter3DInput =
   | { kind: 'procedural_3d'; id: string; procedural3d: Procedural3DSpec }
   | { kind: 'glb_3d'; id: string; glb3d: Glb3DSpec };
 
-const MOUNT_PIVOTS: Record<ProceduralMount, [number, number, number]> = {
+const DEFAULT_MOUNT_PIVOTS: Record<ProceduralMount, [number, number, number]> = {
   body: [0, 0, 0],
   head: [0, 1.05, 0],
   leftArm: [-0.45, 0.72, 0.1],
@@ -29,6 +29,8 @@ const MOUNT_PIVOTS: Record<ProceduralMount, [number, number, number]> = {
   tail: [0, 0.45, -0.4],
   prop: [0, 0, 0],
 };
+
+const IDENTITY_QUAT = new THREE.Quaternion();
 
 function clampNum(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -60,6 +62,82 @@ function createPrimitiveGeometry(shape: ProceduralShape): THREE.BufferGeometry {
   }
 }
 
+function getLocalHalfExtents(shape: ProceduralShape, scale: [number, number, number]): [number, number, number] {
+  const [sx, sy, sz] = scale;
+  if (shape === 'sphere' || shape === 'ellipsoid') return [sx, sy, sz];
+  if (shape === 'capsule') return [sx * 0.35, sy * 0.575, sz * 0.35];
+  if (shape === 'torus') return [sx * 0.66, sy * 0.66, sz * 0.16];
+  return [sx * 0.5, sy * 0.5, sz * 0.5];
+}
+
+function resolvePrimitiveTransform(
+  prim: Procedural3DSpec['primitives'][number],
+): { pos: [number, number, number]; rot?: [number, number, number]; scale: [number, number, number] } {
+  if (Array.isArray(prim.from) && prim.from.length === 3 && Array.isArray(prim.to) && prim.to.length === 3) {
+    const ax = Number(prim.from[0]) || 0;
+    const ay = Number(prim.from[1]) || 0;
+    const az = Number(prim.from[2]) || 0;
+    const bx = Number(prim.to[0]) || 0;
+    const by = Number(prim.to[1]) || 0;
+    const bz = Number(prim.to[2]) || 0;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const dz = bz - az;
+    const len = Math.max(0.02, Math.hypot(dx, dy, dz));
+    const ux = dx / len;
+    const uy = dy / len;
+    const uz = dz / len;
+    const r = clampNum(typeof prim.radius === 'number' ? prim.radius : 0.085, 0.015, 0.6);
+    const rz = -Math.asin(clampNum(ux, -1, 1));
+    const rx = Math.atan2(uz, uy);
+    let sx: number;
+    let sy: number;
+    let sz: number;
+    if (prim.shape === 'cylinder') {
+      sx = r * 2;
+      sz = r * 2;
+      sy = len;
+    } else if (prim.shape === 'ellipsoid' || prim.shape === 'sphere') {
+      sx = r;
+      sz = r;
+      sy = len * 0.5 + r * 0.65;
+    } else {
+      sx = r / 0.35;
+      sz = r / 0.35;
+      sy = (len + r * 1.3) / 1.15;
+    }
+    return {
+      pos: [(ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5],
+      rot: [rx, 0, rz],
+      scale: [clampNum(sx, 0.02, 4), clampNum(sy, 0.02, 4), clampNum(sz, 0.02, 4)],
+    };
+  }
+  const pos = prim.pos || [0, 0, 0];
+  const sc = prim.scale || [0.3, 0.3, 0.3];
+  return {
+    pos: [Number(pos[0]) || 0, Number(pos[1]) || 0, Number(pos[2]) || 0],
+    rot: prim.rot
+      ? [Number(prim.rot[0]) || 0, Number(prim.rot[1]) || 0, Number(prim.rot[2]) || 0]
+      : undefined,
+    scale: [
+      clampNum(Number(sc[0]) || 0.3, 0.01, 4),
+      clampNum(Number(sc[1]) || 0.3, 0.01, 4),
+      clampNum(Number(sc[2]) || 0.3, 0.01, 4),
+    ],
+  };
+}
+
+function pointToBoxesDistance(pt: THREE.Vector3, boxes: THREE.Box3[]): number {
+  if (boxes.length === 0) return 0;
+  let best = Infinity;
+  for (let i = 0; i < boxes.length; i++) {
+    const d = boxes[i].distanceToPoint(pt);
+    if (d < best) best = d;
+    if (best === 0) return 0;
+  }
+  return best;
+}
+
 function parseHexColor(hex: string | undefined, fallback: number): THREE.Color {
   try {
     return new THREE.Color(hex || fallback);
@@ -70,8 +148,8 @@ function parseHexColor(hex: string | undefined, fallback: number): THREE.Color {
 
 /**
  * Desktop Three.js adapter for Skin Plaza `kind: "procedural_3d"` characters.
- * Uses the exact unit-primitive geometry & mount hierarchy from Skin Plaza so models
- * match preview proportions 1:1 while interacting with KuroCat's real 3D mechanical keyboard & mouse.
+ * Auto-locks true anatomical neck/shoulder/tail pivots and drives zero-detachment
+ * shoulder rotations across typing, left-hand mouse grip, and AI thinking poses.
  */
 export class PlazaProcedural3DAdapter implements Character3DAdapter {
   public readonly id: string;
@@ -80,14 +158,17 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
   private readonly lights: ScopedAnimeLights;
   private readonly charGroup = new THREE.Group();
   private readonly mounts: Record<ProceduralMount, THREE.Group>;
+  private readonly pivots: Record<ProceduralMount, THREE.Vector3>;
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
 
   private visible = false;
   private disposed = false;
 
-  // Measured rest hand-tip position in charGroup space (for accurate mouse reach)
-  private readonly leftRestTip = new THREE.Vector3(-0.45, 0.38, 0.34);
+  // Measured rest hand-tip & arm vector in charGroup space (for zero-detachment aim mouse reach)
+  private readonly leftRestTip = new THREE.Vector3(-0.42, 0.36, 0.68);
+  private readonly restLeftArmDir = new THREE.Vector3(0, -0.5, 0.866).normalize();
+  private restLeftArmLen = 0.58;
 
   // Strictly phase-accumulated clocks (zero elapsed * dynamicFreq glitches)
   private breathPhase = 0;
@@ -102,11 +183,18 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
   private mouseBlend = 0;
   private mousePress = 0;
   private mouseTargetLocal = new THREE.Vector3(-1.26, 0.14, 0.7);
-  private leftKeyX = 0;
-  private rightKeyX = 0;
+  private leftKeyYaw = 0;
+  private rightKeyYaw = 0;
   private thinkAmt = 0;
 
   private readonly tmpLocal = new THREE.Vector3();
+  private readonly tmpAimVec = new THREE.Vector3();
+  private readonly tmpAimDir = new THREE.Vector3();
+  private readonly tmpTypeQuat = new THREE.Quaternion();
+  private readonly tmpMouseQuat = new THREE.Quaternion();
+  private readonly tmpPressQuat = new THREE.Quaternion();
+  private readonly tmpThinkQuat = new THREE.Quaternion();
+  private readonly tmpEuler = new THREE.Euler();
 
   constructor(id: string, spec: Procedural3DSpec) {
     this.id = id;
@@ -118,34 +206,25 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     this.root.add(this.lights.group);
     this.root.add(this.charGroup);
 
-    const mounts = {} as Record<ProceduralMount, THREE.Group>;
-    (['body', 'head', 'leftArm', 'rightArm', 'tail', 'prop'] as ProceduralMount[]).forEach((m) => {
-      const g = new THREE.Group();
-      g.name = `mount_${m}`;
-      const [px, py, pz] = MOUNT_PIVOTS[m];
-      g.position.set(px, py, pz);
-      mounts[m] = g;
-      if (m === 'body' || m === 'prop') {
-        this.charGroup.add(g);
-      } else {
-        mounts.body.add(g);
-      }
-    });
-    this.mounts = mounts;
-
-    let leftTipSumX = 0;
-    let leftTipMinY = Infinity;
-    let leftTipMaxZ = -Infinity;
-    let leftArmCount = 0;
+    type StagedPrim = {
+      mount: ProceduralMount;
+      mesh: THREE.Mesh;
+      pos: THREE.Vector3;
+      box: THREE.Box3;
+      anchors: THREE.Vector3[];
+    };
 
     const geoCache = new Map<ProceduralShape, THREE.BufferGeometry>();
+    const staged: StagedPrim[] = [];
+
     for (const prim of (spec.primitives || []).slice(0, 128)) {
       const mountKey: ProceduralMount =
-        prim.mount && mounts[prim.mount] ? prim.mount : 'body';
-      const pivot = MOUNT_PIVOTS[mountKey];
+        prim.mount && DEFAULT_MOUNT_PIVOTS[prim.mount] ? prim.mount : 'body';
+      const tf = resolvePrimitiveTransform(prim);
       let geo = geoCache.get(prim.shape);
       if (!geo) {
         geo = createPrimitiveGeometry(prim.shape);
+        geo.computeBoundingBox();
         geoCache.set(prim.shape, geo);
         this.geometries.push(geo);
       }
@@ -163,39 +242,161 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       this.materials.push(mat);
 
       const mesh = new THREE.Mesh(geo, mat);
-      const pos = prim.pos || [0, 0, 0];
-      const px = Number(pos[0]) || 0;
-      const py = Number(pos[1]) || 0;
-      const pz = Number(pos[2]) || 0;
-      mesh.position.set(px - pivot[0], py - pivot[1], pz - pivot[2]);
-      if (prim.rot) {
-        mesh.rotation.set(
-          Number(prim.rot[0]) || 0,
-          Number(prim.rot[1]) || 0,
-          Number(prim.rot[2]) || 0,
-        );
-      }
-      const sc = prim.scale || [0.3, 0.3, 0.3];
-      const sx = Math.max(0.01, Math.min(4, Number(sc[0]) || 0.3));
-      const sy = Math.max(0.01, Math.min(4, Number(sc[1]) || 0.3));
-      const sz = Math.max(0.01, Math.min(4, Number(sc[2]) || 0.3));
-      mesh.scale.set(sx, sy, sz);
-      mounts[mountKey].add(mesh);
+      mesh.position.set(tf.pos[0], tf.pos[1], tf.pos[2]);
+      if (tf.rot) mesh.rotation.set(tf.rot[0], tf.rot[1], tf.rot[2]);
+      mesh.scale.set(tf.scale[0], tf.scale[1], tf.scale[2]);
+      mesh.updateMatrix();
 
-      if (mountKey === 'leftArm') {
-        leftTipSumX += px;
-        leftTipMinY = Math.min(leftTipMinY, py - sy * 0.45);
-        leftTipMaxZ = Math.max(leftTipMaxZ, pz + sz * 0.45);
-        leftArmCount += 1;
+      const box = new THREE.Box3();
+      if (geo.boundingBox) box.copy(geo.boundingBox).applyMatrix4(mesh.matrix);
+
+      const posVec = new THREE.Vector3(tf.pos[0], tf.pos[1], tf.pos[2]);
+      const anchors: THREE.Vector3[] = [posVec.clone()];
+      const [hx, hy, hz] = getLocalHalfExtents(prim.shape, tf.scale);
+      const maxH = Math.max(hx, hy, hz);
+      const minH = Math.min(hx, hy, hz);
+      if (maxH > minH * 1.18) {
+        const inset = Math.min(minH * 0.75, maxH * 0.35);
+        const span = Math.max(0.01, maxH - inset);
+        const axis =
+          hy >= hx && hy >= hz
+            ? new THREE.Vector3(0, span, 0)
+            : hx >= hz
+              ? new THREE.Vector3(span, 0, 0)
+              : new THREE.Vector3(0, 0, span);
+        axis.applyQuaternion(mesh.quaternion);
+        anchors.push(posVec.clone().add(axis), posVec.clone().sub(axis));
+      }
+
+      staged.push({ mount: mountKey, mesh, pos: posVec, box, anchors });
+    }
+
+    const pivots: Record<ProceduralMount, THREE.Vector3> = {
+      body: new THREE.Vector3(...DEFAULT_MOUNT_PIVOTS.body),
+      head: new THREE.Vector3(...DEFAULT_MOUNT_PIVOTS.head),
+      leftArm: new THREE.Vector3(...DEFAULT_MOUNT_PIVOTS.leftArm),
+      rightArm: new THREE.Vector3(...DEFAULT_MOUNT_PIVOTS.rightArm),
+      tail: new THREE.Vector3(...DEFAULT_MOUNT_PIVOTS.tail),
+      prop: new THREE.Vector3(...DEFAULT_MOUNT_PIVOTS.prop),
+    };
+
+    const byMount: Record<ProceduralMount, StagedPrim[]> = {
+      body: [],
+      head: [],
+      leftArm: [],
+      rightArm: [],
+      tail: [],
+      prop: [],
+    };
+    for (const s of staged) byMount[s.mount].push(s);
+
+    const bodyBoxes = byMount.body.map((s) => s.box);
+    const bodyUnion = new THREE.Box3();
+    for (const b of bodyBoxes) bodyUnion.union(b);
+    const hasBody = !bodyUnion.isEmpty();
+
+    if (byMount.head.length > 0) {
+      const headUnion = new THREE.Box3();
+      for (const s of byMount.head) headUnion.union(s.box);
+      const headH = Math.max(0.05, headUnion.max.y - headUnion.min.y);
+      const cx = clampNum((headUnion.min.x + headUnion.max.x) * 0.5, -0.25, 0.25);
+      const cz = clampNum((headUnion.min.z + headUnion.max.z) * 0.5, -0.25, 0.35);
+      let neckY = headUnion.min.y + Math.min(0.14, headH * 0.22);
+      if (hasBody) {
+        neckY = clampNum(bodyUnion.max.y, headUnion.min.y, headUnion.min.y + Math.min(0.24, headH * 0.36));
+      }
+      pivots.head.set(cx, clampNum(neckY, 0.5, 1.65), cz);
+    }
+
+    for (const armMount of ['leftArm', 'rightArm'] as const) {
+      const list = byMount[armMount];
+      if (list.length === 0) continue;
+      let bestPt: THREE.Vector3 | null = null;
+      let bestScore = Infinity;
+      for (const s of list) {
+        for (const pt of s.anchors) {
+          const dBody = hasBody ? pointToBoxesDistance(pt, bodyBoxes) : 0;
+          const score = dBody * 3.0 + pt.z * 0.28 - pt.y * 0.16;
+          if (score < bestScore) {
+            bestScore = score;
+            bestPt = pt;
+          }
+        }
+      }
+      if (bestPt) {
+        pivots[armMount].set(
+          clampNum(bestPt.x, -1.2, 1.2),
+          clampNum(bestPt.y, 0.15, 1.6),
+          clampNum(bestPt.z, -0.8, 0.85),
+        );
       }
     }
 
-    if (leftArmCount > 0) {
-      this.leftRestTip.set(
-        clampNum(leftTipSumX / leftArmCount, -0.85, -0.18),
-        clampNum(leftTipMinY, 0.14, 0.72),
-        clampNum(leftTipMaxZ, 0.14, 0.65),
-      );
+    if (byMount.tail.length > 0) {
+      let bestPt: THREE.Vector3 | null = null;
+      let bestScore = Infinity;
+      for (const s of byMount.tail) {
+        for (const pt of s.anchors) {
+          const dBody = hasBody ? pointToBoxesDistance(pt, bodyBoxes) : 0;
+          const score = dBody * 3.0 - pt.z * 0.35;
+          if (score < bestScore) {
+            bestScore = score;
+            bestPt = pt;
+          }
+        }
+      }
+      if (bestPt) {
+        pivots.tail.set(
+          clampNum(bestPt.x, -0.8, 0.8),
+          clampNum(bestPt.y, 0.05, 1.3),
+          clampNum(bestPt.z, -1.1, 0.5),
+        );
+      }
+    }
+    this.pivots = pivots;
+
+    const mounts = {} as Record<ProceduralMount, THREE.Group>;
+    (['body', 'head', 'leftArm', 'rightArm', 'tail', 'prop'] as ProceduralMount[]).forEach((m) => {
+      const g = new THREE.Group();
+      g.name = `mount_${m}`;
+      g.position.copy(pivots[m]);
+      mounts[m] = g;
+      if (m === 'body' || m === 'prop') {
+        this.charGroup.add(g);
+      } else {
+        mounts.body.add(g);
+      }
+    });
+    this.mounts = mounts;
+
+    let bestTipZ = -Infinity;
+    let bestTipY = Infinity;
+    let foundTip = false;
+    const tipCorner = new THREE.Vector3();
+
+    for (const s of staged) {
+      const pv = pivots[s.mount];
+      s.mesh.position.set(s.pos.x - pv.x, s.pos.y - pv.y, s.pos.z - pv.z);
+      mounts[s.mount].add(s.mesh);
+      if (s.mount === 'leftArm') {
+        tipCorner.set(
+          (s.box.min.x + s.box.max.x) * 0.5,
+          s.box.min.y + (s.box.max.y - s.box.min.y) * 0.35,
+          s.box.max.z,
+        );
+        if (!foundTip || tipCorner.z > bestTipZ + 0.04 || (Math.abs(tipCorner.z - bestTipZ) <= 0.04 && tipCorner.y < bestTipY)) {
+          foundTip = true;
+          bestTipZ = tipCorner.z;
+          bestTipY = tipCorner.y;
+          this.leftRestTip.copy(tipCorner);
+        }
+      }
+    }
+
+    const armVec = this.leftRestTip.clone().sub(pivots.leftArm);
+    if (armVec.length() > 0.12) {
+      this.restLeftArmLen = clampNum(armVec.length(), 0.28, 1.15);
+      this.restLeftArmDir.copy(armVec).normalize();
     }
   }
 
@@ -283,19 +484,19 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     this.leftTap += (leftTarget - this.leftTap) * (leftTarget > this.leftTap ? rise : fall);
     this.rightTap += (rightTarget - this.rightTap) * (rightTarget > this.rightTap ? rise : fall);
 
-    // Gentle key X tracking so typing feels responsive across keyboard width
-    let targetLeftKeyX = 0;
+    // Track keyboard columns via pure shoulder yaw (zero horizontal shoulder translation)
+    let targetLeftYaw = 0;
     if (leftKeyActive) {
       this.tmpLocal.copy(state.leftPawWorld).sub(state.rootPos).multiplyScalar(invScale);
-      targetLeftKeyX = clampNum((this.tmpLocal.x - MOUNT_PIVOTS.leftArm[0]) * 0.28, -0.18, 0.22);
+      targetLeftYaw = clampNum((this.tmpLocal.x - this.pivots.leftArm.x) * 0.45, -0.26, 0.26);
     }
-    let targetRightKeyX = 0;
+    let targetRightYaw = 0;
     if (rightKeyActive) {
       this.tmpLocal.copy(state.rightPawWorld).sub(state.rootPos).multiplyScalar(invScale);
-      targetRightKeyX = clampNum((this.tmpLocal.x - MOUNT_PIVOTS.rightArm[0]) * 0.28, -0.22, 0.18);
+      targetRightYaw = clampNum((this.tmpLocal.x - this.pivots.rightArm.x) * 0.45, -0.26, 0.26);
     }
-    this.leftKeyX += (targetLeftKeyX - this.leftKeyX) * approach(16, dt);
-    this.rightKeyX += (targetRightKeyX - this.rightKeyX) * approach(16, dt);
+    this.leftKeyYaw += (targetLeftYaw - this.leftKeyYaw) * approach(16, dt);
+    this.rightKeyYaw += (targetRightYaw - this.rightKeyYaw) * approach(16, dt);
 
     const mb = this.mouseBlend;
     const thinkAllowed =
@@ -307,12 +508,11 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     const thinkPhase = state.thinkPhase ?? 0;
     this.thinkAmt = ta;
     const dxTotal = clampNum(this.mouseTargetLocal.x - this.leftRestTip.x, -0.98, 0.1);
-    const dyTotal = clampNum(this.mouseTargetLocal.y - this.leftRestTip.y, -0.36, 0.14);
-    const dzTotal = clampNum(this.mouseTargetLocal.z - this.leftRestTip.z, -0.05, 0.56);
+    const dzTotal = clampNum(this.mouseTargetLocal.z - this.leftRestTip.z, -0.1, 0.56);
 
-    // Body shares ~36% of horizontal shift & subtly turns toward the desk mouse (-X)
-    const bodyShiftX = dxTotal * 0.36 * mb;
-    const bodyShiftZ = dzTotal * 0.20 * mb;
+    // Body scoots & turns naturally toward the desk mouse (-X) while shoulder sockets stay locked
+    const bodyShiftX = clampNum(dxTotal * 0.5, -0.46, 0.08) * mb;
+    const bodyShiftZ = clampNum(dzTotal * 0.24, -0.06, 0.16) * mb;
 
     const breath = Math.sin(this.breathPhase) * 0.024 * (1 + state.sleepAmt * 0.4);
     const sq = clampNum(state.squash * 0.06, -0.06, 0.09);
@@ -329,18 +529,19 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     );
     this.charGroup.rotation.set(
       mb * 0.035 + this.mousePress * 0.02,
-      -0.14 * mb,
+      -0.18 * mb,
       (this.rightTap - this.leftTap) * 0.045 +
-        mb * 0.065 +
+        mb * 0.075 +
         state.scruffSwing * 0.18 * Math.max(0.25, state.scruffAmt),
     );
+    this.root.updateMatrixWorld(true);
 
-    // Head tracks cursor & nods in sleep/pet states
+    // Head tracks cursor & nods around real neck pivot
     const head = this.mounts.head;
     head.position.set(
-      MOUNT_PIVOTS.head[0],
-      MOUNT_PIVOTS.head[1] + breath * 0.5 - state.sleepAmt * 0.04,
-      MOUNT_PIVOTS.head[2],
+      this.pivots.head.x,
+      this.pivots.head.y + breath * 0.4 - state.sleepAmt * 0.03,
+      this.pivots.head.z,
     );
     head.rotation.set(
       clampNum(-state.lookY * 0.24, -0.35, 0.35) +
@@ -350,59 +551,76 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
         0.08 * ta,
       clampNum(state.lookX * 0.38, -0.5, 0.5) +
         0.08 * mb +
-        (-0.10 + Math.sin(thinkPhase * 0.5) * 0.06) * ta,
+        (-0.1 + Math.sin(thinkPhase * 0.5) * 0.06) * ta,
       Math.sin(this.breathPhase * 0.5) * 0.045 +
         (this.rightTap - this.leftTap) * 0.06 -
         mb * 0.03 +
         (0.11 + Math.sin(thinkPhase) * 0.032) * ta,
     );
 
-    // Left arm smoothly switches between keyboard striking and gripping the desk mouse (-X)
+    // Left arm: strictly pinned at real shoulder pivot; pure rotation for typing & Aim-rotation for mouse grip
     const leftArm = this.mounts.leftArm;
-    const mouseArmDx = clampNum(dxTotal * 0.58, -0.56, 0.14);
-    const mouseArmDy = clampNum(dyTotal * 0.78, -0.30, 0.10) - this.mousePress * 0.065;
-    const mouseArmDz = clampNum(dzTotal * 0.74, -0.04, 0.44);
-
-    const keyArmDx = this.leftKeyX;
-    const keyArmDy = -this.leftTap * 0.15;
-    const keyArmDz = this.leftTap * 0.14;
-
-    leftArm.position.set(
-      MOUNT_PIVOTS.leftArm[0] + keyArmDx * (1 - mb) + mouseArmDx * mb,
-      MOUNT_PIVOTS.leftArm[1] + keyArmDy * (1 - mb) + mouseArmDy * mb,
-      MOUNT_PIVOTS.leftArm[2] + keyArmDz * (1 - mb) + mouseArmDz * mb,
-    );
-    leftArm.rotation.set(
-      (0.08 + this.leftTap * 0.52) * (1 - mb) + (0.34 + this.mousePress * 0.22) * mb,
-      -0.22 * mb,
-      (-0.05 - this.leftTap * 0.12) * (1 - mb) + (-0.30 - this.mousePress * 0.08) * mb,
+    const lPivot = this.pivots.leftArm;
+    leftArm.position.copy(lPivot);
+    this.tmpTypeQuat.setFromEuler(
+      this.tmpEuler.set(0.05 + this.leftTap * 0.36, this.leftKeyYaw, -0.04 - this.leftTap * 0.08),
     );
 
-    // Right arm continues striking keyboard keys independently, or lifts to chin while thinking
+    if (mb > 0.002) {
+      // Transform desk mouse world target into mounts.body local space
+      this.tmpLocal.copy(state.leftPawWorld);
+      this.tmpLocal.y += (0.03 - this.mousePress * 0.03) * state.rootScale;
+      this.mounts.body.worldToLocal(this.tmpLocal);
+      this.tmpAimVec.copy(this.tmpLocal).sub(lPivot);
+      const distToMouse = this.tmpAimVec.length();
+      if (distToMouse > 0.05) {
+        this.tmpAimDir.copy(this.tmpAimVec).divideScalar(distToMouse);
+      } else {
+        this.tmpAimDir.copy(this.restLeftArmDir);
+      }
+      this.tmpMouseQuat.setFromUnitVectors(this.restLeftArmDir, this.tmpAimDir);
+      const aimAngle = 2 * Math.acos(clampNum(Math.abs(this.tmpMouseQuat.w), 0, 1));
+      if (aimAngle > 1.05) {
+        this.tmpMouseQuat.copy(IDENTITY_QUAT).slerp(this.tmpMouseQuat, 1.05 / aimAngle);
+      }
+      if (this.mousePress > 0.002) {
+        this.tmpPressQuat.setFromEuler(this.tmpEuler.set(this.mousePress * 0.14, 0, 0));
+        this.tmpMouseQuat.premultiply(this.tmpPressQuat);
+      }
+      leftArm.quaternion.copy(this.tmpTypeQuat).slerp(this.tmpMouseQuat, mb);
+      const stretch = clampNum(distToMouse / this.restLeftArmLen, 0.94, 1.24);
+      leftArm.scale.setScalar(1 + (stretch - 1) * mb);
+    } else {
+      leftArm.quaternion.copy(this.tmpTypeQuat);
+      leftArm.scale.setScalar(1);
+    }
+
+    // Right arm: strictly pinned at real shoulder pivot; pure rotation for typing & thinking chin-lift
     const rightArm = this.mounts.rightArm;
     const rightThink = ta * (1 - Math.min(1, this.rightTap * 4));
-    const thinkBob = Math.sin(thinkPhase * 2.0) * 0.012;
-    rightArm.position.set(
-      MOUNT_PIVOTS.rightArm[0] + this.rightKeyX * (1 - rightThink) - 0.14 * rightThink,
-      MOUNT_PIVOTS.rightArm[1] - this.rightTap * 0.15 * (1 - rightThink) + (0.16 + thinkBob) * rightThink,
-      MOUNT_PIVOTS.rightArm[2] + this.rightTap * 0.14 * (1 - rightThink) + 0.22 * rightThink,
+    const thinkBob = Math.sin(thinkPhase * 2.0) * 0.025;
+    rightArm.position.copy(this.pivots.rightArm);
+    rightArm.scale.setScalar(1);
+    this.tmpTypeQuat.setFromEuler(
+      this.tmpEuler.set(0.05 + this.rightTap * 0.36, this.rightKeyYaw, 0.04 + this.rightTap * 0.08),
     );
-    rightArm.rotation.set(
-      (0.08 + this.rightTap * 0.52) * (1 - rightThink) - 0.68 * rightThink,
-      -0.24 * rightThink,
-      (0.05 + this.rightTap * 0.12) * (1 - rightThink) - 0.28 * rightThink,
-    );
+    if (rightThink > 0.002) {
+      this.tmpThinkQuat.setFromEuler(this.tmpEuler.set(-0.74 + thinkBob, -0.34, 0.22));
+      rightArm.quaternion.copy(this.tmpTypeQuat).slerp(this.tmpThinkQuat, rightThink);
+    } else {
+      rightArm.quaternion.copy(this.tmpTypeQuat);
+    }
 
-    // Tail wag
+    // Tail wag around real tail root pivot
     const tail = this.mounts.tail;
     const tailAmp = 0.22 + state.happyAmt * 0.22 + (state.tailActive ? 0.25 : 0);
     tail.rotation.set(0, Math.sin(this.tailPhase) * tailAmp, 0);
 
     // Prop gentle hover
     this.mounts.prop.position.set(
-      MOUNT_PIVOTS.prop[0],
-      MOUNT_PIVOTS.prop[1] + Math.sin(this.breathPhase) * 0.018,
-      MOUNT_PIVOTS.prop[2],
+      this.pivots.prop.x,
+      this.pivots.prop.y + Math.sin(this.breathPhase) * 0.018,
+      this.pivots.prop.z,
     );
   }
 
@@ -612,6 +830,16 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
     arm.upperArm.updateWorldMatrix(true, false);
     arm.upperArm.getWorldPosition(this.tmpShoulderW);
 
+    // Clamp target inside actual reachable arm sphere so short-armed chibi GLBs never hyper-extend or tear
+    const worldScale = Math.max(0.05, this.root.scale.x * (rig.scene.scale.x || 1));
+    const maxArmReach = Math.max(0.12, (arm.upperLen + arm.lowerLen) * worldScale);
+    const clampedTarget = targetWorld.clone().sub(this.tmpShoulderW);
+    const dist = clampedTarget.length();
+    if (dist > maxArmReach * 0.94 && dist > 1e-4) {
+      clampedTarget.multiplyScalar((maxArmReach * 0.94) / dist);
+    }
+    clampedTarget.add(this.tmpShoulderW);
+
     if (chinPole) {
       // Natural downward-outward elbow pole for chin-resting pondering pose
       this.tmpPoleW.set(
@@ -628,7 +856,7 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
       );
     }
 
-    this.ikSolver.solve(rig, arm, targetWorld, this.tmpPoleW, 0.985);
+    this.ikSolver.solve(rig, arm, clampedTarget, this.tmpPoleW, 0.96);
 
     if (blendWeight < 0.995) {
       this.tmpUpperPost.copy(arm.upperArm.quaternion);
@@ -697,11 +925,16 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
     this.thinkAmt = ta;
     const hasHeadBone = Boolean(this.humanoidRig?.bones.head && !this.mixer);
     const holderThinkTilt = hasHeadBone ? 0 : ta;
-    let bodyShiftX = -0.26 * mb;
+    const leftArmForReach = this.humanoidRig?.viewerLeftArm ?? null;
+    const armReachRatio = leftArmForReach
+      ? clampNum((leftArmForReach.upperLen + leftArmForReach.lowerLen) * (this.humanoidRig?.scene.scale.x || 1) / 0.72, 0.45, 1.15)
+      : 1;
+    const maxMouseShift = clampNum(0.46 - armReachRatio * 0.14, 0.28, 0.44);
+    let bodyShiftX = -Math.min(0.32, maxMouseShift) * mb;
     let bodyShiftZ = 0.06 * mb;
     if (isMousing) {
       this.tmpLocal.copy(state.leftPawWorld).sub(state.rootPos).multiplyScalar(invScale);
-      bodyShiftX = clampNum((this.tmpLocal.x + 0.42) * 0.34, -0.38, 0) * mb;
+      bodyShiftX = clampNum((this.tmpLocal.x + 0.42) * 0.42, -maxMouseShift, 0) * mb;
     }
 
     const breath = Math.sin(this.breathPhase) * 0.018 * (1 + state.sleepAmt * 0.4);

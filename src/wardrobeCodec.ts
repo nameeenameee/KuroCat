@@ -97,9 +97,11 @@ async function fetchUrlAsDataUrl(url: string, timeoutMs = 10_000): Promise<strin
 }
 
 async function hydrateOpenCharacterAssetsOffline(pkg: PlazaAdoptPackage, plazaBaseUrl: string): Promise<PlazaAdoptPackage> {
-  if (pkg.sprite2d && pkg.sprite2d.layers) {
+  let nextPkg: PlazaAdoptPackage = pkg;
+
+  if (nextPkg.sprite2d && nextPkg.sprite2d.layers) {
     const hydratedLayers: Sprite2DSpec['layers'] = {};
-    const entries = Object.entries(pkg.sprite2d.layers);
+    const entries = Object.entries(nextPkg.sprite2d.layers);
     await Promise.all(
       entries.map(async ([k, ref]) => {
         if (!ref) return;
@@ -112,27 +114,135 @@ async function hydrateOpenCharacterAssetsOffline(pkg: PlazaAdoptPackage, plazaBa
         };
       }),
     );
-    return {
-      ...pkg,
+    nextPkg = {
+      ...nextPkg,
       sprite2d: {
-        ...pkg.sprite2d,
+        ...nextPkg.sprite2d,
         layers: hydratedLayers,
       },
     };
   }
-  if (pkg.glb3d) {
-    const absUrl = resolvePlazaAssetUrl(pkg.glb3d.url, pkg.glb3d.assetId, plazaBaseUrl);
-    const dataUrl = pkg.glb3d.dataUrl || (absUrl ? await fetchUrlAsDataUrl(absUrl, 15_000) : null);
-    return {
-      ...pkg,
+
+  if (nextPkg.glb3d) {
+    const absUrl = resolvePlazaAssetUrl(nextPkg.glb3d.url, nextPkg.glb3d.assetId, plazaBaseUrl);
+    const dataUrl = nextPkg.glb3d.dataUrl || (absUrl ? await fetchUrlAsDataUrl(absUrl, 15_000) : null);
+    nextPkg = {
+      ...nextPkg,
       glb3d: {
-        ...pkg.glb3d,
+        ...nextPkg.glb3d,
         ...(absUrl ? { url: absUrl } : {}),
         ...(dataUrl ? { dataUrl } : {}),
       },
     };
   }
-  return pkg;
+
+  // Hydrate parametric cat custom & community accessories so remote assetId/url refs become self-contained offline dataUrls
+  if (nextPkg.accessories) {
+    let accChanged = false;
+    const nextAcc: AccessoryLoadout = { ...nextPkg.accessories };
+
+    if (nextAcc.customSlotAccessories && typeof nextAcc.customSlotAccessories === 'object') {
+      const nextCustomSlots = { ...nextAcc.customSlotAccessories };
+      await Promise.all(
+        (Object.entries(nextCustomSlots) as Array<[AccessoryTabSlot, (typeof nextCustomSlots)[AccessoryTabSlot]]>).map(
+          async ([slot, entry]) => {
+            if (!entry || typeof entry !== 'object') return;
+            const rawRec = entry as unknown as { dataUrl?: string; url?: string; assetId?: string };
+            if (rawRec.dataUrl && rawRec.dataUrl.startsWith('data:')) return;
+            const absUrl = resolvePlazaAssetUrl(rawRec.url || rawRec.dataUrl, rawRec.assetId, plazaBaseUrl);
+            const dataUrl = absUrl ? await fetchUrlAsDataUrl(absUrl, 10_000) : null;
+            if (dataUrl) {
+              nextCustomSlots[slot] = { ...entry, dataUrl };
+              accChanged = true;
+            }
+          },
+        ),
+      );
+      if (accChanged) {
+        nextAcc.customSlotAccessories = nextCustomSlots;
+      }
+    }
+
+    if (nextAcc.customSticker && typeof nextAcc.customSticker === 'object') {
+      const rawSt = nextAcc.customSticker as unknown as { dataUrl?: string; url?: string; assetId?: string };
+      if (!rawSt.dataUrl || !rawSt.dataUrl.startsWith('data:')) {
+        const absUrl = resolvePlazaAssetUrl(rawSt.url || rawSt.dataUrl, rawSt.assetId, plazaBaseUrl);
+        const dataUrl = absUrl ? await fetchUrlAsDataUrl(absUrl, 10_000) : null;
+        if (dataUrl) {
+          nextAcc.customSticker = { ...nextAcc.customSticker, dataUrl };
+          accChanged = true;
+        }
+      }
+    }
+
+    if (nextAcc.communitySlotAccessories && typeof nextAcc.communitySlotAccessories === 'object') {
+      let commChanged = false;
+      const nextCommSlots = { ...nextAcc.communitySlotAccessories };
+      await Promise.all(
+        (Object.entries(nextCommSlots) as Array<[AccessorySlot, (typeof nextCommSlots)[AccessorySlot]]>).map(
+          async ([slot, entry]) => {
+            if (!entry || typeof entry !== 'object' || !entry.spec) return;
+            const spec = entry.spec;
+            if (spec.mode === 'sticker_2d' && spec.sticker) {
+              const absUrl = resolvePlazaAssetUrl(spec.sticker.url, spec.sticker.assetId, plazaBaseUrl);
+              const dataUrl =
+                spec.sticker.dataUrl && spec.sticker.dataUrl.startsWith('data:')
+                  ? spec.sticker.dataUrl
+                  : absUrl
+                    ? await fetchUrlAsDataUrl(absUrl, 10_000)
+                    : null;
+              if (dataUrl !== spec.sticker.dataUrl || (absUrl && absUrl !== spec.sticker.url)) {
+                nextCommSlots[slot] = {
+                  ...entry,
+                  spec: {
+                    ...spec,
+                    sticker: {
+                      ...spec.sticker,
+                      ...(absUrl ? { url: absUrl } : {}),
+                      ...(dataUrl ? { dataUrl } : {}),
+                    },
+                  },
+                };
+                commChanged = true;
+              }
+            } else if (spec.mode === 'glb_3d' && spec.glb) {
+              const absUrl = resolvePlazaAssetUrl(spec.glb.url, spec.glb.assetId, plazaBaseUrl);
+              const dataUrl =
+                spec.glb.dataUrl && spec.glb.dataUrl.startsWith('data:')
+                  ? spec.glb.dataUrl
+                  : absUrl
+                    ? await fetchUrlAsDataUrl(absUrl, 15_000)
+                    : null;
+              if (dataUrl !== spec.glb.dataUrl || (absUrl && absUrl !== spec.glb.url)) {
+                nextCommSlots[slot] = {
+                  ...entry,
+                  spec: {
+                    ...spec,
+                    glb: {
+                      ...spec.glb,
+                      ...(absUrl ? { url: absUrl } : {}),
+                      ...(dataUrl ? { dataUrl } : {}),
+                    },
+                  },
+                };
+                commChanged = true;
+              }
+            }
+          },
+        ),
+      );
+      if (commChanged) {
+        nextAcc.communitySlotAccessories = nextCommSlots;
+        accChanged = true;
+      }
+    }
+
+    if (accChanged) {
+      nextPkg = { ...nextPkg, accessories: nextAcc };
+    }
+  }
+
+  return nextPkg;
 }
 
 export function normalizeAdoptPackage(raw: unknown, plazaBaseUrl = DEFAULT_PLAZA_BASE_URL): PlazaAdoptPackage | null {

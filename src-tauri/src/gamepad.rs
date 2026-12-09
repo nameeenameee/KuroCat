@@ -203,6 +203,70 @@ fn decode_hid_axis_value(raw_u32: u32, logical_min: i32, logical_max: i32, bit_s
     }
 }
 
+/// Splits Windows `xusb22.sys` `&IG_xx` Xbox combined Z trigger axis into `(lt, rt)`.
+/// At rest Z sits at the midpoint (`~32768` for 16-bit unsigned); pulling LT pushes Z toward
+/// `logical_max` (`+1.0`), while pulling RT pushes Z toward `logical_min` (`-1.0`).
+pub fn split_xinput_combined_z_triggers(
+    raw_u32: u32,
+    logical_min: i32,
+    logical_max: i32,
+    bit_size: u16,
+) -> (f32, f32) {
+    let (val, min_f, max_f) = decode_hid_axis_value(raw_u32, logical_min, logical_max, bit_size);
+    let span = max_f - min_f;
+    if span <= 1.0 {
+        return (0.0, 0.0);
+    }
+    let centered = (((val - min_f) / span) * 2.0 - 1.0).clamp(-1.0, 1.0);
+    if centered > 0.10 {
+        ((((centered - 0.10) / 0.90).clamp(0.0, 1.0)), 0.0)
+    } else if centered < -0.10 {
+        (0.0, (((-centered - 0.10) / 0.90).clamp(0.0, 1.0)))
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// Arbitrates between Windows XInput and Raw Input HID snapshots (including `&IG_` XInput fallback
+/// devices for Issue #261 when a Bluetooth zombie XInput slot reports all zeros while USB HID
+/// delivers real input).
+///
+/// Returns `(chosen_snapshot, accept_hid_timestamp)`.
+#[cfg(any(windows, test))]
+pub(crate) fn arbitrate_windows_gamepad_snapshot(
+    xinput_connected: bool,
+    xinput_snap: GamepadSnapshot,
+    xinput_very_recent: bool,
+    xinput_healthy_recent: bool,
+    hid_connected: bool,
+    hid_snap: GamepadSnapshot,
+    hid_is_xinput_fallback: bool,
+    steam_desktop_emulating_km: bool,
+) -> (GamepadSnapshot, bool) {
+    // When XInput itself is actively delivering real non-zero input, suppress the duplicate `&IG_`
+    // Raw Input twin so healthy single-channel Xbox controllers never fight themselves (and keep
+    // independent LT+RT trigger readings from XInput).
+    let suppress_fallback = hid_is_xinput_fallback && (xinput_snap.has_input() || xinput_healthy_recent);
+    let effective_hid_snap = if steam_desktop_emulating_km || suppress_fallback {
+        GamepadSnapshot::default()
+    } else {
+        hid_snap
+    };
+    let chosen = if xinput_snap.has_input() {
+        xinput_snap
+    } else if effective_hid_snap.has_input() && !xinput_very_recent {
+        effective_hid_snap
+    } else if xinput_connected && xinput_very_recent {
+        xinput_snap
+    } else if hid_connected && !suppress_fallback {
+        effective_hid_snap
+    } else {
+        xinput_snap
+    };
+    let accept_hid_ts = !steam_desktop_emulating_km && !suppress_fallback;
+    (chosen, accept_hid_ts)
+}
+
 /// Converts a standard 8-way HID hat switch value (`0..=7`: N, NE, E, SE, S, SW, W, NW)
 /// into `BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT` flags. Any other value returns `0`.
 pub fn dpad_from_hat(hat: u8) -> u16 {
@@ -849,7 +913,10 @@ pub fn parse_xinput_gamepad(
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HidControllerKind {
-    SkipXInput,
+    /// Windows XInput-managed `&IG_xx` HID interface: suppressed while XInput reports real
+    /// non-zero input, and promoted automatically if Windows binds a zombie all-zero XInput slot
+    /// (e.g. Xbox controller connected over USB + Bluetooth simultaneously, Issue #261).
+    XInputFallback,
     SkipNonGamepad,
     SonyDualSense,
     SonyDualShock4,
@@ -1196,13 +1263,14 @@ pub fn start_gamepad_watcher(app: AppHandle, paused_guard: Arc<AtomicBool>) {
 #[cfg(windows)]
 mod win_impl {
     use super::{
-        classify_hid_vid_pid, dpad_from_hat, is_cad_spacemouse_vid_pid,
-        is_valve_steam_controller_pid, is_xinput_device_path, normalize_hid_stick,
-        normalize_hid_trigger, parse_ds4_bt_0x11, parse_dualsense_0x01_fallback,
-        parse_dualsense_bt_0x31, parse_sony_classic_payload, parse_switch_pro_0x30,
-        parse_valve_steam_classic_report, parse_valve_steam_triton_report, parse_xinput_gamepad,
-        GamepadSnapshot, HidControllerKind, ValveSteamBleState, BTN_A, BTN_B, BTN_BACK, BTN_LB,
-        BTN_RB, BTN_START, BTN_X, BTN_Y, GAMEPAD_ACTIVE, VALVE_VID,
+        arbitrate_windows_gamepad_snapshot, classify_hid_vid_pid, dpad_from_hat,
+        is_cad_spacemouse_vid_pid, is_valve_steam_controller_pid, is_xinput_device_path,
+        normalize_hid_stick, normalize_hid_trigger, parse_ds4_bt_0x11,
+        parse_dualsense_0x01_fallback, parse_dualsense_bt_0x31, parse_sony_classic_payload,
+        parse_switch_pro_0x30, parse_valve_steam_classic_report, parse_valve_steam_triton_report,
+        parse_xinput_gamepad, split_xinput_combined_z_triggers, GamepadSnapshot, HidControllerKind,
+        ValveSteamBleState, BTN_A, BTN_B, BTN_BACK, BTN_LB, BTN_RB, BTN_START, BTN_X, BTN_Y,
+        GAMEPAD_ACTIVE, VALVE_VID,
     };
     use std::cell::RefCell;
     use std::ffi::c_void;
@@ -1258,6 +1326,7 @@ mod win_impl {
     const HIDP_INPUT: i32 = 0;
     const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
     const USAGE_PAGE_GENERIC: u16 = 0x01;
+    const USAGE_PAGE_SIMULATION: u16 = 0x02;
     const USAGE_PAGE_BUTTON: u16 = 0x09;
 
     #[repr(C)]
@@ -1459,6 +1528,7 @@ mod win_impl {
 
     #[derive(Copy, Clone, Debug)]
     struct AxisCapInfo {
+        usage_page: u16,
         usage: u16,
         report_id: u8,
         logical_min: i32,
@@ -1484,6 +1554,7 @@ mod win_impl {
         last_packet_at: Option<Instant>,
         active_device: usize,
         active_is_valve_steam: bool,
+        active_is_xinput_fallback: bool,
         device_arrived: bool,
     }
 
@@ -1508,14 +1579,19 @@ mod win_impl {
         pid: u32,
         usage_page: u16,
     ) -> HidControllerKind {
-        if is_xinput_device_path(path) {
-            return HidControllerKind::SkipXInput;
-        }
         if usage_page >= 0xFF00 {
             if vid == VALVE_VID && is_valve_steam_controller_pid(pid) {
                 return classify_hid_vid_pid(vid, pid);
             }
             return HidControllerKind::SkipNonGamepad;
+        }
+        if let (Ok(v), Ok(p)) = (u16::try_from(vid), u16::try_from(pid)) {
+            if is_cad_spacemouse_vid_pid(v, p) {
+                return HidControllerKind::SkipNonGamepad;
+            }
+        }
+        if is_xinput_device_path(path) {
+            return HidControllerKind::XInputFallback;
         }
         classify_hid_vid_pid(vid, pid)
     }
@@ -1672,8 +1748,7 @@ mod win_impl {
 
         if !matches!(
             kind,
-            HidControllerKind::SkipXInput
-                | HidControllerKind::SkipNonGamepad
+            HidControllerKind::SkipNonGamepad
                 | HidControllerKind::ValveSteamClassic
                 | HidControllerKind::ValveSteamTriton
         ) {
@@ -1715,7 +1790,9 @@ mod win_impl {
                             );
                             if vst == HIDP_STATUS_SUCCESS {
                                 for cap in vcaps.iter().take(count as usize) {
-                                    if cap.usage_page != USAGE_PAGE_GENERIC {
+                                    let want_page = cap.usage_page == USAGE_PAGE_GENERIC
+                                        || cap.usage_page == USAGE_PAGE_SIMULATION;
+                                    if !want_page {
                                         continue;
                                     }
                                     let (u_lo, u_hi) = if cap.is_range != 0 {
@@ -1724,11 +1801,16 @@ mod win_impl {
                                         (cap.usage_min, cap.usage_min)
                                     };
                                     for usage in u_lo..=u_hi {
-                                        if matches!(
-                                            usage,
-                                            0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 | 0x39
-                                        ) {
+                                        let keep = (cap.usage_page == USAGE_PAGE_GENERIC
+                                            && matches!(
+                                                usage,
+                                                0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 | 0x39
+                                            ))
+                                            || (cap.usage_page == USAGE_PAGE_SIMULATION
+                                                && matches!(usage, 0xC4 | 0xC5));
+                                        if keep {
                                             axes.push(AxisCapInfo {
+                                                usage_page: cap.usage_page,
                                                 usage,
                                                 report_id: cap.report_id,
                                                 logical_min: cap.logical_min,
@@ -1767,20 +1849,21 @@ mod win_impl {
             return None;
         }
         let report_id = report[0];
-        let find_cap = |usage: u16| -> Option<AxisCapInfo> {
-            dev.axes
-                .iter()
-                .copied()
-                .find(|a| a.usage == usage && (a.report_id == report_id || a.report_id == 0))
+        let find_cap = |usage_page: u16, usage: u16| -> Option<AxisCapInfo> {
+            dev.axes.iter().copied().find(|a| {
+                a.usage_page == usage_page
+                    && a.usage == usage
+                    && (a.report_id == report_id || a.report_id == 0)
+            })
         };
 
-        let read_val = |usage: u16| -> Option<(u32, AxisCapInfo)> {
-            let cap = find_cap(usage)?;
+        let read_val_on_page = |usage_page: u16, usage: u16| -> Option<(u32, AxisCapInfo)> {
+            let cap = find_cap(usage_page, usage)?;
             let mut val: u32 = 0;
             let st = unsafe {
                 (hid.get_usage_value)(
                     HIDP_INPUT,
-                    USAGE_PAGE_GENERIC,
+                    usage_page,
                     0,
                     usage,
                     &mut val,
@@ -1795,6 +1878,7 @@ mod win_impl {
                 None
             }
         };
+        let read_val = |usage: u16| read_val_on_page(USAGE_PAGE_GENERIC, usage);
 
         // Read active buttons on HID Button Usage Page (0x09)
         scratch.clear();
@@ -1819,6 +1903,10 @@ mod win_impl {
         if x_val.is_none() && y_val.is_none() && btn_st != HIDP_STATUS_SUCCESS {
             return None;
         }
+
+        let sim_lt_val = read_val_on_page(USAGE_PAGE_SIMULATION, 0xC5);
+        let sim_rt_val = read_val_on_page(USAGE_PAGE_SIMULATION, 0xC4);
+        let has_sim_triggers = sim_lt_val.is_some() || sim_rt_val.is_some();
 
         let mut buttons: u16 = 0;
         let mut l2_digital = false;
@@ -1854,6 +1942,41 @@ mod win_impl {
                         8 => r2_digital = true,    // ZR
                         9 => buttons |= BTN_BACK,  // Minus
                         10 => buttons |= BTN_START, // Plus
+                        _ => {}
+                    },
+                    HidControllerKind::XboxModernBt => match b {
+                        1 => buttons |= BTN_A,
+                        2 => buttons |= BTN_B,
+                        4 => buttons |= BTN_X,
+                        5 => buttons |= BTN_Y,
+                        7 => buttons |= BTN_LB,
+                        8 => buttons |= BTN_RB,
+                        11 => buttons |= BTN_BACK,
+                        12 => buttons |= BTN_START,
+                        _ => {}
+                    },
+                    HidControllerKind::XInputFallback if has_sim_triggers => match b {
+                        // Modern Xbox BLE/xinputhid descriptor with Simulation Brake/Accelerator triggers
+                        1 => buttons |= BTN_A,
+                        2 => buttons |= BTN_B,
+                        4 => buttons |= BTN_X,
+                        5 => buttons |= BTN_Y,
+                        7 => buttons |= BTN_LB,
+                        8 => buttons |= BTN_RB,
+                        11 => buttons |= BTN_BACK,
+                        12 => buttons |= BTN_START,
+                        _ => {}
+                    },
+                    HidControllerKind::XInputFallback => match b {
+                        // Classic Windows xusb22.sys `&IG_xx` USB Xbox descriptor (10 buttons)
+                        1 => buttons |= BTN_A,
+                        2 => buttons |= BTN_B,
+                        3 => buttons |= BTN_X,
+                        4 => buttons |= BTN_Y,
+                        5 => buttons |= BTN_LB,
+                        6 => buttons |= BTN_RB,
+                        7 => buttons |= BTN_BACK,
+                        8 => buttons |= BTN_START,
                         _ => {}
                     },
                     _ => match b {
@@ -1901,7 +2024,40 @@ mod win_impl {
                 | HidControllerKind::SonyOther
         );
 
-        let (rx, ry, mut lt, mut rt) = if is_sony || (z_val.is_some() && rz_val.is_some()) {
+        let (rx, ry, mut lt, mut rt) = if has_sim_triggers {
+            // Modern Xbox Wireless/BLE HID: Z (0x32) = RS X, Rz (0x35) = RS Y,
+            // Simulation Controls Brake (0xC5) = LT, Accelerator (0xC4) = RT
+            let rs_x = z_val
+                .map(|(v, c)| normalize_hid_stick(v, c.logical_min, c.logical_max, c.bit_size, 0.18, false))
+                .unwrap_or(0.0);
+            let rs_y = rz_val
+                .map(|(v, c)| normalize_hid_stick(v, c.logical_min, c.logical_max, c.bit_size, 0.18, true))
+                .unwrap_or(0.0);
+            let trig_l = sim_lt_val
+                .map(|(v, c)| normalize_hid_trigger(v, c.logical_min, c.logical_max, c.bit_size))
+                .unwrap_or(0.0);
+            let trig_r = sim_rt_val
+                .map(|(v, c)| normalize_hid_trigger(v, c.logical_min, c.logical_max, c.bit_size))
+                .unwrap_or(0.0);
+            (rs_x, rs_y, trig_l, trig_r)
+        } else if dev.kind == HidControllerKind::XInputFallback
+            && z_val.is_some()
+            && rz_val.is_none()
+            && (rx_val.is_some() || ry_val.is_some())
+        {
+            // Classic Windows `xusb22.sys` `&IG_xx` USB Xbox HID layout (Issue #261):
+            // Rx (0x33) / Ry (0x34) = Right Stick; Z (0x32) = combined LT (+) / RT (-) axis.
+            let rs_x = rx_val
+                .map(|(v, c)| normalize_hid_stick(v, c.logical_min, c.logical_max, c.bit_size, 0.18, false))
+                .unwrap_or(0.0);
+            let rs_y = ry_val
+                .map(|(v, c)| normalize_hid_stick(v, c.logical_min, c.logical_max, c.bit_size, 0.18, true))
+                .unwrap_or(0.0);
+            let (trig_l, trig_r) = z_val
+                .map(|(v, c)| split_xinput_combined_z_triggers(v, c.logical_min, c.logical_max, c.bit_size))
+                .unwrap_or((0.0, 0.0));
+            (rs_x, rs_y, trig_l, trig_r)
+        } else if is_sony || (z_val.is_some() && rz_val.is_some()) {
             // Sony & standard HID gamepads: Z (0x32) = RS X, Rz (0x35) = RS Y, Rx (0x33) = L2, Ry (0x34) = R2
             let rs_x = z_val
                 .map(|(v, c)| normalize_hid_stick(v, c.logical_min, c.logical_max, c.bit_size, 0.18, false))
@@ -1956,7 +2112,7 @@ mod win_impl {
             return None;
         }
         match dev.kind {
-            HidControllerKind::SkipXInput | HidControllerKind::SkipNonGamepad => None,
+            HidControllerKind::SkipNonGamepad => None,
             HidControllerKind::ValveSteamClassic => parse_valve_steam_classic_report(report)
                 .or_else(|| dev.ble_state.apply_report(report)),
             HidControllerKind::ValveSteamTriton => parse_valve_steam_triton_report(report),
@@ -1991,6 +2147,7 @@ mod win_impl {
             }
             HidControllerKind::SonyOther
             | HidControllerKind::XboxModernBt
+            | HidControllerKind::XInputFallback
             | HidControllerKind::Generic => {
                 hid.and_then(|h| parse_hid_via_hidp(h, dev, report, scratch))
             }
@@ -2028,6 +2185,7 @@ mod win_impl {
                                 shared.snap = GamepadSnapshot::default();
                                 shared.active_device = 0;
                                 shared.active_is_valve_steam = false;
+                                shared.active_is_xinput_fallback = false;
                                 cvar.notify_one();
                             }
                         }
@@ -2122,10 +2280,7 @@ mod win_impl {
                         st.devices.len() - 1
                     }
                 };
-                if matches!(
-                    st.devices[dev_idx].kind,
-                    HidControllerKind::SkipXInput | HidControllerKind::SkipNonGamepad
-                ) {
+                if matches!(st.devices[dev_idx].kind, HidControllerKind::SkipNonGamepad) {
                     return;
                 }
 
@@ -2139,6 +2294,8 @@ mod win_impl {
                     st.devices[dev_idx].kind,
                     HidControllerKind::ValveSteamClassic | HidControllerKind::ValveSteamTriton
                 );
+                let is_xinput_fallback =
+                    matches!(st.devices[dev_idx].kind, HidControllerKind::XInputFallback);
                 let parsed = parse_hid_report(
                     st.hid.as_ref(),
                     &mut st.devices[dev_idx],
@@ -2154,13 +2311,18 @@ mod win_impl {
                 let dev = &mut st.devices[dev_idx];
                 let changed = (has_in && (!dev.last_had_input || snap.differs_visibly(&dev.last_snap)))
                     || (!has_in && dev.last_had_input);
-                let heartbeat_due = dev.last_seen_push.elapsed() >= Duration::from_secs(2);
+                // XInputFallback (`&IG_`) devices do not push idle heartbeats so a quiet Xbox
+                // controller adds zero contention while XInput tracks connection state.
+                let heartbeat_due =
+                    !is_xinput_fallback && dev.last_seen_push.elapsed() >= Duration::from_secs(2);
 
                 if changed || heartbeat_due {
                     dev.last_seen_push = now;
                     let (lock, cvar) = &*st.shared;
                     if let Ok(mut shared) = lock.lock() {
-                        shared.last_packet_at = Some(now);
+                        if !is_xinput_fallback || changed {
+                            shared.last_packet_at = Some(now);
+                        }
                         if changed {
                             dev.last_snap = snap;
                             dev.last_had_input = has_in;
@@ -2168,6 +2330,7 @@ mod win_impl {
                                 shared.snap = snap;
                                 shared.active_device = h_key;
                                 shared.active_is_valve_steam = is_valve_steam;
+                                shared.active_is_xinput_fallback = is_xinput_fallback;
                                 if has_in {
                                     shared.last_input_at = Some(now);
                                 }
@@ -2445,8 +2608,15 @@ mod win_impl {
                 }
             }
 
-            // Read latest Raw Input HID state (PS5 DualSense, PS4 DualShock 4, Switch Pro, Valve Steam, DirectInput)
-            let (hid_snap, hid_last_input_at, hid_connected, hid_is_valve_steam) = {
+            // Read latest Raw Input HID state (PS5 DualSense, PS4 DualShock 4, Switch Pro, Valve Steam, DirectInput,
+            // plus `&IG_` XInput fallback when a zombie XInput slot emits all-zero packets — Issue #261)
+            let (
+                hid_snap,
+                hid_last_input_at,
+                hid_connected,
+                hid_is_valve_steam,
+                hid_is_xinput_fallback,
+            ) = {
                 let (lock, _) = &*hid_shared;
                 if let Ok(guard) = lock.lock() {
                     let recent_pkt = guard
@@ -2458,9 +2628,10 @@ mod win_impl {
                         guard.last_input_at,
                         recent_pkt,
                         guard.active_is_valve_steam,
+                        guard.active_is_xinput_fallback,
                     )
                 } else {
-                    (GamepadSnapshot::default(), None, false, false)
+                    (GamepadSnapshot::default(), None, false, false, false)
                 }
             };
 
@@ -2502,30 +2673,27 @@ mod win_impl {
             let xinput_very_recent = last_xinput_input_at
                 .map(|t| now.saturating_duration_since(t) < Duration::from_millis(350))
                 .unwrap_or(false);
+            let xinput_healthy_recent = last_xinput_input_at
+                .map(|t| now.saturating_duration_since(t) < Duration::from_millis(1500))
+                .unwrap_or(false);
             let steam_desktop_emulating_km = hid_is_valve_steam
                 && !xinput_very_recent
                 && crate::input_hook::has_recent_key_or_click(600)
                 && !crate::game_detect::is_game_active();
-            let effective_hid_snap = if steam_desktop_emulating_km {
-                GamepadSnapshot::default()
-            } else {
-                hid_snap
-            };
-            let mut best_snap = if xinput_snap.has_input() {
-                xinput_snap
-            } else if effective_hid_snap.has_input() && !xinput_very_recent {
-                effective_hid_snap
-            } else if xinput_connected && xinput_very_recent {
-                xinput_snap
-            } else if hid_connected {
-                effective_hid_snap
-            } else {
-                xinput_snap
-            };
+            let (mut best_snap, accept_hid_ts) = arbitrate_windows_gamepad_snapshot(
+                xinput_connected,
+                xinput_snap,
+                xinput_very_recent,
+                xinput_healthy_recent,
+                hid_connected,
+                hid_snap,
+                hid_is_xinput_fallback,
+                steam_desktop_emulating_km,
+            );
 
             if best_snap.has_input() {
                 last_input_at = Some(now);
-            } else if !steam_desktop_emulating_km {
+            } else if accept_hid_ts {
                 if let Some(hid_t) = hid_last_input_at {
                     if last_input_at.map(|t| hid_t > t).unwrap_or(true) {
                         last_input_at = Some(hid_t);
@@ -2572,6 +2740,17 @@ fn parse_sysfs_hex_u16(raw: &str) -> Option<u16> {
     u16::from_str_radix(trimmed, 16).ok()
 }
 
+/// Parses `/sys/class/input/jsN/device/capabilities/key` and returns `true` only when the device
+/// declares joystick (`0x120..=0x12f`), gamepad (`0x130..=0x13f`), D-pad (`0x220..=0x223`), or
+/// `BTN_TRIGGER_HAPPY` (`0x2c0..=0x2e7`) buttons. Virtual pointer devices never declare those.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn sysfs_key_cap_has_gamepad_buttons(raw: &str, bits_per_long: usize) -> bool {
+    (0x120..=0x13f)
+        .chain(0x220..=0x223)
+        .chain(0x2c0..=0x2e7)
+        .any(|code| crate::input_hook::sysfs_cap_has_bit(raw, code, bits_per_long))
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn looks_like_cad_spacemouse_name(raw_name: &str) -> bool {
     let lower = raw_name.trim().to_ascii_lowercase();
@@ -2605,6 +2784,20 @@ mod linux_impl {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter};
+
+    /// `true` only for nodes whose kernel key capabilities include real gamepad / joystick buttons
+    /// (`BTN_JOYSTICK`, `BTN_GAMEPAD` or `BTN_DPAD_UP` families). Virtual mice that the kernel also
+    /// exposes as `/dev/input/jsN` (keyd virtual pointer, mouce fake mouse, …) only carry
+    /// `BTN_LEFT/RIGHT/…` and must never be opened, otherwise ordinary mouse movement is
+    /// mistaken for stick input and the pet permanently holds a gamepad instead of a keyboard.
+    fn linux_js_is_real_gamepad(idx: usize) -> bool {
+        let caps = std::fs::read_to_string(format!(
+            "/sys/class/input/js{}/device/capabilities/key",
+            idx
+        ))
+        .unwrap_or_default();
+        crate::gamepad::sysfs_key_cap_has_gamepad_buttons(&caps, usize::BITS as usize)
+    }
 
     fn linux_js_is_cad_spacemouse(idx: usize) -> bool {
         let base = format!("/sys/class/input/js{}/device", idx);
@@ -2651,6 +2844,9 @@ mod linux_impl {
                 last_scan = Instant::now();
                 for idx in 0..4 {
                     if linux_js_is_cad_spacemouse(idx) {
+                        continue;
+                    }
+                    if !linux_js_is_real_gamepad(idx) {
                         continue;
                     }
                     let path = format!("/dev/input/js{}", idx);
@@ -3763,6 +3959,138 @@ mod tests {
             super::win_impl::classify_hid_device(r"\\?\HID#VID_1532&PID_0084#1", 0x1532, 0x0084, 0xFF00),
             HidControllerKind::SkipNonGamepad
         );
+        // Issue #261: Xbox `&IG_` HID devices are classified as XInputFallback (never permanently skipped)
+        assert_eq!(
+            super::win_impl::classify_hid_device(
+                r"\\?\HID#VID_045E&PID_02FF&IG_00#7&1234",
+                0x045E,
+                0x02FF,
+                0x0001
+            ),
+            HidControllerKind::XInputFallback
+        );
+        // SpaceMouse is still rejected even if a bizarre path contains IG_
+        assert_eq!(
+            super::win_impl::classify_hid_device(
+                r"\\?\HID#VID_256F&PID_C635&IG_00#1",
+                0x256F,
+                0xC635,
+                0x0001
+            ),
+            HidControllerKind::SkipNonGamepad
+        );
+    }
+
+    #[test]
+    fn issue_261_xinput_combined_z_triggers_and_zombie_fallback_arbitration() {
+        // Classic xusb22.sys 16-bit unsigned combined Z axis (0..=65535, center 32768)
+        assert_eq!(super::split_xinput_combined_z_triggers(32768, 0, 65535, 16), (0.0, 0.0));
+        assert_eq!(super::split_xinput_combined_z_triggers(34000, 0, 65535, 16), (0.0, 0.0));
+        assert_eq!(super::split_xinput_combined_z_triggers(31500, 0, 65535, 16), (0.0, 0.0));
+        let (lt_full, rt_zero) = super::split_xinput_combined_z_triggers(65408, 0, 65535, 16);
+        assert!(lt_full > 0.99 && rt_zero == 0.0);
+        let (lt_zero, rt_full) = super::split_xinput_combined_z_triggers(128, 0, 65535, 16);
+        assert!(lt_zero == 0.0 && rt_full > 0.99);
+
+        let zero = super::GamepadSnapshot::default();
+        let usb_hid = super::GamepadSnapshot {
+            lx: -0.75,
+            ly: 0.65,
+            buttons: BTN_A,
+            ..Default::default()
+        };
+        let xinput_live = super::GamepadSnapshot {
+            lt: 1.0,
+            rt: 1.0,
+            buttons: BTN_B,
+            ..Default::default()
+        };
+
+        // Scenario 1 (Issue #261): Bluetooth zombie XInput slot connected with all zeros,
+        // while USB `&IG_00` HID delivers real stick/button input -> fallback takes over immediately!
+        let (chosen, accept_ts) = super::arbitrate_windows_gamepad_snapshot(
+            true,
+            zero,
+            false,
+            false,
+            true,
+            usb_hid,
+            true,
+            false,
+        );
+        assert_eq!(chosen, usb_hid);
+        assert!(accept_ts);
+
+        // Scenario 2: Healthy single-channel Xbox controller where XInput is active -> XInput wins
+        // (preserving simultaneous LT + RT) and `&IG_` twin is suppressed.
+        let (chosen2, accept_ts2) = super::arbitrate_windows_gamepad_snapshot(
+            true,
+            xinput_live,
+            true,
+            true,
+            true,
+            usb_hid,
+            true,
+            false,
+        );
+        assert_eq!(chosen2, xinput_live);
+        assert!(!accept_ts2);
+
+        // Scenario 3: Healthy Xbox controller briefly returns to neutral (within 1.5s healthy window)
+        // -> `&IG_` fallback stays suppressed so it cannot re-trigger stale state.
+        let (chosen3, accept_ts3) = super::arbitrate_windows_gamepad_snapshot(
+            true,
+            zero,
+            false,
+            true,
+            true,
+            usb_hid,
+            true,
+            false,
+        );
+        assert_eq!(chosen3, zero);
+        assert!(!accept_ts3);
+
+        // Scenario 4: Independent non-XInput HID controller (e.g. PS5 DualSense) works even if
+        // an Xbox controller was recently touched (<1.5s ago, >350ms ago).
+        let (chosen4, accept_ts4) = super::arbitrate_windows_gamepad_snapshot(
+            true,
+            zero,
+            false,
+            true,
+            true,
+            usb_hid,
+            false,
+            false,
+        );
+        assert_eq!(chosen4, usb_hid);
+        assert!(accept_ts4);
+    }
+
+    #[test]
+    fn linux_gamepad_filter_rejects_virtual_pointer_joysticks() {
+        // "keyd virtual pointer" / "mouce-library-fake-mouse" on Ubuntu 26.04: mouse buttons only.
+        assert!(!crate::gamepad::sysfs_key_cap_has_gamepad_buttons("ff0000 0 0 0 0", 64));
+        assert!(!crate::gamepad::sysfs_key_cap_has_gamepad_buttons("70000 0 0 0 0", 64));
+        assert!(!crate::gamepad::sysfs_key_cap_has_gamepad_buttons("", 64));
+        // Linux input-event-codes.h: BTN_TRIGGER=0x120, BTN_SOUTH=0x130.
+        assert!(crate::gamepad::sysfs_key_cap_has_gamepad_buttons("100000000 0 0 0 0", 64));
+        assert!(crate::gamepad::sysfs_key_cap_has_gamepad_buttons("1000000000000 0 0 0 0", 64));
+        assert!(crate::gamepad::sysfs_key_cap_has_gamepad_buttons("1 0 0 0 0 0 0 0 0 0", 32));
+        assert!(crate::gamepad::sysfs_key_cap_has_gamepad_buttons("10000 0 0 0 0 0 0 0 0 0", 32));
+        // sysfs prints the MOST-significant word first, so the low word comes last.
+        // D-pad buttons (544..547) sit in word 8, bits 32..35.
+        assert!(crate::gamepad::sysfs_key_cap_has_gamepad_buttons("ffff00000000 0 0 0 0 0 0 0 0", 64));
+        // Same bits in the 32-bit word layout (word 17, bits 0..3).
+        assert!(crate::gamepad::sysfs_key_cap_has_gamepad_buttons(
+            "ffff 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
+            32
+        ));
+        // BTN_TRIGGER_HAPPY1 (0x2c0 = 704 = word 11 bit 0 on 64-bit) for flight/arcade sticks.
+        assert!(crate::gamepad::sysfs_key_cap_has_gamepad_buttons(
+            "1 0 0 0 0 0 0 0 0 0 0 0",
+            64
+        ));
     }
 
     #[test]

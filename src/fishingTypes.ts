@@ -62,7 +62,10 @@ export type FishingMenuCommand =
   | { action: 'feed-treat'; flavor: FishingTreatFlavor }
   | { action: 'toggle-crown'; wear?: boolean }
   | { action: 'toggle-gold-rod'; use?: boolean }
-  | { action: 'summon-test'; catchId?: FishingCatchId };
+  | { action: 'summon-test'; catchId?: FishingCatchId }
+  | { action: 'cafe-start' }
+  | { action: 'cafe-stop' }
+  | { action: 'cafe-toggle' };
 
 export interface DesktopFishingCallbacks {
   onSnapshotChange(snapshot: FishingSnapshot): void;

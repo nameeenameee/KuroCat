@@ -175,7 +175,6 @@ let initialKnittingSyncedFromHost = false;
 let knittingHydrated = false;
 
 function shouldUseGamepadNow(): boolean {
-  if (isNonCatBreedId(currentSkin.id)) return false;
   if (currentGamepadMode === 'on') return true;
   if (currentGamepadMode === 'off') return false;
   return liveGamepadActive;

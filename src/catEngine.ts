@@ -448,11 +448,11 @@ export class KuroCatEngine {
   private readonly nameTag2d = new CatNameTag2D();
 
   private isAnimeSprite2DBreed(): boolean {
-    return this.catBreed === 'dafeiyu' || this.animeChibi.isActive();
+    return this.catBreed === 'dafeiyu' || Boolean(this.animeChibi?.isActive());
   }
 
   private activeAnimeRenderer(): DaFeiYuRenderer | AnimeChibi2DRenderer {
-    return this.animeChibi.isActive() ? this.animeChibi : this.dafeiyu;
+    return this.animeChibi?.isActive() ? this.animeChibi : this.dafeiyu;
   }
 
   private isFoundationRgbKeyboard(): boolean {
@@ -586,6 +586,85 @@ export class KuroCatEngine {
     this.chromaKeyBg = next;
     this.kbCacheKey = '';
     this.wakeAction();
+  }
+
+  /**
+   * Captures a transparent PNG snapshot of the current 2D cat/character, worn 2D accessories,
+   * and keyboard/peripheral in a single synchronous render, then restores live state immediately.
+   */
+  public capturePoseDataUrl(
+    pose: 'exhausted' | 'sleep' | 'happy' | 'current' = 'exhausted',
+  ): string {
+    const prevBg = this.chromaKeyBg;
+    const prevAsleep = this.asleep;
+    const prevSleepAmount = this.sleepAmount;
+    const prevPetEnergy = this.petEnergy;
+    let dataUrl = '';
+    try {
+      this.chromaKeyBg = null;
+      if (pose === 'exhausted' || pose === 'sleep') {
+        this.asleep = true;
+        this.sleepAmount = 1;
+      } else if (pose === 'happy') {
+        this.asleep = false;
+        this.sleepAmount = 0;
+        this.petEnergy = Math.max(this.petEnergy, 0.9);
+      }
+      this.render();
+
+      const w = this.canvas.width;
+      const h = this.canvas.height;
+      const scratch = document.createElement('canvas');
+      scratch.width = w;
+      scratch.height = h;
+      const sctx = scratch.getContext('2d');
+      if (sctx && w > 0 && h > 0) {
+        sctx.drawImage(this.canvas, 0, 0);
+        const imgData = sctx.getImageData(0, 0, w, h).data;
+        let minX = w;
+        let minY = h;
+        let maxX = 0;
+        let maxY = 0;
+        for (let y = 0; y < h; y += 2) {
+          const row = y * w * 4;
+          for (let x = 0; x < w; x += 2) {
+            if (imgData[row + x * 4 + 3] > 28) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        if (maxX > minX + 12 && maxY > minY + 12) {
+          const pad = 6;
+          const cx = Math.max(0, minX - pad);
+          const cy = Math.max(0, minY - pad);
+          const cw = Math.min(w - cx, maxX - minX + pad * 2);
+          const ch = Math.min(h - cy, maxY - minY + pad * 2);
+          const cropped = document.createElement('canvas');
+          cropped.width = cw;
+          cropped.height = ch;
+          const cctx = cropped.getContext('2d');
+          if (cctx) {
+            cctx.drawImage(scratch, cx, cy, cw, ch, 0, 0, cw, ch);
+            dataUrl = cropped.toDataURL('image/png');
+          }
+        }
+        if (!dataUrl) {
+          dataUrl = scratch.toDataURL('image/png');
+        }
+      } else {
+        dataUrl = this.canvas.toDataURL('image/png');
+      }
+    } finally {
+      this.chromaKeyBg = prevBg;
+      this.asleep = prevAsleep;
+      this.sleepAmount = prevSleepAmount;
+      this.petEnergy = prevPetEnergy;
+      this.render();
+    }
+    return dataUrl;
   }
 
   // ---- Interactive "喂猫条" (Churu Cat Treat) Public API & 2D Engine ----
@@ -2138,6 +2217,11 @@ export class KuroCatEngine {
         cursorPt = { x: rawX, y: rawY };
       }
     }
+    const gamepadLimbs =
+      this.gamepadActive && !this.privacyMode && this.peekAmount < 0.22
+        ? this.computeGamepad2DLimbs()
+        : null;
+    const mouseAllowed = this.mouseVisible && !this.gamepadActive;
     return {
       logicalW: this.logicalW,
       kbCenterX: this.kbCenterX,
@@ -2149,10 +2233,10 @@ export class KuroCatEngine {
       mouseBtnY: this.pad.enabled && !this.tabletActive ? padPoint.y : my + localBtnX * s + localBtnY * c,
       cursor: cursorPt,
       mouseNX: this.keyboardOrientation === 'cat' ? 1 - this.lastMouseNX : this.lastMouseNX,
-      mouseLeft: this.mouseVisible ? this.mouseLeftDown : false,
-      mouseRight: this.mouseVisible ? this.mouseRightDown : false,
-      mouseActiveAt: this.mouseVisible ? this.lastMouseMoveAt : -10000,
-      mouseClickAt: this.mouseVisible ? this.lastMouseClickAt : -10000,
+      mouseLeft: mouseAllowed ? this.mouseLeftDown : false,
+      mouseRight: mouseAllowed ? this.mouseRightDown : false,
+      mouseActiveAt: mouseAllowed ? this.lastMouseMoveAt : -10000,
+      mouseClickAt: mouseAllowed ? this.lastMouseClickAt : -10000,
       petEnergy: this.petEnergy,
       privacyMode: this.privacyMode,
       privacyTypingAt: this.privacyTypingAt,
@@ -2162,6 +2246,15 @@ export class KuroCatEngine {
       peekAmount: Math.max(0, Math.min(1, this.peekAmount)),
       thinkingAmt: this.thinkAmt,
       thinkingPhase: this.thinkPhase,
+      gamepadActive: this.gamepadActive,
+      gamepadLeftHand: gamepadLimbs?.left ?? null,
+      gamepadRightHand: gamepadLimbs?.right ?? null,
+      gamepadTailTarget: gamepadLimbs?.tail ?? null,
+      gamepadTailKey: gamepadLimbs?.tailKey ?? '',
+      gamepadStickX: this.gpSmLx,
+      gamepadStickY: this.gpSmLy,
+      gamepadInputLive: this.gpInputLive,
+      gamepadLastInputAt: this.gpLastInputAt,
     };
   }
 
@@ -5111,6 +5204,31 @@ export class KuroCatEngine {
       : 0;
     this.earPerkSpring.step(earTarget, dt);
 
+    if (this.gamepadActive) {
+      this.gpClock += dt;
+      const stickFollow = 1 - Math.exp(-30 * dt);
+      this.gpSmLx += (this.gpTarget.lx - this.gpSmLx) * stickFollow;
+      this.gpSmLy += (this.gpTarget.ly - this.gpSmLy) * stickFollow;
+      this.gpSmRx += (this.gpTarget.rx - this.gpSmRx) * stickFollow;
+      this.gpSmRy += (this.gpTarget.ry - this.gpSmRy) * stickFollow;
+      this.gpSmLt += (this.gpTarget.lt - this.gpSmLt) * stickFollow;
+      this.gpSmRt += (this.gpTarget.rt - this.gpSmRt) * stickFollow;
+
+      const btnDown = 1 - Math.exp(-48 * dt);
+      const btnUp = 1 - Math.exp(-20 * dt);
+      let anyBtn = 0;
+      for (let i = 0; i < 12; i++) {
+        const down = (this.gpTarget.buttons & (1 << i)) !== 0 ? 1 : 0;
+        const cur = this.gpBtnAnim[i];
+        const next = cur + (down - cur) * (down ? btnDown : btnUp);
+        this.gpBtnAnim[i] = !down && next < 0.002 ? 0 : next;
+        if (this.gpBtnAnim[i] > anyBtn) anyBtn = this.gpBtnAnim[i];
+      }
+      this.gpBounce = Math.max(0, this.gpBounce - dt * 5.4);
+      this.gpTapL = Math.max(0, this.gpTapL - dt * 9.0);
+      this.gpTapR = Math.max(0, this.gpTapR - dt * 9.0);
+    }
+
     if (this.isAnimeSprite2DBreed()) {
       const anime = this.activeAnimeRenderer();
       if (this.fishing2dHook && !this.treatActive) {
@@ -5258,31 +5376,6 @@ export class KuroCatEngine {
       while (this.tabletStrokes.length > 0 && now - this.tabletStrokes[0].at > 1380) {
         this.tabletStrokes.shift();
       }
-    }
-
-    if (this.gamepadActive && isCatMode) {
-      this.gpClock += dt;
-      const stickFollow = 1 - Math.exp(-30 * dt);
-      this.gpSmLx += (this.gpTarget.lx - this.gpSmLx) * stickFollow;
-      this.gpSmLy += (this.gpTarget.ly - this.gpSmLy) * stickFollow;
-      this.gpSmRx += (this.gpTarget.rx - this.gpSmRx) * stickFollow;
-      this.gpSmRy += (this.gpTarget.ry - this.gpSmRy) * stickFollow;
-      this.gpSmLt += (this.gpTarget.lt - this.gpSmLt) * stickFollow;
-      this.gpSmRt += (this.gpTarget.rt - this.gpSmRt) * stickFollow;
-
-      const btnDown = 1 - Math.exp(-48 * dt);
-      const btnUp = 1 - Math.exp(-20 * dt);
-      let anyBtn = 0;
-      for (let i = 0; i < 12; i++) {
-        const down = (this.gpTarget.buttons & (1 << i)) !== 0 ? 1 : 0;
-        const cur = this.gpBtnAnim[i];
-        const next = cur + (down - cur) * (down ? btnDown : btnUp);
-        this.gpBtnAnim[i] = !down && next < 0.002 ? 0 : next;
-        if (this.gpBtnAnim[i] > anyBtn) anyBtn = this.gpBtnAnim[i];
-      }
-      this.gpBounce = Math.max(0, this.gpBounce - dt * 5.4);
-      this.gpTapL = Math.max(0, this.gpTapL - dt * 9.0);
-      this.gpTapR = Math.max(0, this.gpTapR - dt * 9.0);
     }
 
     // Floating sleepy comic "Z" particles when asleep (stop spawning shortly before 0 FPS
@@ -5929,21 +6022,25 @@ export class KuroCatEngine {
       }
       ctx.restore();
 
-      // Layer 2: Mini mouse & mechanical keyboard (slide & fade cleanly away in Edge Peek Mode)
+      // Layer 2: Pro Gamepad OR Mini mouse & mechanical keyboard (slide & fade cleanly away in Edge Peek Mode)
       if (peekP < 0.78) {
-        ctx.save();
-        if (peekP > 0.01) {
-          ctx.globalAlpha = Math.max(0, 1 - peekP * 1.35);
-          ctx.translate(0, peekP * 54);
+        if (this.gamepadActive) {
+          this.drawGamepad2D(ctx, peekP);
+        } else {
+          ctx.save();
+          if (peekP > 0.01) {
+            ctx.globalAlpha = Math.max(0, 1 - peekP * 1.35);
+            ctx.translate(0, peekP * 54);
+          }
+          if (this.mouseVisible) {
+            this.drawMiniMouse(ctx);
+          }
+          this.drawKeyboard(ctx);
+          if (this.mouseVisible) {
+            this.drawPadClick(ctx);
+          }
+          ctx.restore();
         }
-        if (this.mouseVisible) {
-          this.drawMiniMouse(ctx);
-        }
-        this.drawKeyboard(ctx);
-        if (this.mouseVisible) {
-          this.drawPadClick(ctx);
-        }
-        ctx.restore();
       }
 
       // Layer 3: Keyboard arms & FX fade smoothly out as character hides on the screen edge
@@ -5979,8 +6076,8 @@ export class KuroCatEngine {
         anime.renderEdgePeekHands(ctx, edgeX, midY, isLeft, peekP, now);
       }
 
-      // Layer 5: Keycap bubbles & mouse click badges (hidden while peeking)
-      if (this.showKeyBubbles && !this.privacyMode && peekP < 0.4) {
+      // Layer 5: Keycap bubbles & mouse click badges (hidden while peeking or holding gamepad)
+      if (this.showKeyBubbles && !this.privacyMode && !this.gamepadActive && peekP < 0.4) {
         this.drawKeyBubbles(ctx);
         this.drawMouseBadges(ctx);
       }
@@ -8498,9 +8595,12 @@ export class KuroCatEngine {
   private getGamepad2DAnchor(): { cx: number; cy: number; scaleX: number; scaleY: number } {
     const baseScale = 1.12;
     const sq = this.gpBounce * 0.048;
+    const isDaFeiYu = this.catBreed === 'dafeiyu' && !this.animeChibi.isActive();
+    const cx = isDaFeiYu ? this.getDafeiyuPivotX() : this.catCenterX;
+    const yLift = isDaFeiYu ? 18 : 8;
     return {
-      cx: this.catCenterX,
-      cy: this.kbCenterY - 8 + this.deskHopY * 0.45 + sq * 4.5,
+      cx,
+      cy: this.kbCenterY - yLift + this.deskHopY * 0.45 + sq * 4.5,
       scaleX: baseScale * (1 + sq * 0.32),
       scaleY: baseScale * (1 - sq * 0.65),
     };

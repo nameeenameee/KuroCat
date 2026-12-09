@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -1138,6 +1138,13 @@ pub fn linux_evdev_to_vk(code: u16) -> Option<u32> {
         125 => 0x5B, // KEY_LEFTMETA (Super/Win)
         126 => 0x5C, // KEY_RIGHTMETA
         127 => 0x5D, // KEY_COMPOSE (Menu)
+        86 => 0xDC,  // KEY_102ND (ISO / ABNT2 extra backslash key, right of ')
+        101 => 0x0D, // KEY_LINEFEED
+        113 => 0xAD, // KEY_MUTE
+        114 => 0xAE, // KEY_VOLUMEDOWN
+        115 => 0xAF, // KEY_VOLUMEUP
+        140 => 0xB7, // KEY_CALC (lights the Calc key on the 108-key layout)
+        164 => 0xB3, // KEY_PLAYPAUSE
         _ => return None,
     };
     Some(vk)
@@ -1482,6 +1489,13 @@ pub fn start_global_hooks(app: AppHandle) {
                             }
                             if !repeat {
                                 KEY_EVENTS_RECEIVED.fetch_add(1, Ordering::Relaxed);
+                                if crate::activity_stats::record_key_press()
+                                    && app.get_webview_window("skill-host").is_some()
+                                    && crate::activity_stats::should_emit_live_tick(1000)
+                                {
+                                    let snap = crate::activity_stats::get_day_snapshot(None);
+                                    let _ = app.emit_to("skill-host", "kuro-activity-tick", snap);
+                                }
                             }
                             emit_input(&app, InputEvent::KeyDown { vk, scan, repeat });
                         }
@@ -1543,6 +1557,13 @@ pub fn start_global_hooks(app: AppHandle) {
                         }
                         if let Some(i) = btn_index(btn) {
                             mouse_down[i] = true;
+                        }
+                        if crate::activity_stats::record_mouse_click()
+                            && app.get_webview_window("skill-host").is_some()
+                            && crate::activity_stats::should_emit_live_tick(1000)
+                        {
+                            let snap = crate::activity_stats::get_day_snapshot(None);
+                            let _ = app.emit_to("skill-host", "kuro-activity-tick", snap);
                         }
                         emit_input(
                             &app,
@@ -6647,12 +6668,44 @@ pub(crate) fn normalize_point_in_monitors(
     }
 }
 
+/// Accepts only plain login names (`[A-Za-z0-9_-]`, 1..=32 chars) before embedding one in a
+/// root shell script. Rejects empty strings and anything containing quoting / metacharacters.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_safe_user_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Builds the root script executed through `pkexec sh -c` by
+/// [`linux_hook::grant_input_access`]. Both arguments must already be validated
+/// (`is_safe_user_name`, digits-only uid). Single quotes inside the script are safe because the
+/// validated values can never contain one.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_input_grant_script(user: &str, uid: &str) -> String {
+    format!(
+        "set -e\n\
+         PATH=\"$PATH:/usr/sbin:/sbin\"\n\
+         usermod -aG input -- '{user}'\n\
+         if command -v setfacl >/dev/null 2>&1; then\n\
+         \x20 for d in /dev/input/event*; do\n\
+         \x20   [ -e \"$d\" ] || continue\n\
+         \x20   setfacl -m u:{uid}:r \"$d\" || true\n\
+         \x20 done\n\
+         fi\n\
+         exit 0\n"
+    )
+}
+
 #[cfg(target_os = "linux")]
 pub mod linux_hook {
     use super::{
         classify_evdev_device, is_wayland_session_env, linux_evdev_to_vk,
         normalize_point_in_monitors, reconcile_x11_cursor_sample, sysfs_key_cap_has_keyboard,
         EvdevDeviceCaps, EvdevTouchpadState, KeySource, RawHookMsg, HOOK_TX,
+        build_input_grant_script, is_safe_user_name,
     };
     use std::cell::RefCell;
     use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr, CString};
@@ -6870,6 +6923,70 @@ pub mod linux_hook {
 
     pub fn is_wayland_input_group_needed() -> bool {
         WAYLAND_NEEDS_INPUT_GROUP.load(Ordering::Relaxed)
+    }
+
+    /// Grants the invoking user read access to `/dev/input/event*` so Wayland `evdev` capture
+    /// works system-wide (#178), without asking the user to type a shell command by hand.
+    ///
+    /// Elevates once through `pkexec` (polkit agent dialog) and runs the returned script as root:
+    /// 1. `usermod -aG input <user>` — persistent across re-login / hot-plug.
+    /// 2. `setfacl -m u:<uid>:r` on the currently present event nodes — takes effect in the
+    ///    *current* session, because the Wayland XRecord loop re-probes evdev every 5s and
+    ///    hot-switches without restarting KuroCat.
+    ///
+    /// Returns `Ok(())` only after a keyboard can actually be opened read-only
+    /// and `Err(message)` when the user cancelled the polkit dialog or the tools are missing.
+    pub fn grant_input_access() -> Result<(), String> {
+        if has_readable_evdev_keyboard() {
+            WAYLAND_NEEDS_INPUT_GROUP.store(false, Ordering::Relaxed);
+            return Ok(());
+        }
+        // Resolve both values from the process identity, never from the USER environment variable.
+        let user = std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|v| is_safe_user_name(v))
+            .ok_or_else(|| "cannot resolve current user name".to_string())?;
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| "cannot resolve current uid".to_string())?;
+        let script = build_input_grant_script(&user, &uid);
+
+        for tool in ["pkexec", "sh", "usermod", "setfacl"] {
+            if !command_exists(tool) {
+                return Err(format!("{tool} not found"));
+            }
+        }
+        let status = std::process::Command::new("pkexec")
+            .args(["sh", "-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("pkexec failed to start: {e}"))?;
+        if status.success() {
+            if !has_readable_evdev_keyboard() {
+                return Err("authorization completed, but no keyboard is readable; re-login may be required".to_string());
+            }
+            WAYLAND_NEEDS_INPUT_GROUP.store(false, Ordering::Relaxed);
+            return Ok(());
+        }
+        match status.code() {
+            Some(126) => Err("cancelled".to_string()),
+            Some(127) => Err("not authorized".to_string()),
+            Some(code) => Err(format!("grant failed with exit code {code}")),
+            None => Err("grant terminated by signal".to_string()),
+        }
     }
 
     pub fn is_evdev_active() -> bool {
@@ -7626,6 +7743,27 @@ pub mod linux_hook {
     }
 
     static LINUX_SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+
+    fn is_executable_file(path: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+
+    fn command_exists(name: &str) -> bool {
+        let in_path = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(name))))
+            .unwrap_or(false);
+        if in_path {
+            return true;
+        }
+        // On Debian / minimal Linux distros, `/usr/sbin` and `/sbin` (where `usermod` lives)
+        // are often omitted from a non-root user's `PATH`, even though `pkexec` runs with root PATH.
+        ["/usr/sbin", "/sbin", "/usr/bin", "/bin"]
+            .iter()
+            .any(|dir| is_executable_file(&std::path::Path::new(dir).join(name)))
+    }
     static LINUX_WAKE_GEN: AtomicU64 = AtomicU64::new(0);
     static LINUX_LOCK_WATCHER_INIT: Once = Once::new();
 
@@ -8594,6 +8732,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn input_grant_script_only_accepts_safe_user_names() {
+        assert!(is_safe_user_name("leebro"));
+        assert!(is_safe_user_name("a-b_C9"));
+        assert!(!is_safe_user_name(""));
+        assert!(!is_safe_user_name("root; reboot"));
+        assert!(!is_safe_user_name("x' $(id) '"));
+        assert!(!is_safe_user_name("a\nb"));
+        assert!(!is_safe_user_name(&"a".repeat(33)));
+
+        let script = build_input_grant_script("leebro", "1000");
+        assert!(script.contains("PATH=\"$PATH:/usr/sbin:/sbin\""));
+        assert!(script.contains("usermod -aG input -- 'leebro'"));
+        assert!(script.contains("setfacl -m u:1000:r \"$d\" || true"));
+        assert!(script.trim_end().ends_with("exit 0"));
+        assert!(script.starts_with("set -e\n"));
+    }
+
+    #[test]
     fn linux_evdev_maps_letters_digits_modifiers_and_numpad() {
         assert_eq!(linux_evdev_to_vk(1), Some(0x1B)); // Esc
         assert_eq!(linux_evdev_to_vk(2), Some(0x31)); // 1
@@ -8611,6 +8767,16 @@ mod tests {
         assert_eq!(linux_evdev_to_vk(87), Some(0x7A)); // F11
         assert_eq!(linux_evdev_to_vk(88), Some(0x7B)); // F12
         assert_eq!(linux_evdev_to_vk(0), None);
+        // Keys that previously never lit up on Linux (Wayland evdev + X11 XRecord share this table).
+        assert_eq!(linux_evdev_to_vk(101), Some(0x0D)); // Line Feed
+        assert_eq!(linux_evdev_to_vk(86), Some(0xDC)); // KEY_102ND (ISO backslash)
+        assert_eq!(linux_evdev_to_vk(113), Some(0xAD)); // Mute
+        assert_eq!(linux_evdev_to_vk(114), Some(0xAE)); // Volume Down
+        assert_eq!(linux_evdev_to_vk(115), Some(0xAF)); // Volume Up
+        assert_eq!(linux_evdev_to_vk(164), Some(0xB3)); // Play/Pause
+        assert_eq!(linux_evdev_to_vk(140), Some(0xB7)); // Calculator
+        assert_eq!(linux_evdev_to_vk(116), None); // KEY_POWER is not a typing key
+        assert_eq!(linux_evdev_to_vk(57), Some(0x20)); // Space
 
         // Wayland session detection & sysfs capabilities/key keyboard classifier (Issue #147)
         assert!(is_wayland_session_env(Some("wayland-0"), None));

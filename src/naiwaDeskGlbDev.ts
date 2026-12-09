@@ -2992,6 +2992,7 @@ export class NaiwaDeskGlbDevOverlay {
     desk.deskGroup.scale.setScalar(this.deskScale);
     desk.deskGroup.position.set(0, this.deskY + deskHopY - peek * 1.65, 0);
     desk.boardGroup.position.set(0.24 + this.boardOffsetX, 0.015, 1.08 + this.boardOffsetZ);
+    desk.setGamepadHome(this.boardOffsetX * 0.45, 1.08 + this.boardOffsetZ);
 
     // 5217 mouse travel outward arc extension (kept cleanly within arm reach on 108 full-size)
     if (layoutId !== 'macbook') {

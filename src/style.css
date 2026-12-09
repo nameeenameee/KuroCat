@@ -547,6 +547,12 @@ html.win7-ulw-mode .floating-side-menu {
   flex-shrink: 0;
 }
 
+.tab-panel[data-tab-panel="appearance"]:not(.hidden),
+.tab-panel[data-tab-panel="interact"]:not(.hidden) {
+  flex: 1 0 auto;
+  min-height: 100%;
+}
+
 .tab-panel.hidden {
   display: none;
 }
@@ -1108,7 +1114,7 @@ html.win7-ulw-mode .floating-side-menu.scheme-a-menu {
 }
 
 .menu-card-sliders .scale-slider-wrap {
-  gap: 2.5px;
+  gap: 6px;
 }
 
 .menu-card-sliders .scale-ticks {
@@ -1201,6 +1207,11 @@ html.win7-ulw-mode .floating-side-menu.scheme-a-menu {
 .breed-card-head .card-title-group {
   flex: 1;
   min-width: 0;
+}
+
+.breed-card-head .card-title-group > .card-title {
+  flex: 0 0 auto;
+  max-width: 60%;
 }
 
 .card-title-group {
@@ -1899,6 +1910,7 @@ html.win7-ulw-mode .floating-side-menu.scheme-a-menu {
 .nametag-switch input:checked + .toggle-track,
 .handover-switch[aria-checked="true"] .toggle-track,
 .inline-switch-btn.is-on .toggle-track,
+.inline-switch-btn[aria-checked="true"] .toggle-track,
 .toggle-row.is-on .toggle-track {
   background: #c8f538;
   border-color: #c8f538;
@@ -1907,6 +1919,7 @@ html.win7-ulw-mode .floating-side-menu.scheme-a-menu {
 .nametag-switch input:checked + .toggle-track .toggle-thumb,
 .handover-switch[aria-checked="true"] .toggle-thumb,
 .inline-switch-btn.is-on .toggle-thumb,
+.inline-switch-btn[aria-checked="true"] .toggle-thumb,
 .toggle-row.is-on .toggle-thumb {
   transform: translateX(13px);
   background: #14161a;
@@ -3528,6 +3541,10 @@ html.win7-ulw-mode .scheme-a-menu #render-mode-row {
   opacity: 0.56;
 }
 
+.interact-mode-tile-wide {
+  grid-column: 1 / -1;
+}
+
 .interact-tile-main {
   flex: 1;
   min-width: 0;
@@ -3614,6 +3631,21 @@ html.win7-ulw-mode .scheme-a-menu #render-mode-row {
   color: #d4f044;
 }
 
+.interact-mode-tile.is-drawer-open {
+  border-color: rgba(212, 240, 68, 0.42);
+  background: rgba(212, 240, 68, 0.06);
+}
+
+/* Fishing & Treat detail drawers: completely hidden when collapsed (opened directly below Row 1 tiles) */
+.interact-inline-drawer,
+.interact-mode-grid > .dafeiyu-fishing-note {
+  grid-column: 1 / -1;
+}
+
+.interact-inline-drawer.is-collapsed {
+  display: none;
+}
+
 .wardrobe-entry-card {
   padding: 9px 10px;
 }
@@ -3698,14 +3730,183 @@ html.win7-ulw-mode .interact-mode-tile {
 .inline-acc-empty.hidden,
 .inline-noncat-note.hidden,
 .inline-wardrobe-bar.hidden,
+.inline-skills-section.hidden,
 .wardrobe-noncat-note.hidden {
   display: none !important;
+}
+
+/* Installed Skills tiles inside Interact tab (matches Fishing / Treat tile & inline drawer UI 1:1) */
+.inline-skills-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 3px;
+}
+
+.inline-skills-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+.inline-skills-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(210, 218, 232, 0.7);
+}
+
+.inline-skills-grid {
+  margin-bottom: 0;
+}
+
+.inline-skill-tile.is-paused {
+  opacity: 0.62;
+}
+
+.inline-skill-tile.is-drawer-open {
+  border-color: rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.075);
+}
+
+.inline-skill-tile .interact-tile-gear.is-open svg {
+  color: #f4f6fb;
+}
+
+.inline-skill-tile-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: rgba(167, 139, 250, 0.16);
+  color: #d4c4ff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.inline-skill-tile-icon svg {
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+
+.inline-skill-drawer {
+  grid-column: 1 / -1;
+  gap: 7px;
+  padding: 8px 10px;
+  border-color: rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.inline-skill-drawer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inline-skill-drawer-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.inline-skill-code-tag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9.5px;
+  color: rgba(206, 214, 228, 0.56);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inline-skill-drawer-actions {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+}
+
+.inline-skill-drawer-open-btn,
+.inline-skill-drawer-del-btn {
+  height: 27px;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+
+.inline-skill-drawer-open-btn {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f2f5fb;
+  padding: 0 10px;
+}
+
+.inline-skill-drawer-open-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.inline-skill-drawer-del-btn {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(218, 224, 236, 0.78);
+  padding: 0 10px;
+}
+
+.inline-skill-drawer-del-btn:hover {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.36);
+  color: #fca5a5;
+}
+
+.inline-skill-drawer-del-btn.is-confirm {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: rgba(248, 113, 113, 0.65);
+  color: #fecaca;
+}
+
+.inline-skill-toggle {
+  flex: 0 0 auto;
 }
 
 .inline-wardrobe-strip {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  margin-top: auto;
+  position: sticky;
+  bottom: 0;
+  z-index: 6;
+  padding-top: 10px;
+  padding-bottom: 2px;
+  background: linear-gradient(
+    180deg,
+    rgba(20, 22, 27, 0) 0%,
+    rgba(20, 22, 27, 0.94) 22%,
+    rgba(20, 22, 27, 0.99) 100%
+  );
+}
+
+html.win7-ulw-mode .inline-wardrobe-strip {
+  background: #17191f;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 7px;
+}
+
+#btn-inline-skin-import-toggle.is-open,
+#btn-inline-skill-import-toggle.is-open {
+  background: rgba(212, 240, 68, 0.16);
+  border-color: rgba(212, 240, 68, 0.55);
+  color: #e6ff70;
 }
 
 .inline-wardrobe-bar {
@@ -3828,6 +4029,29 @@ html.win7-ulw-mode .interact-mode-tile {
   border-color: rgba(255, 255, 255, 0.18);
 }
 
+.inline-builtin-breeds-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.inline-builtin-breeds-wrap.is-collapsed {
+  gap: 0;
+}
+
+.inline-builtin-breeds-wrap.is-collapsed .inline-sub-chevron {
+  transform: rotate(-90deg);
+}
+
+.inline-builtin-breeds-wrap.is-collapsed .breed-chips {
+  display: none !important;
+}
+
+.inline-builtin-breeds-wrap.is-collapsed + .inline-imported-skins-wrap {
+  margin-top: 4px;
+  padding-top: 6px;
+}
+
 .inline-imported-skins-wrap {
   margin-top: 7px;
   padding-top: 7px;
@@ -3850,6 +4074,7 @@ html.win7-ulw-mode .interact-mode-tile {
 }
 
 #breed-card.is-collapsed .inline-import-drawer,
+#breed-card.is-collapsed .inline-builtin-breeds-wrap,
 #breed-card.is-collapsed .inline-imported-skins-wrap {
   display: none !important;
 }
@@ -3878,38 +4103,15 @@ html.win7-ulw-mode .interact-mode-tile {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 152px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding-right: 2px;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
-}
-
-.inline-imported-chips::-webkit-scrollbar {
-  width: 4px;
-}
-
-.inline-imported-chips::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.inline-imported-chips::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.2);
-  border-radius: 4px;
-}
-
-.inline-imported-chips::-webkit-scrollbar-thumb:hover {
-  background: rgba(212, 240, 68, 0.45);
 }
 
 .inline-skin-chip {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   flex-shrink: 0;
-  padding: 2px 4px 2px 2px;
-  border-radius: 8px;
+  padding: 3px 5px 3px 3px;
+  border-radius: 9px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.08);
   transition: border-color 0.14s ease, background 0.14s ease;
@@ -4009,11 +4211,31 @@ html.win7-ulw-mode .interact-mode-tile {
   gap: 5px;
   padding: 0;
   border: none;
+  outline: none;
   background: transparent;
   color: inherit;
   cursor: pointer;
   min-width: 0;
   text-align: left;
+}
+
+.inline-sub-collapse-btn:focus,
+.breed-collapse-head:focus,
+.section-collapse-head:focus {
+  outline: none;
+}
+
+.inline-sub-collapse-btn:focus-visible,
+.breed-collapse-head:focus-visible,
+.section-collapse-head:focus-visible {
+  outline: 1px solid rgba(255, 255, 255, 0.22);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.breed-collapse-head,
+.section-collapse-head {
+  outline: none;
 }
 
 .inline-sub-collapse-btn:hover .inline-sub-label {
@@ -4046,16 +4268,17 @@ html.win7-ulw-mode .interact-mode-tile {
 
 .inline-acc-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: 1fr;
   gap: 5px;
 }
 
 .inline-acc-item {
   display: flex;
   align-items: center;
+  gap: 4px;
   min-width: 0;
-  padding: 2px 3px 2px 2px;
-  border-radius: 8px;
+  padding: 3px 5px 3px 4px;
+  border-radius: 9px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.08);
   transition: border-color 0.14s ease, background 0.14s ease;
@@ -4066,8 +4289,8 @@ html.win7-ulw-mode .interact-mode-tile {
 }
 
 .inline-acc-item.active {
-  background: rgba(212, 240, 68, 0.13);
-  border-color: rgba(212, 240, 68, 0.44);
+  background: rgba(212, 240, 68, 0.11);
+  border-color: rgba(212, 240, 68, 0.42);
 }
 
 .inline-acc-item-main {
@@ -4075,12 +4298,12 @@ html.win7-ulw-mode .interact-mode-tile {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 3px 3px 4px;
+  gap: 7px;
+  padding: 3px 4px;
   border: none;
   background: transparent;
   color: #eef1f7;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   text-align: left;
   cursor: pointer;
@@ -4091,8 +4314,8 @@ html.win7-ulw-mode .interact-mode-tile {
 }
 
 .inline-acc-icon {
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
@@ -4100,8 +4323,8 @@ html.win7-ulw-mode .interact-mode-tile {
 }
 
 .inline-acc-icon svg {
-  width: 19px;
-  height: 19px;
+  width: 20px;
+  height: 20px;
   display: block;
 }
 
@@ -4115,7 +4338,13 @@ html.win7-ulw-mode .interact-mode-tile {
 .inline-acc-acts {
   display: inline-flex;
   align-items: center;
+  gap: 2px;
   flex-shrink: 0;
+}
+
+.inline-acc-acts .inline-chip-icon-btn {
+  width: 21px;
+  height: 21px;
 }
 
 .inline-acc-empty,
