@@ -1845,6 +1845,10 @@ export class KuroCatEngine3D {
   private petEndedAt = -100;
   private yawnCountThisIdle = 0;
   private dozeDoneThisIdle = false;
+  private chibiIdleEnteredAt = -1;
+  private chibiGachaDoneThisIdle = false;
+  private chibiGachaEndedAt = -1;
+  private chibiYawnEndedAt = -1;
 
   private isDragging = false;
   private scruffDemoUntil = -100;
@@ -5798,12 +5802,42 @@ export class KuroCatEngine3D {
     }
   }
 
+  private getSleepTiming(): {
+    sleepAfterSec: number;
+    drowsyStartSec: number;
+    yawnStartSec: number;
+    yawnSpacingSec: number;
+    dozeStartSec: number;
+    randomVignetteCutoff: number;
+  } {
+    if (this.currentSkin?.id === 'chibi-catgirl') {
+      return {
+        sleepAfterSec: 16,
+        drowsyStartSec: 10.0,
+        yawnStartSec: 13.0,
+        yawnSpacingSec: 4.5,
+        dozeStartSec: 999,
+        randomVignetteCutoff: 0,
+      };
+    }
+    const dozeStartSec = this.embedded ? 21.0 : 64.8;
+    const yawnStartSec = this.embedded ? 14.0 : 55.4;
+    return {
+      sleepAfterSec: this.embedded ? 30 : 68,
+      drowsyStartSec: this.embedded ? 14.0 : 54.5,
+      yawnStartSec,
+      yawnSpacingSec: 6.5,
+      dozeStartSec,
+      randomVignetteCutoff: this.embedded ? dozeStartSec - 2.5 : yawnStartSec - 3.6,
+    };
+  }
+
   public getSleepStatus(): { asleep: boolean; sleepAmt: number; idleSec: number; sleepAfterSec: number } {
     return {
       asleep: this.asleep,
       sleepAmt: this.sleepAmt,
       idleSec: Math.max(0, this.elapsed - this.lastInput),
-      sleepAfterSec: this.embedded ? 30 : 68,
+      sleepAfterSec: this.getSleepTiming().sleepAfterSec,
     };
   }
 
@@ -5849,6 +5883,10 @@ export class KuroCatEngine3D {
       this.idleAct = null;
       this.yawnCountThisIdle = 0;
       this.dozeDoneThisIdle = false;
+      this.chibiIdleEnteredAt = -1;
+      this.chibiGachaDoneThisIdle = false;
+      this.chibiGachaEndedAt = -1;
+      this.chibiYawnEndedAt = -1;
       if (this.knittingActive) {
         this.stopKnittingInternal(false);
       }
@@ -8070,6 +8108,10 @@ export class KuroCatEngine3D {
     this.scruffDemoUntil = -100;
     this.yawnCountThisIdle = 0;
     this.dozeDoneThisIdle = false;
+    this.chibiIdleEnteredAt = -1;
+    this.chibiGachaDoneThisIdle = false;
+    this.chibiGachaEndedAt = -1;
+    this.chibiYawnEndedAt = -1;
     this.knittingFinishedThisIdle = false;
     this.wakeRendering();
     if (wasKnitting) {
@@ -8414,7 +8456,8 @@ export class KuroCatEngine3D {
     this.updateTreatState3D(dt, t);
 
     const knitAfterSec = 10;
-    const sleepAfterSec = this.embedded ? 30 : 68;
+    const sleepTiming = this.getSleepTiming();
+    const sleepAfterSec = sleepTiming.sleepAfterSec;
     const idleSec = t - this.lastInput;
     const blockingSleepExternal =
       this.agentThinking ||
@@ -8440,26 +8483,38 @@ export class KuroCatEngine3D {
       this.stopKnittingInternal(false);
     }
 
+    const isChibiCatgirl = this.currentSkin?.id === 'chibi-catgirl';
     if (!this.asleep && !this.knittingActive && !this.privacyMode && !blockingSleep) {
-      const unfinished = !this.knittingPersisted.santaHatUnlocked;
-      const canKnit =
-        this.knittingPersisted.enabled &&
-        (unfinished || !this.knittingFinishedThisIdle) &&
-        !blockingKnit;
-      // Unfinished Santa Hat: start knitting after 10s of idle and NEVER fall asleep until done!
-      if (unfinished && canKnit && idleSec > knitAfterSec) {
-        this.beginKnittingSession();
-      } else if (idleSec > sleepAfterSec) {
-        // Post-unlock (or non-knitting breeds): occasionally knit for fun (35%), otherwise fall asleep
-        if (canKnit && Math.random() < 0.35) {
-          this.beginKnittingSession();
-        } else {
+      if (isChibiCatgirl) {
+        if (this.chibiYawnEndedAt > 0 && t >= this.chibiYawnEndedAt + 0.5) {
           this.asleep = true;
           this.isCross = false;
           this.idleAct = null;
           this.nextZ = t + 0.9;
           this.sSquash.kick(0.65);
           this.customModel?.impulse('fallAsleep');
+        }
+      } else {
+        const unfinished = !this.knittingPersisted.santaHatUnlocked;
+        const canKnit =
+          this.knittingPersisted.enabled &&
+          (unfinished || !this.knittingFinishedThisIdle) &&
+          !blockingKnit;
+        // Unfinished Santa Hat: start knitting after 10s of idle and NEVER fall asleep until done!
+        if (unfinished && canKnit && idleSec > knitAfterSec) {
+          this.beginKnittingSession();
+        } else if (idleSec > sleepAfterSec) {
+          // Post-unlock (or non-knitting breeds): occasionally knit for fun (35%), otherwise fall asleep
+          if (canKnit && Math.random() < 0.35) {
+            this.beginKnittingSession();
+          } else {
+            this.asleep = true;
+            this.isCross = false;
+            this.idleAct = null;
+            this.nextZ = t + 0.9;
+            this.sSquash.kick(0.65);
+            this.customModel?.impulse('fallAsleep');
+          }
         }
       }
     }
@@ -8498,10 +8553,16 @@ export class KuroCatEngine3D {
       }
     }
 
-    const drowsyStartSec = this.embedded ? 14.0 : 54.5;
+    const drowsyStartSec = sleepTiming.drowsyStartSec;
     const wantDrowsy =
-      !this.asleep && !this.knittingActive && !this.privacyMode && !blockingSleepExternal && !this.isCross && idleSec > drowsyStartSec
-        ? clamp((idleSec - drowsyStartSec) / Math.max(4.0, sleepAfterSec - drowsyStartSec), 0, 1)
+      !this.asleep && !this.knittingActive && !this.privacyMode && !blockingSleepExternal && !this.isCross
+        ? isChibiCatgirl
+          ? this.chibiGachaDoneThisIdle && this.chibiGachaEndedAt > 0 && t >= this.chibiGachaEndedAt
+            ? clamp((t - this.chibiGachaEndedAt) / 5.0, 0, 1)
+            : 0
+          : idleSec > drowsyStartSec
+            ? clamp((idleSec - drowsyStartSec) / Math.max(4.0, sleepAfterSec - drowsyStartSec), 0, 1)
+            : 0
         : 0;
     this.drowsyAmt += (wantDrowsy - this.drowsyAmt) * approach(wantDrowsy > 0 ? 2.4 : 8.0, dt);
     if (this.drowsyAmt < 0.002 && wantDrowsy === 0) this.drowsyAmt = 0;
@@ -8589,7 +8650,57 @@ export class KuroCatEngine3D {
     // Calm idle fidgets & feline life vignettes (doze, yawn, stretch, groom, knead!)
     if (isNaiwa || this.agentThinking) this.idleAct = null;
     if (this.idleAct && t > this.idleAct.t0 + this.idleAct.dur) this.idleAct = null;
-    if (
+    if (isChibiCatgirl) {
+      const chibiCalmIdle =
+        !this.agentThinking &&
+        !this.asleep &&
+        !this.knittingActive &&
+        !this.privacyMode &&
+        !scruffWanted &&
+        !peekWanted &&
+        !boopActive &&
+        !dizzyActive &&
+        !chinActive &&
+        !petActive &&
+        !this.treatActive &&
+        !this.isCross &&
+        !curiousNow &&
+        !this.isMousing() &&
+        idleSec >= 1.8;
+
+      if (!chibiCalmIdle) {
+        this.chibiIdleEnteredAt = -1;
+        if (idleSec < 1.8) {
+          this.chibiGachaDoneThisIdle = false;
+          this.chibiGachaEndedAt = -1;
+          this.chibiYawnEndedAt = -1;
+        }
+      } else {
+        if (this.chibiIdleEnteredAt < 0) {
+          this.chibiIdleEnteredAt = t;
+        }
+        if (!this.idleAct) {
+          if (!this.chibiGachaDoneThisIdle && t - this.chibiIdleEnteredAt >= 5.0) {
+            const kind: IdleAct3D['kind'] = Math.random() < 0.5 ? 'knead' : 'stretch';
+            const dur = kind === 'knead' ? 3.2 : 2.6;
+            this.kneadPhase = 0;
+            this.idleAct = { kind, t0: t, dur, side: Math.random() < 0.5 ? -1 : 1 };
+            this.chibiGachaDoneThisIdle = true;
+            this.chibiGachaEndedAt = t + dur;
+          } else if (
+            this.chibiGachaDoneThisIdle &&
+            this.yawnCountThisIdle === 0 &&
+            this.chibiGachaEndedAt > 0 &&
+            t >= this.chibiGachaEndedAt + 3.0
+          ) {
+            this.yawnCountThisIdle = 1;
+            const yawnDur = 2.3;
+            this.idleAct = { kind: 'yawn', t0: t, dur: yawnDur, side: Math.random() < 0.5 ? -1 : 1 };
+            this.chibiYawnEndedAt = t + yawnDur;
+          }
+        }
+      }
+    } else if (
       !isNaiwa &&
       !this.agentThinking &&
       !this.idleAct &&
@@ -8606,9 +8717,9 @@ export class KuroCatEngine3D {
       !this.isCross &&
       !curiousNow
     ) {
-      const dozeStartSec = this.embedded ? 21.0 : 64.8;
-      const yawnStartSec = this.embedded ? 14.0 : 55.4;
-      const randomVignetteCutoff = this.embedded ? dozeStartSec - 2.5 : yawnStartSec - 3.6;
+      const dozeStartSec = sleepTiming.dozeStartSec;
+      const yawnStartSec = sleepTiming.yawnStartSec;
+      const randomVignetteCutoff = sleepTiming.randomVignetteCutoff;
 
       if (this.hadHeartyPet && t - this.petEndedAt > 1.2 && t - this.petEndedAt < 6.0) {
         this.hadHeartyPet = false;
@@ -8617,12 +8728,12 @@ export class KuroCatEngine3D {
         this.nextIdleAct = t + 9.5;
       } else if (
         this.yawnCountThisIdle < 2 &&
-        idleSec > yawnStartSec + this.yawnCountThisIdle * 6.5 &&
+        idleSec > yawnStartSec + this.yawnCountThisIdle * sleepTiming.yawnSpacingSec &&
         idleSec < sleepAfterSec - 2.0
       ) {
         this.yawnCountThisIdle++;
         this.idleAct = { kind: 'yawn', t0: t, dur: this.embedded ? 2.5 : 2.3, side: Math.random() < 0.5 ? -1 : 1 };
-        this.nextIdleAct = t + 6.5;
+        this.nextIdleAct = t + sleepTiming.yawnSpacingSec;
       } else if (!this.dozeDoneThisIdle && idleSec > dozeStartSec && idleSec < sleepAfterSec + 2.0) {
         this.dozeDoneThisIdle = true;
         this.dozeJoltFired = false;
