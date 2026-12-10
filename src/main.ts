@@ -4666,6 +4666,43 @@ async function bootstrap(): Promise<void> {
       if (q.get('cafe') === '1') {
         void startCafeDesktop();
       }
+      if (q.get('gamepad') === '1') {
+        settings.gamepadMode = 'on';
+        window.setTimeout(() => {
+          engine3d?.setGamepadActive(true);
+          engine3d?.onGamepadState({
+            lx: 0.55,
+            ly: -0.25,
+            rx: 0.25,
+            ry: 0.1,
+            lt: 0.0,
+            rt: 0.65,
+            buttons: 0x1000,
+          });
+        }, 1200);
+      }
+      const qSnapPose = q.get('snapshotPose');
+      if (qSnapPose === 'exhausted' || qSnapPose === 'sleep' || qSnapPose === 'happy' || qSnapPose === 'current') {
+        window.setTimeout(() => {
+          const url = engine3d?.capturePoseDataUrl(qSnapPose, 720, 640);
+          if (!url) return;
+          const img = document.createElement('img');
+          img.src = url;
+          img.alt = `snapshot:${qSnapPose}`;
+          Object.assign(img.style, {
+            position: 'fixed',
+            inset: '12px',
+            width: 'calc(100vw - 24px)',
+            height: 'calc(100vh - 24px)',
+            objectFit: 'contain',
+            background: 'repeating-conic-gradient(#e5e7eb 0% 25%, #f8fafc 0% 50%) 50% / 16px 16px',
+            borderRadius: '14px',
+            boxShadow: '0 8px 28px rgba(0,0,0,0.22)',
+            zIndex: '9999',
+          });
+          document.body.appendChild(img);
+        }, 2200);
+      }
       if (q.get('fishing') === '1') {
         void startFishingDesktop().then(() => {
           (window as unknown as Record<string, unknown>).__kurocatFishingDev = {

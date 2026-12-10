@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import type { Character3DCafeState } from '../customCharacterTypes';
+import { clamp } from '../keyboard3d';
 import type { BaseFrameContext } from './BaseModel3D';
 import { HumanoidModel3D, type ArmGoalsResult } from './HumanoidModel3D';
 import {
@@ -433,6 +435,36 @@ export class ChibiCatgirlModel3D extends HumanoidModel3D {
         }
       }
     }
+  }
+
+  public override updateCafePose(cafe: Character3DCafeState): boolean {
+    const handled = super.updateCafePose(cafe);
+    if (!handled || !cafe.active) return handled;
+
+    const dt = clamp(cafe.dt, 0.001, 0.05);
+    const elapsed = cafe.elapsed;
+    const happyBounce = cafe.happy ? 1 : 0;
+    for (const chain of [this.hairChainL, this.hairChainR]) {
+      if (!chain) continue;
+      const phase = chain.side > 0 ? 0 : 1.7;
+      const rootW = chain.bones[0].getWorldPosition(TMP_V1);
+      const sway = Math.sin(elapsed * (cafe.happy ? 3.8 : 1.7) + phase) * (0.045 + happyBounce * 0.035);
+      const goal = this.hairGoalTmp.set(
+        rootW.x + chain.side * (0.34 + happyBounce * 0.05) + sway,
+        rootW.y - 0.64 + Math.cos(elapsed * 2.2 + phase) * 0.03 + happyBounce * 0.06,
+        rootW.z - 0.14,
+      );
+      if (!chain.initialized) {
+        chain.tip.x.copy(goal);
+        chain.tip.v.set(0, 0, 0);
+        chain.initialized = true;
+      }
+      chain.tip.hz = 4.6;
+      chain.tip.damping = 0.72;
+      const tipSmoothed = chain.tip.step(goal, dt);
+      solveBezierRibbon(chain, tipSmoothed, 0, 0, 0, elapsed, phase);
+    }
+    return true;
   }
 
   protected override onGetAppendageSettleEnergy(): number {

@@ -112,6 +112,29 @@ export interface Character3DFishingState {
   privacyAmt: number;
 }
 
+export interface Character3DCafeState {
+  active: boolean;
+  dt: number;
+  elapsed: number;
+  phase: 'grinding' | 'pouring' | 'frothing' | 'serving' | 'waiting' | 'sipping';
+  phaseTime: number;
+  /** World-space root transform copied from catRoot during Cat Café mode. */
+  rootPos: THREE.Vector3;
+  rootRot: THREE.Euler;
+  rootScale: number;
+  /** Screen-left and screen-right hand world targets (kettle/pitcher/tamp/bell/mug). */
+  leftHandWorld: THREE.Vector3;
+  rightHandWorld: THREE.Vector3;
+  /** World-space gaze target (espresso machine, brewing mug, tray, or camera). */
+  lookTargetWorld: THREE.Vector3;
+  leanX: number;
+  leanZ: number;
+  hopY: number;
+  happy: boolean;
+  sipPulse: number;
+  privacyAmt: number;
+}
+
 export interface Character3DAccessoryFit {
   /** Character-aligned (+X right, +Y up, +Z forward) mount so standard headTop meshes (base y=0.41) sit on the crown. */
   headTopMount: THREE.Object3D;

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { Character3DFishingState } from '../customCharacterTypes';
+import type { Character3DCafeState, Character3DFishingState } from '../customCharacterTypes';
 import { Spring1D, Spring3D, clamp, mix } from '../keyboard3d';
 import type { BaseFrameContext } from './BaseModel3D';
 import { HumanoidModel3D, type ArmGoalsResult, type HumanoidBoneMap } from './HumanoidModel3D';
@@ -413,6 +413,7 @@ function offsetFaceBone(fb: FaceBone | null, right: number, up: number, fwd = 0)
  * skirt frills, and waist accessories.
  */
 export class MintModel3D extends HumanoidModel3D {
+  protected override crownSeatOffsetY = -0.17;
   private readonly tailRigs: BoneRig[] = [];
   private spineUpperRig: BoneRig | null = null;
   private neckRig: BoneRig | null = null;
@@ -571,6 +572,9 @@ export class MintModel3D extends HumanoidModel3D {
       this.basePos.set(0.24, -2.38, 0.28);
       this.root.position.copy(this.basePos);
     }
+    this.cafeRootOffsetX = -0.22;
+    this.cafeRootOffsetY = 0.24;
+    this.cafeRootOffsetZ = -0.34;
     this.maxShiftX = 0.54;
     this.idleRootTiltScale = 0.08;
     // Preserve Mint's realistic NTE anime head/body proportions instead of rubbery whole-body cartoon squash
@@ -1481,8 +1485,8 @@ export class MintModel3D extends HumanoidModel3D {
   ): void {
     const inward = -side;
     if (device === 'gamepad') {
-      out.set(contact.x - inward * 0.04, contact.y + 0.08, contact.z - 0.11);
-      fingerOut.set(inward * 0.42, -0.45, 0.78).normalize();
+      out.set(contact.x - inward * 0.04, contact.y + 0.115, contact.z - 0.10);
+      fingerOut.set(inward * 0.42, -0.42, 0.80).normalize();
     } else if (device === 'mouse' || device === 'tablet' || device === 'trackpad') {
       // Palm grip: center palm & fingers squarely over the mouse hump so her index and middle
       // fingers straddle the scroll wheel and her pinky stays comfortably on the mouse body
@@ -2801,7 +2805,8 @@ export class MintModel3D extends HumanoidModel3D {
     if (!disableTailTarget) {
       if (s.device === 'gamepad') {
         const gp = s.desk.gamepadLimbTargets(this.gpL, this.gpR, this.gpTail);
-        if (gp.tailActive) {
+        // Only reach tail onto screen-right controller controls so tail never clips across her left arm/body
+        if (gp.tailActive && this.gpTail.x >= this.basePos.x - 0.08) {
           tailTarget = this.gpTail;
           tailPressed = true;
         }
@@ -3047,6 +3052,72 @@ export class MintModel3D extends HumanoidModel3D {
       this.springSolver.update(fishing.dt, fishing.elapsed, 0.85, 0);
     }
     return handled;
+  }
+
+  public override updateCafePose(cafe: Character3DCafeState): boolean {
+    const handled = super.updateCafePose(cafe);
+    if (!handled || !cafe.active) return handled;
+
+    const dt = clamp(cafe.dt, 0.001, 0.05);
+    const t = cafe.elapsed;
+    const happy = cafe.happy || cafe.sipPulse > 0.2 ? 1 : 0;
+    const privacy = clamp(cafe.privacyAmt, 0, 1);
+
+    // Expressive cat ears in Cat Café mode
+    const earPerk = happy * 0.14 - privacy * 0.24;
+    const earWiggle = Math.sin(t * (happy ? 4.2 : 1.8)) * (0.04 + happy * 0.04);
+    applyBoneAngles(this.earL1, -earPerk * 0.5, 0, earPerk + earWiggle);
+    applyBoneAngles(this.earR1, -earPerk * 0.5, 0, -earPerk - earWiggle);
+    applyBoneAngles(this.earL2, 0, 0, earWiggle * 0.6);
+    applyBoneAngles(this.earR2, 0, 0, -earWiggle * 0.6);
+
+    // Cozy tail sway behind the barista counter
+    this.tailWavePhase = (this.tailWavePhase + dt * (happy ? 3.8 : 2.1)) % (Math.PI * 200);
+    for (let i = 0; i < this.tailRigs.length; i++) {
+      const w = (i + 1) / Math.max(1, this.tailRigs.length);
+      const wag = Math.sin(this.tailWavePhase - i * 0.42) * (0.07 + happy * 0.06) * w;
+      const lift = (0.04 + happy * 0.05) * w;
+      applyBoneAngles(this.tailRigs[i], lift, wag, wag * 0.35);
+    }
+
+    this.solveCorrectiveAndTwistBones(1);
+    this.root.updateMatrixWorld(true);
+    this.springSolver.update(dt, t, 0.72, 0);
+    return true;
+  }
+
+  public override applySnapshotPose(pose: 'exhausted' | 'sleep' | 'happy'): (() => void) | null {
+    const baseRestore = super.applySnapshotPose(pose);
+    if (!baseRestore) return null;
+
+    const extraRigs = [this.earL1, this.earL2, this.earR1, this.earR2, this.neckRig, this.spineUpperRig];
+    const savedExtra = extraRigs
+      .filter((r): r is BoneRig => r !== null)
+      .map((r) => ({ bone: r.bone, quat: r.bone.quaternion.clone() }));
+
+    if (pose === 'exhausted' || pose === 'sleep') {
+      const droop = pose === 'sleep' ? 0.34 : 0.26;
+      applyBoneAngles(this.earL1, 0.14, 0, -droop);
+      applyBoneAngles(this.earR1, 0.14, 0, droop);
+      applyBoneAngles(this.earL2, 0.08, 0, -droop * 0.5);
+      applyBoneAngles(this.earR2, 0.08, 0, droop * 0.5);
+    } else if (pose === 'happy') {
+      applyBoneAngles(this.earL1, -0.08, 0, 0.18);
+      applyBoneAngles(this.earR1, -0.08, 0, -0.18);
+      applyBoneAngles(this.earL2, -0.04, 0, 0.10);
+      applyBoneAngles(this.earR2, -0.04, 0, -0.10);
+    }
+    this.solveCorrectiveAndTwistBones(1);
+    this.root.updateMatrixWorld(true);
+
+    return () => {
+      for (const s of savedExtra) {
+        s.bone.quaternion.copy(s.quat);
+      }
+      baseRestore();
+      this.solveCorrectiveAndTwistBones(1);
+      this.root.updateMatrixWorld(true);
+    };
   }
 
   protected override onGetAppendageSettleEnergy(): number {

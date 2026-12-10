@@ -117,6 +117,16 @@ export interface CustomModelUpdateState {
   /** Idle vignettes: groom & knead 0..1 */
   groom?: number;
   knead?: number;
+  /** Live gamepad input snapshot when device === 'gamepad' */
+  gamepad?: {
+    lx: number;
+    ly: number;
+    rx: number;
+    ry: number;
+    lt: number;
+    rt: number;
+    buttons: number;
+  };
 }
 
 /**

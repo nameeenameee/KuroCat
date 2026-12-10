@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { KuroCatEngine3D } from './catEngine3d';
+import type { Character3DAccessoryFit, Character3DCafeState } from './customCharacterTypes';
 import { TaperTube3D, approach, clamp, mix, smoothstep } from './keyboard3d';
 import { CatCafeAudio } from './catCafeAudio';
 import { createPresetLatteArtTexture, drawSignatureLatteArt } from './catCafeLatteArt';
@@ -78,6 +79,11 @@ interface KuroCat3DRigBridge {
   deformCatBody(): void;
   placeHeadAndCollar(): void;
   wakeRendering?: () => void;
+  customModel?: {
+    updateCafePose?(cafe: Character3DCafeState): boolean;
+    getAccessoryFit?(): Character3DAccessoryFit | null;
+  } | null;
+  currentSkin?: { id: string; model3d?: { modelFile?: string } } | null;
 }
 
 interface SteamPuff3D {
@@ -619,6 +625,53 @@ export class CatCafeController3D {
   private smoothHeadRoll = 0;
   private readonly smoothPawL = new THREE.Vector3(-0.30, 0.56, 0.52);
   private readonly smoothPawR = new THREE.Vector3(0.32, 0.56, 0.52);
+  private readonly cafeAdapterState: Character3DCafeState = {
+    active: false,
+    dt: 1 / 60,
+    elapsed: 0,
+    phase: 'grinding',
+    phaseTime: 0,
+    rootPos: new THREE.Vector3(),
+    rootRot: new THREE.Euler(),
+    rootScale: 1,
+    leftHandWorld: new THREE.Vector3(),
+    rightHandWorld: new THREE.Vector3(),
+    lookTargetWorld: new THREE.Vector3(),
+    leanX: 0,
+    leanZ: 0,
+    hopY: 0,
+    happy: false,
+    sipPulse: 0,
+    privacyAmt: 0,
+  };
+
+  private getActiveCustomModel() {
+    return this.rig.currentSkin?.model3d?.modelFile && this.rig.customModel
+      ? this.rig.customModel
+      : null;
+  }
+
+  private syncBeretAndApronMount(privacy: boolean): void {
+    const activeCustom = this.getActiveCustomModel();
+    if (activeCustom) {
+      const fit = activeCustom.getAccessoryFit?.() ?? null;
+      if (fit?.headTopMount) {
+        if (this.beretGroup.parent !== fit.headTopMount) {
+          fit.headTopMount.add(this.beretGroup);
+        }
+        this.beretGroup.visible = !privacy;
+      } else {
+        this.beretGroup.visible = false;
+      }
+      this.apronGroup.visible = false;
+      return;
+    }
+    if (this.beretGroup.parent !== this.rig.headMount) {
+      this.rig.headMount.add(this.beretGroup);
+    }
+    this.beretGroup.visible = !privacy;
+    this.apronGroup.visible = true;
+  }
 
   // Scratch vectors (zero per-frame GC allocations)
   private readonly tmpV1 = new THREE.Vector3();
@@ -1287,9 +1340,7 @@ export class CatCafeController3D {
     this.rig.desk.deskGroup.position.y = -2.0;
 
     this.root.visible = true;
-    this.rig.headMount.add(this.beretGroup);
-    this.beretGroup.visible = true;
-    this.apronGroup.visible = true;
+    this.syncBeretAndApronMount(false);
 
     this.rig.orbitAzimuthTarget = this.cafeOrbitAz;
     this.rig.orbitElevTarget = this.cafeOrbitEl;
@@ -1365,6 +1416,13 @@ export class CatCafeController3D {
 
     this.engine3d.setExternalRenderHook(null);
     this.audio.stopAll();
+
+    const activeCustom = this.getActiveCustomModel();
+    if (activeCustom?.updateCafePose) {
+      this.cafeAdapterState.active = false;
+      this.cafeAdapterState.privacyAmt = 0;
+      activeCustom.updateCafePose(this.cafeAdapterState);
+    }
 
     this.root.visible = false;
     this.beretGroup.visible = false;
@@ -1804,8 +1862,7 @@ export class CatCafeController3D {
     this.rig.desk.deskGroup.visible = false;
     this.rig.desk.deskGroup.position.y = -2.0;
     this.root.visible = true;
-    this.beretGroup.visible = !privacy;
-    this.apronGroup.visible = true;
+    this.syncBeretAndApronMount(privacy);
 
     this.rig.orbitAzimuthTarget = this.cafeOrbitAz;
     this.rig.orbitElevTarget = this.cafeOrbitEl;
@@ -1827,6 +1884,28 @@ export class CatCafeController3D {
 
     if (privacy) {
       this.pourTube.mesh.visible = false;
+      const activeCustom = this.getActiveCustomModel();
+      if (activeCustom?.updateCafePose) {
+        const cs = this.cafeAdapterState;
+        cs.active = true;
+        cs.dt = safeDt;
+        cs.elapsed = this.rig.elapsed;
+        cs.phase = this.phase;
+        cs.phaseTime = this.phaseTime;
+        cs.rootPos.copy(this.rig.catRoot.position);
+        cs.rootRot.copy(this.rig.catRoot.rotation);
+        cs.rootScale = this.rig.catRoot.scale.x || 1;
+        cs.leftHandWorld.copy(this.smoothPawL);
+        cs.rightHandWorld.copy(this.smoothPawR);
+        cs.lookTargetWorld.set(BREW_MUG_POS.x, 0.65, BREW_MUG_POS.z);
+        cs.leanX = 0;
+        cs.leanZ = 0;
+        cs.hopY = 0;
+        cs.happy = false;
+        cs.sipPulse = 0;
+        cs.privacyAmt = 1;
+        activeCustom.updateCafePose(cs);
+      }
       this.renderHudOverlay(safeDt);
       return;
     }
@@ -2072,6 +2151,7 @@ export class CatCafeController3D {
     let targetPitch = 0.20;
     let targetRoll = Math.sin(this.idlePhase * 0.7) * 0.04;
     let rootHopY = 0;
+    let currentSipPulse = 0;
 
     const lookTarget = this.tmpV1.set(BREW_MUG_POS.x, 0.65, BREW_MUG_POS.z);
     const targetPawL = this.tmpV2.set(-0.30, 0.54, 0.50);
@@ -2150,7 +2230,7 @@ export class CatCafeController3D {
         .applyEuler(this.pitcherGroup.rotation)
         .add(this.pitcherGroup.position);
       targetPawL.copy(pHandleWorld);
-      targetPawR.set(0.18, 0.53, 0.60);
+      targetPawR.set(this.getActiveCustomModel() ? 0.34 : 0.18, 0.53, this.getActiveCustomModel() ? 0.48 : 0.60);
 
       if (lift > 0.72) {
         showPour = true;
@@ -2198,6 +2278,7 @@ export class CatCafeController3D {
         return d < 1 ? Math.cos(d * Math.PI * 0.5) ** 2 : 0;
       };
       const sipPulse = Math.max(sipBell(2.25, 0.72), sipBell(4.30, 0.72), sipBell(6.35, 0.72));
+      currentSipPulse = sipPulse;
       const sway = Math.sin(this.idlePhase * 1.25) * 0.018 * lift;
 
       // Drain liquid down inside the sipping mug across the 3 sips!
@@ -2213,9 +2294,10 @@ export class CatCafeController3D {
         this.sipArtMat.opacity = mix(1.0, 0.18, smoothstep(0.22, 0.80, sipU));
       }
 
+      const isCustom = Boolean(this.getActiveCustomModel());
       const mx = mix(this.sippingOrigin.x, 0.02 + sway, lift);
-      const my = mix(this.sippingOrigin.y, 1.07 + sipPulse * 0.055, lift);
-      const mz = mix(this.sippingOrigin.z, 0.51 - sipPulse * 0.045, lift);
+      const my = mix(this.sippingOrigin.y, (isCustom ? 0.78 : 1.07) + sipPulse * (isCustom ? 0.04 : 0.055), lift);
+      const mz = mix(this.sippingOrigin.z, (isCustom ? 0.58 : 0.51) - sipPulse * 0.045, lift);
       const mrx = -(0.10 * lift + 0.36 * sipPulse);
 
       this.sipMugGroup.position.set(mx, my, mz);
@@ -2340,7 +2422,13 @@ export class CatCafeController3D {
       }
     }
 
-    if (this.rig.tailRestPts && this.rig.tailCurve && this.rig.tailLimb?.fill.mesh.visible) {
+    const activeCustom = this.getActiveCustomModel();
+    if (activeCustom) {
+      if (this.rig.tailLimb?.fill.mesh) {
+        this.rig.tailLimb.fill.mesh.visible = false;
+        for (const c of this.rig.tailLimb.caps) c.visible = false;
+      }
+    } else if (this.rig.tailRestPts && this.rig.tailCurve && this.rig.tailLimb?.fill.mesh.visible) {
       const restPts = this.rig.tailRestPts;
       const nPts = Math.min(restPts.length, this.rig.tailCurve.points.length);
       const sway = Math.sin(this.tailPhase) * (isHappy ? 0.18 : 0.10);
@@ -2359,6 +2447,29 @@ export class CatCafeController3D {
 
     this.smoothPawL.lerp(targetPawL, approach(14, dt));
     this.smoothPawR.lerp(targetPawR, approach(14, dt));
+
+    if (activeCustom?.updateCafePose) {
+      const cs = this.cafeAdapterState;
+      cs.active = true;
+      cs.dt = dt;
+      cs.elapsed = this.rig.elapsed;
+      cs.phase = this.phase;
+      cs.phaseTime = this.phaseTime;
+      cs.rootPos.copy(this.rig.catRoot.position);
+      cs.rootRot.copy(this.rig.catRoot.rotation);
+      cs.rootScale = this.rig.catRoot.scale.x || 1;
+      cs.leftHandWorld.copy(this.smoothPawL);
+      cs.rightHandWorld.copy(this.smoothPawR);
+      cs.lookTargetWorld.copy(lookTarget);
+      cs.leanX = this.smoothLeanX;
+      cs.leanZ = this.smoothLeanZ;
+      cs.hopY = rootHopY;
+      cs.happy = isHappy;
+      cs.sipPulse = currentSipPulse;
+      cs.privacyAmt = 0;
+      activeCustom.updateCafePose(cs);
+      return;
+    }
 
     for (const arm of this.rig.arms) {
       this.rig.attachLocal(arm.shoulderLocal, arm.shoulder);

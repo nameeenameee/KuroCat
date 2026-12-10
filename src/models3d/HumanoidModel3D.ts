@@ -16,7 +16,11 @@ import {
   type EyeLook,
   type EyeRig,
 } from './rigUtils';
-import type { Character3DAccessoryFit, Character3DFishingState } from '../customCharacterTypes';
+import type {
+  Character3DAccessoryFit,
+  Character3DCafeState,
+  Character3DFishingState,
+} from '../customCharacterTypes';
 import type {
   CustomModelDevice,
   CustomModelHitZone,
@@ -331,7 +335,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     }
 
     const headRadius = map.headHit?.radius ?? 0.30;
-    const crownSeatY = headWorld.y + (map.headHit?.offsetY ?? 0.20) + headRadius * 0.68;
+    const crownSeatY = headWorld.y + (map.headHit?.offsetY ?? 0.20) + headRadius * 0.68 + this.crownSeatOffsetY;
 
     const attachAligned = (
       name: string,
@@ -381,6 +385,13 @@ export abstract class HumanoidModel3D extends BaseModel3D {
   public override getAccessoryFit(): Character3DAccessoryFit | null {
     return this.loaded ? this.accessoryFit : null;
   }
+
+  /** Extra torso/head offsets for Desktop 3D Cat Café mode (subclasses can tune per-model height). */
+  protected cafeRootOffsetX = -0.18;
+  protected cafeRootOffsetY = 0.22;
+  protected cafeRootOffsetZ = -0.16;
+  /** Vertical adjustment for headTop accessory mount (e.g. negative when tall cat ears inflate headHit). */
+  protected crownSeatOffsetY = 0;
 
   public override updateFishingPose(fishing: Character3DFishingState): boolean {
     if (!this.loaded) return false;
@@ -474,6 +485,202 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     }
 
     return true;
+  }
+
+  public override updateCafePose(cafe: Character3DCafeState): boolean {
+    if (!this.loaded) return false;
+    if (!cafe.active) {
+      this.root.position.copy(this.basePos);
+      this.root.rotation.set(0, 0, 0);
+      this.root.scale.setScalar(1);
+      this.root.updateMatrixWorld(true);
+      return true;
+    }
+
+    const dt = clamp(cafe.dt, 0.001, 0.05);
+    const t = cafe.elapsed;
+    const privacy = clamp(cafe.privacyAmt, 0, 1);
+    const sip = clamp(cafe.sipPulse, 0, 1);
+
+    this.root.position.set(
+      this.basePos.x + this.cafeRootOffsetX + (cafe.rootPos.x - 0.02),
+      this.basePos.y + this.cafeRootOffsetY + cafe.rootPos.y + cafe.hopY * 0.45,
+      this.basePos.z + this.cafeRootOffsetZ + (cafe.rootPos.z + 0.02),
+    );
+    this.root.rotation.copy(cafe.rootRot);
+    this.root.scale.setScalar(cafe.rootScale);
+    this.root.updateMatrixWorld(true);
+
+    const leanF = clamp(cafe.leanZ * 0.85 + 0.06 - sip * 0.08, -0.16, 0.24);
+    const leanS = clamp(cafe.leanX * 0.75, -0.22, 0.22);
+    const cafeYaw = clamp(cafe.leanX * 0.55, -0.18, 0.18);
+    applyBoneAngles(this.spineLow, leanF * 0.42, cafeYaw * 0.45, -leanS * 0.38);
+    applyBoneAngles(this.spineMid, leanF * 0.58, cafeYaw * 0.55, -leanS * 0.48);
+    applyBoneAngles(this.shoulderL, 0, 0, 0);
+    applyBoneAngles(this.shoulderR, 0, 0, 0);
+    // Natural seated stool posture behind the wooden café counter
+    applyBoneAngles(this.thighL, 1.05, 0, 0.06);
+    applyBoneAngles(this.thighR, 1.05, 0, -0.06);
+    applyBoneAngles(this.shinL, -1.25, 0, 0);
+    applyBoneAngles(this.shinR, -1.25, 0, 0);
+
+    let lookX = 0;
+    let lookY = 0;
+    if (this.headBone) {
+      updateBoneMatrixWorldSelf(this.headBone.bone);
+      const headW = this.headBone.bone.getWorldPosition(TMP_V1);
+      const dx = cafe.lookTargetWorld.x - headW.x;
+      const dy = cafe.lookTargetWorld.y - headW.y;
+      const dz = Math.max(0.45, cafe.lookTargetWorld.z - headW.z);
+      lookX = clamp(Math.atan2(dx, dz) * 1.25, -1, 1);
+      lookY = clamp(Math.atan2(dy, dz) * 1.25, -1, 1);
+    }
+    const yaw = this.sHeadYaw.step(lookX * 0.30 * (1 - privacy), dt);
+    const pitchTarget =
+      cafe.phase === 'sipping'
+        ? (-0.06 - sip * 0.16) * (1 - privacy) - privacy * 0.14
+        : (-lookY * 0.22 - 0.04) * (1 - privacy) - privacy * 0.14;
+    const pitch = this.sHeadPitch.step(pitchTarget, dt);
+    const roll =
+      -lookX * 0.06 * (1 - privacy) +
+      (cafe.happy ? Math.sin(t * 4.5) * 0.05 : Math.sin(t * 1.6) * 0.025) * (1 - privacy);
+    applyBoneAngles(this.headBone, pitch, yaw, roll);
+    if (this.headBone) {
+      updateBoneMatrixWorldSelf(this.headBone.bone);
+      this.headBone.bone.getWorldPosition(TMP_V1);
+      this.root.worldToLocal(TMP_V1);
+      this.fxAnchor.position.set(TMP_V1.x, TMP_V1.y + 0.16, TMP_V1.z + 0.06);
+    }
+
+    const eyeRangeX = this.boneMapCache.eyeRange?.x ?? 0.024;
+    const eyeRangeY = this.boneMapCache.eyeRange?.y ?? 0.016;
+    const ex = clamp(this.sEyeX.step(clamp(lookX * 0.018 * (1 - privacy), -0.022, 0.022), dt), -eyeRangeX, eyeRangeX);
+    const ey = clamp(this.sEyeY.step(clamp(lookY * 0.014 * (1 - privacy), -0.015, 0.015), dt), -eyeRangeY, eyeRangeY);
+    const happyAmt = (1 - privacy) * (cafe.happy || sip > 0.22 ? 1 : 0);
+    const wantEyeOpen = privacy > 0.5 ? 0.04 : happyAmt > 0.5 ? 0.22 : 1.0;
+    const eyeScaleY = clamp(this.sEyeOpen.step(wantEyeOpen, dt), 0, 1);
+    this.applyEyelidState(1 - eyeScaleY, happyAmt, privacy > 0.5);
+    for (const [eye, look] of [
+      [this.eyeL, this.eyeLookL],
+      [this.eyeR, this.eyeLookR],
+    ] as const) {
+      if (!eye) continue;
+      eye.bone.position.copy(eye.restPos).addScaledVector(eye.axisRight, ex).addScaledVector(eye.axisUp, ey);
+      eye.bone.scale.set(1, 1, 1);
+      if (look) {
+        applyBoneAngles(look.rig, 0, 0, 0);
+      }
+    }
+
+    // Screen-right arm (armL) -> rightHandWorld; Screen-left arm (armR) -> leftHandWorld
+    const fingerR = TMP_V3;
+    const fingerL = TMP_V4;
+    if (cafe.phase === 'sipping') {
+      fingerR.set(-0.62, 0.10, 0.78).normalize();
+      fingerL.set(0.62, 0.10, 0.78).normalize();
+    } else if (cafe.phase === 'pouring') {
+      fingerR.set(-0.45, -0.35, 0.82).normalize();
+      fingerL.set(0.18, -0.58, 0.79).normalize();
+    } else if (cafe.phase === 'frothing') {
+      fingerR.set(-0.18, -0.58, 0.79).normalize();
+      fingerL.set(0.45, -0.35, 0.82).normalize();
+    } else {
+      fingerR.set(-0.20, -0.52, 0.83).normalize();
+      fingerL.set(0.20, -0.52, 0.83).normalize();
+    }
+
+    for (const [arm, target, finger] of [
+      [this.armL, cafe.rightHandWorld, fingerR],
+      [this.armR, cafe.leftHandWorld, fingerL],
+    ] as const) {
+      if (!arm) continue;
+      if (!arm.hasWrist) {
+        arm.wrist.x.copy(target);
+        arm.wrist.v.set(0, 0, 0);
+        arm.hasWrist = true;
+      }
+      const w = arm.wrist.step(target, dt);
+      const pole = TMP_POLE.set(arm.side * 0.65, -0.42, -0.56).normalize();
+      solveTwoBoneIK(arm, w, pole, finger, undefined);
+    }
+
+    return true;
+  }
+
+  public override applySnapshotPose(pose: 'exhausted' | 'sleep' | 'happy'): (() => void) | null {
+    if (!this.loaded) return null;
+
+    const savedRootPos = this.root.position.clone();
+    const savedRootRot = this.root.rotation.clone();
+    const savedRootScale = this.root.scale.clone();
+
+    const bonesToSave: THREE.Object3D[] = [];
+    const pushRig = (r: BoneRig | null) => {
+      if (r) bonesToSave.push(r.bone);
+    };
+    pushRig(this.spineLow);
+    pushRig(this.spineMid);
+    pushRig(this.headBone);
+    pushRig(this.shoulderL);
+    pushRig(this.shoulderR);
+    pushRig(this.thighL);
+    pushRig(this.thighR);
+    pushRig(this.shinL);
+    pushRig(this.shinR);
+    if (this.eyeL) bonesToSave.push(this.eyeL.bone);
+    if (this.eyeR) bonesToSave.push(this.eyeR.bone);
+    for (const arm of [this.armL, this.armR]) {
+      if (!arm) continue;
+      bonesToSave.push(arm.upper, arm.fore, arm.hand);
+    }
+
+    const savedBones = bonesToSave.map((b) => ({
+      bone: b,
+      pos: b.position.clone(),
+      quat: b.quaternion.clone(),
+      scale: b.scale.clone(),
+    }));
+    const savedIrisVis = this.irisMeshes.map((m) => m.visible);
+    const savedEyelidVis = this.eyelidGroup.visible;
+
+    if (pose === 'exhausted' || pose === 'sleep') {
+      const drop = pose === 'sleep' ? 0.14 : 0.10;
+      this.root.position.y = savedRootPos.y - drop;
+      this.root.position.z = savedRootPos.z + 0.06;
+      applyBoneAngles(this.spineLow, 0.16, 0, pose === 'exhausted' ? 0.05 : -0.03);
+      applyBoneAngles(this.spineMid, 0.22, 0, pose === 'exhausted' ? 0.06 : -0.04);
+      applyBoneAngles(
+        this.headBone,
+        pose === 'sleep' ? 0.30 : 0.24,
+        pose === 'sleep' ? 0.12 : -0.08,
+        pose === 'sleep' ? 0.14 : -0.10,
+      );
+      this.applyEyelidState(0.96, 0, true);
+    } else if (pose === 'happy') {
+      this.root.position.y = savedRootPos.y + 0.05;
+      applyBoneAngles(this.spineLow, -0.04, 0, 0.03);
+      applyBoneAngles(this.spineMid, -0.05, 0, 0.04);
+      applyBoneAngles(this.headBone, -0.06, 0.06, 0.10);
+      this.applyEyelidState(0.82, 1.0, false);
+    }
+    this.root.updateMatrixWorld(true);
+
+    return () => {
+      this.root.position.copy(savedRootPos);
+      this.root.rotation.copy(savedRootRot);
+      this.root.scale.copy(savedRootScale);
+      for (const s of savedBones) {
+        s.bone.position.copy(s.pos);
+        s.bone.quaternion.copy(s.quat);
+        s.bone.scale.copy(s.scale);
+      }
+      for (let i = 0; i < this.irisMeshes.length; i++) {
+        this.irisMeshes[i].visible = savedIrisVis[i];
+      }
+      this.eyelidGroup.visible = savedEyelidVis;
+      this.applyEyelidState(0, 0, false);
+      this.root.updateMatrixWorld(true);
+    };
   }
 
   protected setupIrisAndEyelids(
@@ -807,6 +1014,14 @@ export abstract class HumanoidModel3D extends BaseModel3D {
             frame.wantLean += Math.max(0, d.z / dist) * excess * 0.65;
           }
         }
+      }
+      if (s.device === 'gamepad' && s.gamepad && frame.privacy < 0.5 && frame.scruff < 0.2) {
+        const gp = s.gamepad;
+        const stickX = clamp(gp.lx, -1, 1);
+        const stickY = clamp(gp.ly, -1, 1);
+        const btnEnergy = gp.buttons !== 0 || gp.lt > 0.15 || gp.rt > 0.15 ? 1 : 0;
+        frame.wantShiftX += stickX * 0.055;
+        frame.wantLean += 0.075 - stickY * 0.035 + btnEnergy * 0.025;
       }
     }
   }

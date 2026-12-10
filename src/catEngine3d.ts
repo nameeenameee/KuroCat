@@ -1929,6 +1929,7 @@ export class KuroCatEngine3D {
   private gpStickX = 0;
   private gpStickY = 0;
   private gpInputLive = false;
+  private readonly gpLiveState = { lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, buttons: 0 };
   private fpsCap = 0;
   private sleepTrimSent = false;
   public onDeepSleep: (() => void) | null = null;
@@ -3936,13 +3937,16 @@ export class KuroCatEngine3D {
     }));
 
     let dataUrl = '';
+    let restoreCustomPose: (() => void) | null = null;
     try {
       this.scene.background = null;
       this.renderer.setClearColor(0x000000, 0);
       this.catShadow.visible = false;
 
-      // Apply expressive pose override for built-in / parametric cats without mutating simulation timers
-      if (!this.activeCustomAdapter && pose !== 'current') {
+      const isCustomModel = Boolean(this.currentSkin?.model3d?.modelFile) && this.customModel !== null;
+      if (isCustomModel && pose !== 'current') {
+        restoreCustomPose = this.customModel!.applySnapshotPose(pose);
+      } else if (!this.activeCustomAdapter && pose !== 'current') {
         if (pose === 'exhausted' || pose === 'sleep') {
           for (const e of this.eyes) {
             e.mesh.visible = false;
@@ -4057,6 +4061,7 @@ export class KuroCatEngine3D {
         this.ears[i].group.rotation.x = prevEarRots[i].x;
         this.ears[i].group.rotation.z = prevEarRots[i].z;
       }
+      restoreCustomPose?.();
       this.renderer.setPixelRatio(prevDpr);
       this.renderer.setSize(prevW, prevH, false);
       this.camera.aspect = prevAspect;
@@ -5630,6 +5635,13 @@ export class KuroCatEngine3D {
         this.gpLastRtActive = false;
         this.gpStickX = 0;
         this.gpStickY = 0;
+        this.gpLiveState.lx = 0;
+        this.gpLiveState.ly = 0;
+        this.gpLiveState.rx = 0;
+        this.gpLiveState.ry = 0;
+        this.gpLiveState.lt = 0;
+        this.gpLiveState.rt = 0;
+        this.gpLiveState.buttons = 0;
         this.gpTailReach = 0;
         this.gpTailHasPos = false;
       } else {
@@ -5661,6 +5673,13 @@ export class KuroCatEngine3D {
     this.gpInputLive = hasInput;
     this.gpStickX = Math.abs(lx) >= Math.abs(rx) ? lx : rx;
     this.gpStickY = Math.abs(ly) >= Math.abs(ry) ? ly : ry;
+    this.gpLiveState.lx = lx;
+    this.gpLiveState.ly = ly;
+    this.gpLiveState.rx = rx;
+    this.gpLiveState.ry = ry;
+    this.gpLiveState.lt = lt;
+    this.gpLiveState.rt = rt;
+    this.gpLiveState.buttons = buttons;
     const newlyPressed = buttons & ~this.gpLastButtons;
     const ltNow = lt > 0.18;
     const rtNow = rt > 0.18;
@@ -8745,6 +8764,9 @@ export class KuroCatEngine3D {
     if (isCustomModel) {
       this.desk.deskGroup.scale.setScalar(0.78);
       this.desk.deskGroup.position.set(0.16, -peek * 1.65, 0.08);
+      if (this.desk.isGamepadActive()) {
+        this.desk.setGamepadHome(0.06, 0.96);
+      }
       this.desk.deskGroup.visible = !this.externalRenderHook && peek < 0.85;
       this.catShadow.visible = !this.externalRenderHook && this.chromaKeyBg === null && peek < 0.35;
     } else {
@@ -8935,6 +8957,7 @@ export class KuroCatEngine3D {
         thinking: this.thinkAmt,
         groom: this.groomAmt,
         knead: this.kneadAmt,
+        gamepad: device === 'gamepad' ? this.gpLiveState : undefined,
       });
       this.syncCustomModelHitRegions(t);
       if (this.santaHat3d) {

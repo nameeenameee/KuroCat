@@ -2,7 +2,11 @@ import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import type { CatModel3DConfig } from '../catSkins';
-import type { Character3DAccessoryFit, Character3DFishingState } from '../customCharacterTypes';
+import type {
+  Character3DAccessoryFit,
+  Character3DCafeState,
+  Character3DFishingState,
+} from '../customCharacterTypes';
 import {
   createScopedAnimeLights,
   tuneAnimeMaterials,
@@ -718,6 +722,20 @@ export abstract class BaseModel3D {
   /** Optional Desktop Sailboat Fishing pose driver; return true when handled. */
   public updateFishingPose(_fishing: Character3DFishingState): boolean {
     return false;
+  }
+
+  /** Optional Desktop 3D Cat Café pose driver; return true when handled. */
+  public updateCafePose(_cafe: Character3DCafeState): boolean {
+    return false;
+  }
+
+  /**
+   * Optional synchronous pose override for `KuroCatEngine3D.capturePoseDataUrl(...)`.
+   * Applies the requested pose immediately and returns a restore callback that reverts
+   * all modified transforms without mutating live simulation springs.
+   */
+  public applySnapshotPose(_pose: 'exhausted' | 'sleep' | 'happy'): (() => void) | null {
+    return null;
   }
 
   public abstract hitTestRay(raycaster: THREE.Raycaster, isPeeking?: boolean): CustomModelHitZone;
