@@ -20,6 +20,7 @@
 
   <p>
     <a href="https://kurocat.org/de/"><img src="https://img.shields.io/badge/Website-kurocat.org-d4f044?style=flat-square&logo=googlechrome&logoColor=111" alt="Official Website" /></a>
+    <a href="https://kurocat.org/skills/?lang=en"><img src="https://img.shields.io/badge/Skills%20Plaza-kurocat.org%2Fskills-d4f044?style=flat-square&amp;labelColor=18181b" alt="KuroCat Skills-Plaza" /></a>
     <a href="https://kurocat.org/skins/?lang=de"><img src="https://img.shields.io/badge/Skin%20Plaza-kurocat.org%2Fskins-d4f044?style=flat-square&amp;labelColor=18181b" alt="KuroCat Skin-Plaza" /></a>
     <a href="https://github.com/qianyiai/KuroCat/stargazers"><img src="https://img.shields.io/github/stars/qianyiai/KuroCat?style=flat-square&color=eab308" alt="GitHub Stars" /></a>
     <a href="https://github.com/qianyiai/KuroCat/releases/latest"><img src="https://img.shields.io/github/v/release/qianyiai/KuroCat?style=flat-square&color=38bdf8" alt="Latest Release" /></a>
@@ -29,6 +30,7 @@
 
   <p>
     <a href="https://kurocat.org/de/"><strong>🌐 3D-Demo</strong></a> &nbsp;·&nbsp;
+    <a href="https://kurocat.org/skills/?lang=en"><strong>🧩 Skills-Plaza</strong></a> &nbsp;·&nbsp;
     <a href="https://kurocat.org/skins/?lang=de"><strong>🎨 Skin-Plaza</strong></a> &nbsp;·&nbsp;
     <a href="#download"><strong>📥 Download</strong></a> &nbsp;·&nbsp;
     <a href="https://kurocat.org/de/vs/bongo-cat/"><strong>⚡ vs Bongo Cat</strong></a> &nbsp;·&nbsp;
@@ -48,9 +50,34 @@
 
 <p align="center">
   <strong>🌐 <a href="https://kurocat.org/de/">Interaktive 3D-Demo testen →</a></strong> &nbsp;·&nbsp;
+  <a href="https://kurocat.org/media/skills-v523-18s-en.mp4">☕ Open Skills 1080P 60fps</a> &nbsp;·&nbsp;
   <a href="https://kurocat.org/media/wake-pet-9s-en.mp4">🐈‍⬛ 9s MP4 mit Ton</a> &nbsp;·&nbsp;
   <a href="https://kurocat.org/media/whale-douyin-14s-de.mp4">🐳 BigFish 1080P 60fps</a> &nbsp;·&nbsp;
   <a href="https://kurocat.org/media/fishing-v519-18s-en.mp4">⛵ Segelboot-Angeln 1080P 60fps</a>
+</p>
+
+---
+
+<a id="skills"></a>
+
+## 🧩 Open Skills-Plaza (1-Klick-Skill-Codes · Offline-Sandbox · KI-Co-Creation)
+
+<a href="https://kurocat.org/skills/?lang=en" target="_blank" rel="noopener">
+  <img src="../skills-demo-en.webp" alt="KuroCat Open Skills Live-Demo: ☕ Katzen-Café Barista transparente 3D-Bar & Latte Art + 📊 Täglicher Tippbericht mit 24h-Kurve & Pet-Karte" width="100%" />
+</a>
+
+- **1-Klick-Installation per Skill-Code · Passt sich deiner Katze an**: Rechtsklick → **Interaktion → Skills**, beliebigen `KCS-` Code einfügen und sofort nutzen (null vorinstallierter Ballast) – jeder Skill rendert live mit deiner aktuellen Katze inkl. Community-Skins &amp; Accessoires.
+- **2 offizielle Launch-Skills**: ☕ **Katzen-Café Barista (`KCS-CAT-CAFE`)** (transparente 3D-Holzbar mit Auto-Pour-Over, 5 interaktiven handgezeichneten Latte-Arts &amp; 3 anklickbaren Tassen zum Nippen) und 📊 **Täglicher Tippbericht (`KCS-DAILY-STATS`)** (24h-Aktivitätskurve, Feierabend-Erinnerung &amp; 1080×1440 Share-Karte).
+- **100 % Open Source · Strikte Offline-Sandbox**: Jeder Skill ist quelloffen, bei Installation SHA-256-geprüft und zur Laufzeit per `connect-src 'none'` komplett ohne Netzwerkzugriff; pausiert bei Passwortfeldern automatisch und protokolliert niemals Tasteninhalte.
+- **Mit jeder KI neue Skills bauen · Dual-Channel-PRs**: Kopiere den eingebauten KI-Prompt aus dem Skills-Plaza für eigene Skills und reiche sie per PR über [GitHub (`qianyiai/KuroCat-Skills`)](https://github.com/qianyiai/KuroCat-Skills) oder [Tencent Cloud CNB](https://cnb.cool/kurocat/KuroCat/-/tree/skills-mirror) für die Community ein!
+
+<p align="center">
+  <strong>🎬 <a href="https://kurocat.org/media/skills-v523-18s-en.mp4">18s Katzen-Café &amp; Tippbericht 1080P 60fps Video ansehen →</a></strong> &nbsp;·&nbsp;
+  <strong>🧩 <a href="https://kurocat.org/skills/?lang=en">Open Skills-Plaza öffnen (kurocat.org/skills) →</a></strong><br />
+  <a href="https://github.com/qianyiai/KuroCat-Skills/tree/main/skills/cat-cafe">☕ Katzen-Café Barista</a> &nbsp;·&nbsp;
+  <a href="https://github.com/qianyiai/KuroCat-Skills/tree/main/skills/daily-typing-report">📊 Täglicher Tippbericht</a> &nbsp;·&nbsp;
+  <a href="https://kurocat.org/skills/?lang=en">✦ Skill einreichen</a> &nbsp;·&nbsp;
+  <a href="https://github.com/qianyiai/KuroCat-Skills">📦 Skills-Repository</a>
 </p>
 
 ---
@@ -262,7 +289,7 @@ irm https://kurocat.org/install.ps1 | iex
 
 ## ☕ Spendiere dem Autor einen Kaffee
 
-KuroCat ist kostenlos und Open Source. Die Katze kann auf deinem Desktop schon segeln und angeln, während der Autor noch kein Abendessen gefangen hat — wenn sie dir den Tag versüßt hat, spendiere mir gerne einen Kaffee ☕ Vielen Dank!
+KuroCat ist kostenlos und Open Source. Die Katze kann schon angeln, sich umziehen, Latte Art gießen, Tippstatistiken führen… und der Autor hat immer noch kein Abendessen gefangen — wenn sie dir den Tag versüßt hat, spendiere mir gerne einen Kaffee ☕ Vielen Dank!
 
 <p>
   <a href="https://buymeacoffee.com/qianyiaikurocat" target="_blank" rel="noopener"><img src="../support-kurocat.webp" width="168" height="168" alt="KuroCat hält einen kleinen Napf mit funkelnden Augen" align="absmiddle" /></a>

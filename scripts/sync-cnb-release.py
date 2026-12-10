@@ -42,7 +42,7 @@ def load_cnb_config(env_file: Path, repo_override: str | None) -> tuple[str, str
     token = os.environ.get("KUROCAT_CNB_TOKEN", "").strip()
     repo = (repo_override or os.environ.get("KUROCAT_CNB_REPO", "")).strip() or DEFAULT_REPO
     if (not token or not repo) and env_file.exists():
-        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        for raw_line in env_file.read_text(encoding="utf-8-sig").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -133,6 +133,8 @@ def push_latest_json_branch(repo: str, token: str, cnb_latest: dict, tag: str) -
             "本仓库为 **KuroCat** 经 `kurocat.org` 域名认证的官方国内加速镜像，用于提供客户端自动更新兜底与高速安装包分流。\n\n"
             f"- **最新版本**：`{tag}`\n"
             f"- **全平台下载**：[Releases]({web_base}/-/releases) / [官网下载页](https://kurocat.org/download/)\n"
+            "- **🧩 开源技能库（CNB 独立仓）**：[https://cnb.cool/kurocat/KuroCat-Skills](https://cnb.cool/kurocat/KuroCat-Skills) · [技能广场](https://kurocat.org/skills/)（源码完全公开，欢迎直接提 PR / Issue 投稿）\n"
+            "- **🎨 社区皮肤广场**：[https://kurocat.org/skins/](https://kurocat.org/skins/)\n"
         )
         remote_url = f"https://cnb:{token}@cnb.cool/{repo}.git"
         env = os.environ.copy()

@@ -20,6 +20,7 @@
 
   <p>
     <a href="https://kurocat.org/"><img src="https://img.shields.io/badge/Website-kurocat.org-d4f044?style=flat-square&logo=googlechrome&logoColor=111" alt="Official Website" /></a>
+    <a href="https://kurocat.org/skills/"><img src="https://img.shields.io/badge/%E6%8A%80%E8%83%BD%E5%B9%BF%E5%9C%BA-kurocat.org%2Fskills-d4f044?style=flat-square&amp;labelColor=18181b" alt="KuroCat 技能广场" /></a>
     <a href="https://kurocat.org/skins/"><img src="https://img.shields.io/badge/%E7%9A%AE%E8%82%A4%E5%B9%BF%E5%9C%BA-kurocat.org%2Fskins-d4f044?style=flat-square&amp;labelColor=18181b" alt="KuroCat 皮肤广场" /></a>
     <a href="https://github.com/qianyiai/KuroCat/stargazers"><img src="https://img.shields.io/github/stars/qianyiai/KuroCat?style=flat-square&color=eab308" alt="GitHub Stars" /></a>
     <a href="https://github.com/qianyiai/KuroCat/releases/latest"><img src="https://img.shields.io/github/v/release/qianyiai/KuroCat?style=flat-square&color=38bdf8" alt="Latest Release" /></a>
@@ -30,6 +31,7 @@
   <p>
     <a href="https://pan.quark.cn/s/673684ea4103"><strong>☁️&nbsp;夸克网盘</strong></a> ·
     <a href="https://kurocat.org/"><strong>🌐&nbsp;官网试玩</strong></a> ·
+    <a href="https://kurocat.org/skills/"><strong>🧩&nbsp;技能广场</strong></a> ·
     <a href="https://kurocat.org/skins/"><strong>🎨&nbsp;皮肤广场</strong></a> ·
     <a href="#download"><strong>📥&nbsp;快速下载</strong></a> ·
     <a href="https://kurocat.org/vs/bongo-cat/"><strong>⚡&nbsp;vs&nbsp;Bongo&nbsp;Cat</strong></a> ·
@@ -56,9 +58,34 @@
 
 <p align="center">
   <strong>🌐 <a href="https://kurocat.org/">打开官网在线试玩（直接敲键盘 &amp; 摸猫头）→</a></strong> &nbsp;·&nbsp;
+  <a href="https://kurocat.org/media/skills-v523-18s.mp4">☕ 技能生态 1080P 原片</a> &nbsp;·&nbsp;
   <a href="https://kurocat.org/media/wake-pet-9s.mp4">🐈‍⬛ 9s 含音效 MP4</a> &nbsp;·&nbsp;
   <a href="https://kurocat.org/media/whale-douyin-14s.mp4">🐳 大肥鱼 1080P 原片</a> &nbsp;·&nbsp;
   <a href="https://kurocat.org/media/fishing-v519-18s.mp4">⛵ 帆船钓鱼 1080P 原片</a>
+</p>
+
+---
+
+<a id="skills"></a>
+
+## 🧩 开源技能广场（一键技能码 · 零外网沙箱 · AI 共创）
+
+<a href="https://kurocat.org/skills/" target="_blank" rel="noopener">
+  <img src="docs/skills-demo.webp" alt="KuroCat 开源技能生态实机演示：☕ 猫猫咖啡厅 3D 透明吧台手冲与交互拉花 · 📊 今日打字战绩 24h 效率曲线与专属猫咪战绩图" width="100%" />
+</a>
+
+- **一键技能码安装 · 自动适配你的猫**：客户端右键 **「互动 → 技能」** 粘贴 `KCS-` 技能码即装即用（默认零预装不臃肿），所有技能都会自动用你当前正在养的猫咪（含社区皮肤与饰品）实时展示。
+- **首发两大官方技能**：☕ **猫猫咖啡厅（`KCS-CAT-CAFE`）**（3D 透明吧台挂机手冲、5 款交互手画拉花、3 杯现点现喝）与 📊 **今日打字战绩（`KCS-DAILY-STATS`）**（24h 效率曲线、下班打卡提醒与 1080×1440 专属猫咪战绩图）。
+- **100% 开源 · 纯本地零外网沙箱**：全部技能源码公开、安装强制 SHA-256 校验、运行期锁定 `connect-src 'none'` 零网络请求；输密码自动暂停计数，绝不记录或上传任何按键内容。
+- **AI 一键造技能 · 双渠道共建**：技能广场内置 AI 技能开发提示词，复制给任意 AI 即可快速创作新技能，欢迎通过 [GitHub（`qianyiai/KuroCat-Skills`）](https://github.com/qianyiai/KuroCat-Skills) 或 [腾讯云 CNB](https://cnb.cool/kurocat/KuroCat/-/tree/skills-mirror) 提交 PR 分享给全网用户！
+
+<p align="center">
+  <strong>🎬 <a href="https://kurocat.org/media/skills-v523-18s.mp4">观看 18s 猫猫咖啡厅 &amp; 打字战绩 1080P 原片 →</a></strong> &nbsp;·&nbsp;
+  <strong>🧩 <a href="https://kurocat.org/skills/">打开开源技能广场（kurocat.org/skills）→</a></strong><br />
+  <a href="https://github.com/qianyiai/KuroCat-Skills/tree/main/skills/cat-cafe">☕ 猫猫咖啡厅</a> &nbsp;·&nbsp;
+  <a href="https://github.com/qianyiai/KuroCat-Skills/tree/main/skills/daily-typing-report">📊 今日打字战绩</a> &nbsp;·&nbsp;
+  <a href="https://kurocat.org/skills/">✦ 投稿我的技能</a> &nbsp;·&nbsp;
+  <a href="https://github.com/qianyiai/KuroCat-Skills">📦 技能源码仓</a>
 </p>
 
 ---
@@ -291,7 +318,7 @@ irm https://kurocat.org/install.ps1 | iex
 
 ## ☕ 请作者喝杯奶茶
 
-KuroCat 完全免费开源。小猫都会钓鱼了，作者还没钓到晚饭——如果它陪你度过了愉快的时光，可以用微信扫一扫，请作者喝杯奶茶 ☕ 谢谢支持！
+KuroCat 完全免费开源。小猫都会钓鱼、换装、咖啡拉花、打字统计…了，作者还没钓到晚饭——如果它陪你度过了愉快的时光，可以用微信扫一扫，请作者喝杯奶茶 ☕ 谢谢支持！
 
 <p>
   <img src="docs/support-kurocat.webp" width="200" height="200" alt="KuroCat 端着小猫碗水汪汪大眼睛求投喂" />
