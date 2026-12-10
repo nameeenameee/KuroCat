@@ -175,7 +175,9 @@ jobs:
             exit 1
           }
           Copy-Item -Force $nsis.FullName "KuroCat-$ver-x64-setup.exe"
+          Copy-Item -Force "src-tauri/target/release/KuroCat.exe" "KuroCat-$ver-x64.exe"
           Write-Host "Prepared installer: KuroCat-$ver-x64-setup.exe"
+          Write-Host "Prepared portable exe: KuroCat-$ver-x64.exe"
 
       - name: Upload unsigned Windows NSIS installer for SignPath
         if: steps.signpath_cfg.outputs.enabled == 'true'
@@ -237,17 +239,20 @@ jobs:
           name: kurocat-windows-x64
           path: |
             KuroCat-*-x64-setup.exe
+            KuroCat-*-x64.exe
 
       - name: Publish Windows assets to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          draft: false
+          generate_release_notes: true
           files: |
             KuroCat-*-x64-setup.exe
+            KuroCat-*-x64.exe
 
   build-macos:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.linux_only || inputs.windows_only || inputs.loongarch64_only || inputs.kylin_only)) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_only }}
     runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     steps:
       - name: Checkout repository
@@ -329,7 +334,7 @@ jobs:
             KuroCat-*-macos-universal.app.tar.gz
 
   build-linux:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.macos_only || inputs.windows_only || inputs.loongarch64_only || inputs.kylin_only)) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.linux_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -443,7 +448,7 @@ jobs:
             KuroCat-*-linux-${{ matrix.arch }}.AppImage
 
   build-linux-kylin-v10:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.macos_only || inputs.windows_only || inputs.loongarch64_only)) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.kylin_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -681,7 +686,7 @@ jobs:
             KuroCat-*-uos20-kylin-${{ matrix.arch }}.tar.gz
 
   build-linux-loongarch64:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.macos_only || inputs.windows_only || inputs.kylin_only)) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.loongarch64_only }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
