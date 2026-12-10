@@ -178,6 +178,12 @@ jobs:
           Copy-Item -Force "src-tauri/target/release/KuroCat.exe" "KuroCat-$ver-x64.exe"
           Write-Host "Prepared installer: KuroCat-$ver-x64-setup.exe"
           Write-Host "Prepared portable exe: KuroCat-$ver-x64.exe"
+          $tagBody = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
+          if (-not [string]::IsNullOrWhiteSpace($tagBody)) {
+            $tagBody | Out-File -FilePath "release-body.md" -Encoding utf8
+          } else {
+            "" | Out-File -FilePath "release-body.md" -Encoding utf8
+          }
 
       - name: Upload unsigned Windows NSIS installer for SignPath
         if: steps.signpath_cfg.outputs.enabled == 'true'
@@ -246,6 +252,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           draft: false
+          body_path: release-body.md
           generate_release_notes: true
           files: |
             KuroCat-*-x64-setup.exe
