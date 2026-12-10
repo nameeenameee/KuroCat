@@ -1485,8 +1485,10 @@ export class MintModel3D extends HumanoidModel3D {
   ): void {
     const inward = -side;
     if (device === 'gamepad') {
-      out.set(contact.x - inward * 0.04, contact.y + 0.115, contact.z - 0.10);
-      fingerOut.set(inward * 0.42, -0.42, 0.80).normalize();
+      // Graceful arched controller grip: wrists sit slightly behind/above the sticks,
+      // angled softly inward so thumbs land on sticks & curled fingers wrap the handles
+      out.set(contact.x - inward * 0.055, contact.y + 0.105, contact.z - 0.13);
+      fingerOut.set(inward * 0.52, -0.26, 0.81).normalize();
     } else if (device === 'mouse' || device === 'tablet' || device === 'trackpad') {
       // Palm grip: center palm & fingers squarely over the mouse hump so her index and middle
       // fingers straddle the scroll wheel and her pinky stays comfortably on the mouse body
@@ -2411,30 +2413,73 @@ export class MintModel3D extends HumanoidModel3D {
     const peekWaveL = peek * (leftIsUpperPeek ? 1 : 0);
     const peekWaveR = peek * (leftIsUpperPeek ? 0 : 1);
 
+    // 5) Graceful reference-driven finger posing (cascading curl, middle+ring pairing, natural splay & opposed thumb)
+    const isGamepad = s.device === 'gamepad';
     for (const [joints, activeHand, pressCurl, sidePhase, isMouseHand, isRightHand, peekWave] of [
       [this.fingerJointsL, activeL, pressCurlL, 0, false, false, peekWaveL],
       [this.fingerJointsR, activeR, pressCurlR, 1.4, mousingR, true, peekWaveR],
     ] as const) {
-      const seg0Arch = (isMouseHand ? -0.10 : 0.20) * activeHand;
-      const seg1Arch = (isMouseHand ? 0.18 : 0.34) * activeHand;
-      const seg2Arch = (isMouseHand ? 0.16 : 0.22) * activeHand;
       const openBlend = clamp(Math.max(activeHand, openPoseBlend, peekWave), 0, 1);
+      const handSign = isRightHand ? -1 : 1;
       for (const f of joints) {
-        const idleWave = Math.sin(elapsed * 2.15 - f.fingerIdx * 0.42 + sidePhase) * 0.055 * idleLife;
-        const pressFactor = f.fingerIdx === 0 ? 0.25 : f.fingerIdx === 4 ? 0.45 : 1.0;
-        const outerMouseHug = isMouseHand && f.fingerIdx >= 3 && f.segIdx >= 1 ? 0.14 * activeHand : 0;
-        const segBase =
-          (f.segIdx === 0 ? seg0Arch : f.segIdx === 1 ? seg1Arch : seg2Arch) + outerMouseHug;
-        let curl =
-          segBase * (f.fingerIdx === 0 ? 0.30 : 1.0) +
-          pressCurl * pressFactor +
-          idleWave +
-          emoteCurl * (f.fingerIdx === 0 ? 0.4 : 1.0);
+        const idleWave = Math.sin(elapsed * 2.15 - f.fingerIdx * 0.42 + sidePhase) * 0.045 * idleLife;
+        // Natural anatomical cascade (reference sheet): index lightest -> middle -> ring -> pinky most curved
+        const cascade =
+          f.fingerIdx === 0 ? 0 : f.fingerIdx === 1 ? -0.08 : f.fingerIdx === 2 ? 0.02 : f.fingerIdx === 3 ? 0.12 : 0.22;
+        // Reference-sheet finger grouping: middle & ring softly pair together, index & pinky splay slightly outward
+        let splay = 0;
+        if (f.segIdx === 0 && activeHand > 0.05) {
+          const baseSplay =
+            f.fingerIdx === 1 ? -0.09 : f.fingerIdx === 2 ? -0.02 : f.fingerIdx === 3 ? 0.02 : f.fingerIdx === 4 ? 0.11 : 0;
+          splay = baseSplay * handSign * activeHand;
+        }
 
-        // Side peek: confident open waving fingers with gentle phase-lagged follow-through
+        let curl = 0;
+        if (isGamepad && activeHand > 0.05) {
+          // Reference row 2 col 2 + row 4 col 3: controller grip
+          // Thumb opposed onto stick, index arched lightly over trigger/bumper, middle/ring/pinky curled onto grip
+          if (f.fingerIdx === 0) {
+            curl = (f.segIdx === 0 ? 0.26 : f.segIdx === 1 ? 0.22 : 0.18) * activeHand + pressCurl * 0.28;
+            splay = (f.segIdx === 0 ? -0.34 : -0.10) * handSign * activeHand;
+          } else if (f.fingerIdx === 1) {
+            curl = (f.segIdx === 0 ? 0.16 : f.segIdx === 1 ? 0.34 : 0.26) * activeHand + pressCurl * 0.45;
+          } else {
+            const gripBoost = f.fingerIdx === 2 ? 0.08 : f.fingerIdx === 3 ? 0.20 : 0.28;
+            curl =
+              ((f.segIdx === 0 ? 0.36 : f.segIdx === 1 ? 0.68 : 0.50) + gripBoost) * activeHand +
+              pressCurl * 0.22;
+          }
+          curl += idleWave * 0.5;
+        } else if (isMouseHand) {
+          // Reference row 1 col 4: relaxed drape over mouse hump with outer fingers hugging the curve
+          const outerHug = f.fingerIdx >= 3 && f.segIdx >= 1 ? 0.16 * activeHand : 0;
+          const segBase =
+            (f.segIdx === 0 ? -0.06 : f.segIdx === 1 ? 0.20 : 0.18) + outerHug + cascade * 0.35 * activeHand;
+          curl = segBase * activeHand + pressCurl * (f.fingerIdx <= 2 ? 0.95 : 0.35) + idleWave + emoteCurl;
+          if (f.fingerIdx === 0) {
+            const lift = f.segIdx === 0 ? -0.36 : f.segIdx === 1 ? -0.10 : 0.08;
+            splay = (f.segIdx === 0 ? 0.28 : f.segIdx === 1 ? -0.16 : -0.14) * activeHand;
+            curl = lift * activeHand + pressCurl * 0.10 + idleWave * 0.4;
+          }
+        } else {
+          // Reference row 2 col 2: graceful arched typing hand with cascading finger curve
+          const segBase =
+            (f.segIdx === 0 ? 0.18 : f.segIdx === 1 ? 0.36 : 0.24) + cascade * (f.segIdx === 0 ? 0.45 : 0.75);
+          const pressFactor = f.fingerIdx === 0 ? 0.22 : f.fingerIdx === 4 ? 0.42 : 1.0;
+          curl =
+            segBase * activeHand * (f.fingerIdx === 0 ? 0.34 : 1.0) +
+            pressCurl * pressFactor +
+            idleWave +
+            emoteCurl * (f.fingerIdx === 0 ? 0.4 : 1.0);
+          if (f.fingerIdx === 0 && activeHand > 0.05) {
+            splay = (f.segIdx === 0 ? -0.22 : -0.08) * handSign * activeHand;
+          }
+        }
+
+        // Side peek: confident open waving fingers with natural cascade & follow-through
         if (peekWave > 0.01) {
           const waveRipple = Math.sin(this.peekWavePhase - 1.05 - f.fingerIdx * 0.28) * 0.055;
-          curl += (0.04 + waveRipple) * peekWave * (f.fingerIdx === 0 ? 0.30 : 1.0);
+          curl += (0.04 + cascade * 0.28 + waveRipple) * peekWave * (f.fingerIdx === 0 ? 0.30 : 1.0);
         }
 
         // Thinking: right hand extends index finger softly near cheek while curling middle/ring/pinky;
@@ -2442,13 +2487,11 @@ export class MintModel3D extends HumanoidModel3D {
         if (thinking > 0.01 && !frame.recentlyTyping) {
           if (isRightHand) {
             if (f.fingerIdx === 1) {
-              // Index finger gently extended with subtle thoughtful tap
               const tapCurl = 0.08 + Math.sin(elapsed * 2.4) * 0.05;
               curl += tapCurl * thinking;
             } else if (f.fingerIdx === 0) {
               curl += 0.26 * thinking;
             } else {
-              // Middle, ring, pinky softly curled into palm
               const thinkSeg = f.segIdx === 0 ? 0.46 : f.segIdx === 1 ? 0.76 : 0.58;
               curl += thinkSeg * thinking;
             }
@@ -2470,21 +2513,10 @@ export class MintModel3D extends HumanoidModel3D {
           const sleepSeg =
             f.fingerIdx === 0
               ? 0.20
-              : f.segIdx === 0
-                ? 0.24
-                : f.segIdx === 1
-                  ? 0.46
-                  : 0.38;
+              : (f.segIdx === 0 ? 0.24 : f.segIdx === 1 ? 0.46 : 0.38) + cascade * 0.4;
           curl += (sleepSeg + sleepBreathCurl) * sleep;
         }
 
-        let thumbSplay = 0;
-        if (isMouseHand && f.fingerIdx === 0) {
-          // Lift thumb up out of the mouse body and wrap it gently around the mouse's right side
-          const lift = f.segIdx === 0 ? -0.48 : f.segIdx === 1 ? -0.20 : -0.05;
-          thumbSplay = (f.segIdx === 0 ? 0.30 : f.segIdx === 1 ? -0.18 : -0.16) * activeHand;
-          curl = lift * activeHand + pressCurl * 0.12 + idleWave * 0.4;
-        }
         // Smoothly blend right hand from its idle hip-curl rest to the mirrored open left-hand rest when active
         if (f.openRest && openBlend > 0.001) {
           f.bone.quaternion.copy(f.rest).slerp(f.openRest, openBlend);
@@ -2493,8 +2525,8 @@ export class MintModel3D extends HumanoidModel3D {
         }
         TMP_Q1.setFromAxisAngle(f.curlAxis, curl);
         f.bone.quaternion.multiply(TMP_Q1);
-        if (thumbSplay !== 0) {
-          TMP_Q1.setFromAxisAngle(f.backAxis, thumbSplay);
+        if (splay !== 0) {
+          TMP_Q1.setFromAxisAngle(f.backAxis, splay);
           f.bone.quaternion.multiply(TMP_Q1);
         }
       }
@@ -3044,9 +3076,94 @@ export class MintModel3D extends HumanoidModel3D {
     }
   }
 
+  /**
+   * Apply a reference-sheet anime hand pose directly to Mint's 15-joint finger rig
+   * (progressive index->pinky cascade, middle+ring pairing, graceful outer splay & opposed thumb).
+   */
+  private applyExternalHandPose(
+    joints: readonly FingerJoint[],
+    handSign: 1 | -1,
+    preset: 'relaxed' | 'pitcherGrip' | 'cupCradle' | 'rodGrip',
+    elapsed: number,
+  ): void {
+    const phase = handSign > 0 ? 0 : 1.3;
+    for (const f of joints) {
+      const breath = Math.sin(elapsed * 2.0 - f.fingerIdx * 0.4 + phase) * 0.025;
+      let curl = 0;
+      let splay = 0;
+
+      if (preset === 'pitcherGrip') {
+        // Reference row 1 col 5 / row 4 col 4: delicate pinch/hook grip on handle with dainty pinky lift
+        if (f.fingerIdx === 0) {
+          curl = f.segIdx === 0 ? 0.36 : f.segIdx === 1 ? 0.38 : 0.24;
+          splay = (f.segIdx === 0 ? -0.42 : -0.14) * handSign;
+        } else if (f.fingerIdx === 1) {
+          curl = f.segIdx === 0 ? 0.44 : f.segIdx === 1 ? 0.68 : 0.42;
+          splay = f.segIdx === 0 ? -0.06 * handSign : 0;
+        } else if (f.fingerIdx === 2 || f.fingerIdx === 3) {
+          const extra = f.fingerIdx === 3 ? 0.10 : 0;
+          curl = (f.segIdx === 0 ? 0.50 : f.segIdx === 1 ? 0.78 : 0.52) + extra;
+        } else {
+          // Pinky gracefully lifted/tapered (anime barista flair)
+          curl = f.segIdx === 0 ? 0.14 : f.segIdx === 1 ? 0.26 : 0.18;
+          splay = f.segIdx === 0 ? 0.16 * handSign : 0;
+        }
+      } else if (preset === 'cupCradle') {
+        // Reference row 4 col 3: warm cupped embrace around mug with gentle cascade
+        const cascade =
+          f.fingerIdx === 1 ? -0.06 : f.fingerIdx === 2 ? 0.02 : f.fingerIdx === 3 ? 0.10 : f.fingerIdx === 4 ? 0.18 : 0;
+        if (f.fingerIdx === 0) {
+          curl = f.segIdx === 0 ? 0.18 : f.segIdx === 1 ? 0.16 : 0.12;
+          splay = (f.segIdx === 0 ? -0.28 : -0.08) * handSign;
+        } else {
+          curl = (f.segIdx === 0 ? 0.24 : f.segIdx === 1 ? 0.42 : 0.30) + cascade;
+          if (f.segIdx === 0) {
+            splay = (f.fingerIdx === 1 ? -0.08 : f.fingerIdx === 4 ? 0.10 : 0) * handSign;
+          }
+        }
+      } else if (preset === 'rodGrip') {
+        // Firm yet graceful wrap around fishing rod / reel crank
+        if (f.fingerIdx === 0) {
+          curl = f.segIdx === 0 ? 0.34 : f.segIdx === 1 ? 0.42 : 0.28;
+          splay = (f.segIdx === 0 ? -0.44 : -0.14) * handSign;
+        } else {
+          const cascade = (f.fingerIdx - 1) * 0.06;
+          curl = (f.segIdx === 0 ? 0.56 : f.segIdx === 1 ? 0.86 : 0.60) + cascade;
+        }
+      } else {
+        // 'relaxed' — Reference row 1 col 3: graceful draped hand with natural cascade & middle+ring pairing
+        const cascade =
+          f.fingerIdx === 1 ? -0.08 : f.fingerIdx === 2 ? 0.04 : f.fingerIdx === 3 ? 0.14 : f.fingerIdx === 4 ? 0.24 : 0;
+        if (f.fingerIdx === 0) {
+          curl = f.segIdx === 0 ? 0.16 : f.segIdx === 1 ? 0.14 : 0.10;
+          splay = (f.segIdx === 0 ? -0.20 : -0.06) * handSign;
+        } else {
+          curl = (f.segIdx === 0 ? 0.16 : f.segIdx === 1 ? 0.30 : 0.22) + cascade;
+          if (f.segIdx === 0) {
+            splay = (f.fingerIdx === 1 ? -0.09 : f.fingerIdx === 4 ? 0.11 : 0) * handSign;
+          }
+        }
+      }
+
+      if (f.openRest) {
+        f.bone.quaternion.copy(f.openRest);
+      } else {
+        f.bone.quaternion.copy(f.rest);
+      }
+      TMP_Q1.setFromAxisAngle(f.curlAxis, curl + breath);
+      f.bone.quaternion.multiply(TMP_Q1);
+      if (splay !== 0) {
+        TMP_Q1.setFromAxisAngle(f.backAxis, splay);
+        f.bone.quaternion.multiply(TMP_Q1);
+      }
+    }
+  }
+
   public override updateFishingPose(fishing: Character3DFishingState): boolean {
     const handled = super.updateFishingPose(fishing);
     if (handled && fishing.active) {
+      this.applyExternalHandPose(this.fingerJointsL, 1, 'rodGrip', fishing.elapsed);
+      this.applyExternalHandPose(this.fingerJointsR, -1, 'rodGrip', fishing.elapsed);
       this.solveCorrectiveAndTwistBones(1);
       this.root.updateMatrixWorld(true);
       this.springSolver.update(fishing.dt, fishing.elapsed, 0.85, 0);
@@ -3062,6 +3179,15 @@ export class MintModel3D extends HumanoidModel3D {
     const t = cafe.elapsed;
     const happy = cafe.happy || cafe.sipPulse > 0.2 ? 1 : 0;
     const privacy = clamp(cafe.privacyAmt, 0, 1);
+
+    // Reference-driven barista finger poses per Café phase!
+    // (armL / fingerJointsL = screen-right hand; armR / fingerJointsR = screen-left hand)
+    const presetScreenRight: 'relaxed' | 'pitcherGrip' | 'cupCradle' =
+      cafe.phase === 'sipping' ? 'cupCradle' : cafe.phase === 'pouring' ? 'pitcherGrip' : 'relaxed';
+    const presetScreenLeft: 'relaxed' | 'pitcherGrip' | 'cupCradle' =
+      cafe.phase === 'sipping' ? 'cupCradle' : cafe.phase === 'frothing' ? 'pitcherGrip' : 'relaxed';
+    this.applyExternalHandPose(this.fingerJointsL, 1, presetScreenRight, t);
+    this.applyExternalHandPose(this.fingerJointsR, -1, presetScreenLeft, t);
 
     // Expressive cat ears in Cat Café mode
     const earPerk = happy * 0.14 - privacy * 0.24;

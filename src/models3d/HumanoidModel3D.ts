@@ -481,7 +481,8 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       }
       const w = arm.wrist.step(target, dt);
       const pole = TMP_POLE.set(arm.side * 0.65, -0.45, -0.55).normalize();
-      solveTwoBoneIK(arm, w, pole, finger, undefined);
+      const backDir = TMP_V2.set(arm.side * 0.65, 0.58, 0.48).normalize();
+      solveTwoBoneIK(arm, w, pole, finger, backDir);
     }
 
     return true;
@@ -589,9 +590,9 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       fingerL.set(0.20, -0.52, 0.83).normalize();
     }
 
-    for (const [arm, target, finger] of [
-      [this.armL, cafe.rightHandWorld, fingerR],
-      [this.armR, cafe.leftHandWorld, fingerL],
+    for (const [arm, target, finger, gripInward] of [
+      [this.armL, cafe.rightHandWorld, fingerR, cafe.phase === 'sipping' || cafe.phase === 'pouring'],
+      [this.armR, cafe.leftHandWorld, fingerL, cafe.phase === 'sipping' || cafe.phase === 'frothing'],
     ] as const) {
       if (!arm) continue;
       if (!arm.hasWrist) {
@@ -601,7 +602,10 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       }
       const w = arm.wrist.step(target, dt);
       const pole = TMP_POLE.set(arm.side * 0.65, -0.42, -0.56).normalize();
-      solveTwoBoneIK(arm, w, pole, finger, undefined);
+      const backDir = gripInward
+        ? TMP_V2.set(arm.side * 0.78, 0.44, 0.44).normalize()
+        : TMP_V2.set(arm.side * 0.18, 0.94, 0.28).normalize();
+      solveTwoBoneIK(arm, w, pole, finger, backDir);
     }
 
     return true;

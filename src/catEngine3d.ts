@@ -9786,7 +9786,8 @@ export class KuroCatEngine3D {
     const showTail =
       !this.tailHidden &&
       peek < 0.50 &&
-      !(this.activeCustomAdapter && this.activeCustomAdapter.isReady?.() !== false);
+      !(this.activeCustomAdapter && this.activeCustomAdapter.isReady?.() !== false) &&
+      !(isCustomModel && this.customModel !== null);
     this.tailLimb.fill.mesh.visible = showTail;
     for (const c of this.tailLimb.caps) c.visible = showTail;
     if (showTail) {
