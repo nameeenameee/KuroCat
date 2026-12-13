@@ -110,16 +110,13 @@ const HIDDEN_EXPERIMENTAL_BUILTIN_IDS = new Set([
   'doge',
 ]);
 
-let isWin7UlwMode = false;
 let webglThumbsSupported: boolean | null = null;
 
 function resolveEffectiveDim(raw?: string | null): '3d' | '2d' {
-  if (isWin7UlwMode) return '2d';
   return raw === '2d' ? '2d' : '3d';
 }
 
 function canUseWebGLThumbs(): boolean {
-  if (isWin7UlwMode) return false;
   if (webglThumbsSupported !== null) return webglThumbsSupported;
   try {
     const probe = document.createElement('canvas');
@@ -149,7 +146,7 @@ function getVisibleBuiltinCats(): CatSkinConfig[] {
     const isBuiltin = BUILTIN_IDS.has(c.id) || c.builtin !== false;
     if (!isBuiltin) return false;
     if (HIDDEN_EXPERIMENTAL_BUILTIN_IDS.has(c.id)) return false;
-    if ((isWin7UlwMode || activeDim === '2d') && c.id === 'naiwa') return false;
+    if (activeDim === '2d' && c.id === 'naiwa') return false;
     return true;
   });
 }
@@ -645,7 +642,7 @@ function setActiveTab(tab: 'presets' | 'accessories'): void {
 function syncDimToggleButtons(): void {
   const segEl = document.querySelector<HTMLElement>('.wardrobe-top-dim-seg');
   if (segEl) {
-    segEl.style.display = isWin7UlwMode ? 'none' : '';
+    segEl.style.display = '';
   }
   document.querySelectorAll<HTMLButtonElement>('[data-wdim]').forEach((btn) => {
     const active = btn.dataset.wdim === activeDim;
@@ -659,7 +656,7 @@ function setActiveDim(dim: '3d' | '2d', syncPetMode = true): void {
   activeDim = effectiveDim;
   syncDimToggleButtons();
   const lockedDaFeiYu = settings.catBreed === 'dafeiyu' && effectiveDim === '3d';
-  if (syncPetMode && !lockedDaFeiYu && !isWin7UlwMode) {
+  if (syncPetMode && !lockedDaFeiYu) {
     const patch: Partial<WardrobeAppSettings> = {};
     if (settings.renderMode !== effectiveDim) patch.renderMode = effectiveDim;
     if (effectiveDim === '2d' && settings.catBreed === 'naiwa') patch.catBreed = 'black';
@@ -851,18 +848,6 @@ function hasAnyActivePlazaAccessory(): boolean {
 }
 
 async function toggleImportedAccessory(item: WardrobeImportedAccessory): Promise<void> {
-  if (
-    isWin7UlwMode &&
-    (!accessoryMatchesDim(item, '2d') ||
-      (item.hasCommunitySpec && item.communityMode && item.communityMode !== 'sticker_2d'))
-  ) {
-    showStatus(
-      accStatusEl,
-      `「${item.name}」为 3D 专属饰品，Windows 7 兼容模式仅支持 2D 渲染`,
-      'err',
-    );
-    return;
-  }
   const cur: AccessoryLoadout = cloneWardrobeData(wardrobe.activeAccessories || createEmptyLoadout());
   const worn = isAccessoryWorn(item);
   let nextAssetSkinId: string | null | undefined = wardrobe.activeAssetSkinId ?? null;
@@ -1093,14 +1078,6 @@ async function handleImportCode(inputEl: HTMLInputElement, statusEl: HTMLElement
     if (!isTauriRuntime) {
       inputEl.value = '';
       showStatus(statusEl, `预览模式解析饰品成功：「${payload.name}」`, 'ok');
-      return;
-    }
-    if (isWin7UlwMode && !payload.dimensions.includes('2d')) {
-      showStatus(
-        statusEl,
-        `「${payload.name}」为 3D 专属饰品，Windows 7 兼容模式仅支持 2D 渲染（可导入 2D 贴纸或通用饰品）`,
-        'err',
-      );
       return;
     }
     const slotSupported = isPlazaAccessorySlotSupportedForBreed(settings.catBreed, payload.slot);
@@ -2106,9 +2083,8 @@ function bindEvents(): void {
 async function init(): Promise<void> {
   bindEvents();
   if (isTauriRuntime) {
-    isWin7UlwMode = await invoke<boolean>('is_win7_ulw_mode').catch(() => false);
-    if (isWin7UlwMode) {
-      activeDim = '2d';
+    const isWin7Ulw = await invoke<boolean>('is_win7_ulw_mode').catch(() => false);
+    if (isWin7Ulw) {
       document.documentElement.classList.add('win7-ulw-mode');
     }
   }

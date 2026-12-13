@@ -36,11 +36,6 @@ html.win7-ulw-mode .context-menu {
   margin-top: 5px;
 }
 
-html.win7-ulw-mode #render-mode-row,
-html.win7-ulw-mode .wardrobe-top-dim-seg {
-  display: none !important;
-}
-
 .context-menu {
   position: fixed;
   min-width: 214px;
@@ -2864,10 +2859,6 @@ html.win7-ulw-mode .floating-side-menu.scheme-a-menu {
   margin-top: 6px;
   padding-top: 6px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-html.win7-ulw-mode .scheme-a-menu #render-mode-row {
-  display: none !important;
 }
 
 /* Wardrobe Floating Window Tabs & Cards */

@@ -2011,28 +2011,8 @@ async fn update_settings(app: AppHandle, mut patch: AppSettings) -> Result<AppSe
         patch.tail_key_mode = normalize_tail_key_mode(&patch.tail_key_mode);
         patch.tail_key_ids = normalize_tail_key_ids(&patch.tail_key_ids);
         patch.render_mode = config::normalize_render_mode(&patch.render_mode);
-        #[cfg(windows)]
-        let win7_2d_only = win_needs_win7_ulw();
-        #[cfg(not(windows))]
-        let win7_2d_only = false;
-        if (patch.render_mode == "2d" || win7_2d_only) && patch.cat_breed == "naiwa" {
+        if patch.render_mode == "2d" && patch.cat_breed == "naiwa" {
             patch.cat_breed = "black".to_string();
-        } else if win7_2d_only {
-            let is_3d_open = {
-                let w = state.wardrobe.lock().unwrap();
-                w.imported_skins.iter().any(|s| {
-                    s.id == patch.cat_breed
-                        && (s.has_procedural_3d
-                            || s.has_glb_3d
-                            || matches!(
-                                s.character_kind.as_deref(),
-                                Some("procedural_3d") | Some("glb_3d")
-                            ))
-                })
-            };
-            if is_3d_open {
-                patch.cat_breed = "black".to_string();
-            }
         }
         patch.collar_color = config::normalize_collar_color(&patch.collar_color);
         patch.cat_name_tags = config::normalize_cat_name_tags(patch.cat_name_tags);
@@ -3461,31 +3441,6 @@ async fn import_wardrobe_skin(
 ) -> Result<wardrobe::ImportSkinResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        #[cfg(windows)]
-        if win_needs_win7_ulw() {
-            let is_3d_only_payload = payload
-                .get("characterKind")
-                .and_then(|v| v.as_str())
-                .map(|k| k == "procedural_3d" || k == "glb_3d")
-                .unwrap_or(false)
-                || payload
-                    .get("procedural3d")
-                    .and_then(|v| v.get("primitives"))
-                    .and_then(|p| p.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false)
-                || payload
-                    .get("glb3d")
-                    .and_then(|v| v.as_object())
-                    .map(|m| {
-                        m.get("dataUrl").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-                            || m.get("url").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-            if is_3d_only_payload {
-                return Err("该 3D 开放角色仅支持 3D 模式（Windows 7 兼容模式为 2D 渲染，可导入 2D 贴图角色 KC2D-*）".to_string());
-            }
-        }
         let result = {
             let mut w = state.wardrobe.lock().unwrap();
             wardrobe::import_skin_package(&mut w, payload)?
@@ -3530,27 +3485,6 @@ async fn apply_wardrobe_skin(
         let clean_id = sanitize_cat_id(&id);
         if !cat_exists(&clean_id) {
             return Err(format!("未找到预设猫咪：{clean_id}"));
-        }
-        #[cfg(windows)]
-        if win_needs_win7_ulw() {
-            if clean_id == "naiwa" {
-                return Err("奶蛙角色仅支持 3D 模式（Windows 7 兼容模式为 2D 渲染）".to_string());
-            }
-            let is_3d_open = {
-                let w = state.wardrobe.lock().unwrap();
-                w.imported_skins.iter().any(|s| {
-                    s.id == clean_id
-                        && (s.has_procedural_3d
-                            || s.has_glb_3d
-                            || matches!(
-                                s.character_kind.as_deref(),
-                                Some("procedural_3d") | Some("glb_3d")
-                            ))
-                })
-            };
-            if is_3d_open {
-                return Err("该 3D 开放角色仅支持 3D 模式（Windows 7 兼容模式为 2D 渲染）".to_string());
-            }
         }
 
         let cur_render_mode = {
@@ -3704,24 +3638,6 @@ async fn import_wardrobe_accessory(
     equip: Option<bool>,
 ) -> Result<wardrobe::ImportAccessoryResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(windows)]
-        if win_needs_win7_ulw() {
-            let comm_mode = payload
-                .get("communitySpec")
-                .and_then(|v| v.get("mode"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let dims_arr = payload.get("dimensions").and_then(|v| v.as_array());
-            let supports_2d = dims_arr
-                .map(|arr| arr.iter().any(|d| d.as_str() == Some("2d")))
-                .unwrap_or(true);
-            if matches!(comm_mode, "procedural_3d" | "glb_3d") || !supports_2d {
-                return Err(
-                    "该饰品为 3D 专属饰品，Windows 7 兼容模式仅支持 2D 渲染（可导入 2D 贴纸或通用饰品）"
-                        .to_string(),
-                );
-            }
-        }
         let state = app.state::<AppState>();
         let (active_breed, active_dim) = {
             let s = state.settings.lock().unwrap();
@@ -6626,11 +6542,7 @@ async fn quit_app(app: AppHandle) {
 pub fn apply_breed_and_save(app: &AppHandle, breed: &str) {
     handover_stage::cancel(app);
     let clean = sanitize_cat_id(breed);
-    #[cfg(windows)]
-    let win7_2d_only = win_needs_win7_ulw();
-    #[cfg(not(windows))]
-    let win7_2d_only = false;
-    let normalized = if cat_exists(&clean) && !(win7_2d_only && clean == "naiwa") {
+    let normalized = if cat_exists(&clean) {
         clean
     } else {
         "black".to_string()
@@ -6682,12 +6594,7 @@ pub fn reload_and_emit_all(app: &AppHandle) {
         render_mode_changed,
     ) = {
         let mut s = state.settings.lock().unwrap();
-        let mut disk_settings = load_settings();
-        #[cfg(windows)]
-        if win_needs_win7_ulw() && disk_settings.cat_breed == "naiwa" {
-            disk_settings.cat_breed = "black".to_string();
-            save_settings(&disk_settings);
-        }
+        let disk_settings = load_settings();
         let sc = (s.scale - disk_settings.scale).abs() > 0.01
             || s.keyboard_layout != disk_settings.keyboard_layout
             || (custom_model::extra_window_height(&s.cat_breed)
@@ -11721,25 +11628,16 @@ pub fn run() {
     let mut initial_wardrobe = wardrobe::load_wardrobe_state();
     let dropin_updated_settings =
         wardrobe::ingest_dropin_packs(&mut initial_wardrobe, &mut initial_settings);
+    // Win7 ULW fresh installs default to lightweight 2D while allowing users to switch to 3D anytime.
     #[cfg(windows)]
-    if win_needs_win7_ulw() {
-        let is_win7_unsupported_breed = initial_settings.cat_breed == "naiwa"
-            || initial_wardrobe.imported_skins.iter().any(|s| {
-                s.id == initial_settings.cat_breed
-                    && (s.has_procedural_3d
-                        || s.has_glb_3d
-                        || matches!(
-                            s.character_kind.as_deref(),
-                            Some("procedural_3d") | Some("glb_3d")
-                        ))
-            });
-        if is_win7_unsupported_breed {
-            initial_settings.cat_breed = "black".to_string();
-            if !is_first_run {
-                save_settings(&initial_settings);
-            }
-        }
-    }
+    let win7_defaulted_2d = if is_first_run && win_needs_win7_ulw() {
+        initial_settings.render_mode = "2d".to_string();
+        true
+    } else {
+        false
+    };
+    #[cfg(not(windows))]
+    let win7_defaulted_2d = false;
     if is_first_run && initial_settings.autostart {
         // Fresh install: enable standard (non-admin, zero-UAC) OS autostart by default and
         // persist settings.json immediately so turning it off later is always remembered.
@@ -11747,7 +11645,7 @@ pub fn run() {
             initial_settings.autostart = false;
         }
         save_settings(&initial_settings);
-    } else if dropin_updated_settings {
+    } else if dropin_updated_settings || win7_defaulted_2d {
         save_settings(&initial_settings);
     }
     let settings_arc = Arc::new(Mutex::new(initial_settings.clone()));

@@ -690,11 +690,7 @@ fn build_tray_menu(
         ],
     )?;
 
-    #[cfg(windows)]
-    let win7_2d_only = crate::win_needs_win7_ulw();
-    #[cfg(not(windows))]
-    let win7_2d_only = false;
-    let hide_naiwa = initial.render_mode == "2d" || win7_2d_only;
+    let hide_naiwa = initial.render_mode == "2d";
     let (breed_menu, breed_items) =
         build_breed_submenu(app, lang, &initial.cat_breed, hide_naiwa)?;
 

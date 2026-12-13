@@ -93,22 +93,6 @@ const inlineCustomThumbCache = new Map<string, string | null>();
 const inlineCustomThumbPending = new Set<string>();
 const inlineCustomThumbTimestamps = new Map<string, number>();
 
-function isWin7UlwActive(): boolean {
-  return (
-    typeof document !== 'undefined' &&
-    document.documentElement.classList.contains('win7-ulw-mode')
-  );
-}
-
-function is3DOnlyOpenSkin(imp: WardrobeImportedSkin): boolean {
-  return Boolean(
-    imp.hasProcedural3D ||
-      imp.hasGlb3D ||
-      imp.characterKind === 'procedural_3d' ||
-      imp.characterKind === 'glb_3d',
-  );
-}
-
 function applyInlineStickerThumbImg(iconWrap: HTMLElement, src: string, fallbackSvg: string): void {
   const img = document.createElement('img');
   img.src = src;
@@ -285,7 +269,6 @@ function showStatus(el: HTMLElement | null, text: string, kind: 'ok' | 'err' | '
 }
 
 function getActiveDim(): '2d' | '3d' {
-  if (isWin7UlwActive()) return '2d';
   const breedId = host?.getCatBreed();
   if (breedId === 'naiwa') return '3d';
   if (breedId === 'dafeiyu') return '2d';
@@ -550,18 +533,6 @@ function renderAccessoryAdjustDock(): void {
 
 async function toggleImportedAccessory(item: WardrobeImportedAccessory): Promise<void> {
   if (!isPlazaAccessorySlotSupportedForBreed(host?.getCatBreed(), item.slot)) return;
-  if (
-    isWin7UlwActive() &&
-    (!accessoryMatchesDim(item, '2d') ||
-      (item.hasCommunitySpec && item.communityMode && item.communityMode !== 'sticker_2d'))
-  ) {
-    showStatus(
-      accStatusEl,
-      `「${item.name}」为 3D 专属饰品，Windows 7 兼容模式仅支持 2D 渲染`,
-      'err',
-    );
-    return;
-  }
   const next: AccessoryLoadout = cloneWardrobeData(wardrobe.activeAccessories || createEmptyLoadout());
   const currentlyWorn = isAccessoryWorn(item);
   let nextAssetSkinId: string | null = wardrobe.activeAssetSkinId ?? null;
@@ -782,18 +753,9 @@ async function handleImportCode(inputEl: HTMLInputElement | null, statusEl: HTML
     }
     const breedId = host.getCatBreed();
     const isNaiwa = breedId === 'naiwa';
-    const win7Only2d = isWin7UlwActive();
     const slotSupported = isPlazaAccessorySlotSupportedForBreed(breedId, payload.slot);
     const curDim = getActiveDim();
     const supportsCurDim = payload.dimensions.includes(curDim);
-    if (win7Only2d && !payload.dimensions.includes('2d')) {
-      showStatus(
-        statusEl,
-        `「${payload.name}」为 3D 专属饰品，Windows 7 兼容模式仅支持 2D 渲染（可导入 2D 贴纸或通用饰品）`,
-        'err',
-      );
-      return;
-    }
     const shouldEquip = slotSupported && supportsCurDim;
     showStatus(
       statusEl,
@@ -822,9 +784,7 @@ async function handleImportCode(inputEl: HTMLInputElement | null, statusEl: HTML
       if (!supportsAnyPlazaAccessories(breedId)) {
         showStatus(
           statusEl,
-          win7Only2d
-            ? `已收录「${payload.name}」，切回猫咪即可佩戴~`
-            : `已收录「${payload.name}」，切回猫咪或奶蛙即可佩戴~`,
+          `已收录「${payload.name}」，切回猫咪或奶蛙即可佩戴~`,
           'ok',
         );
       } else if (isNaiwa && (!slotSupported || !supportsCurDim)) {
@@ -893,11 +853,8 @@ async function handleImportCode(inputEl: HTMLInputElement | null, statusEl: HTML
 
 function renderImportedSkins(): void {
   if (!importedSkinsWrapEl || !importedSkinsListEl) return;
-  const win7Only2d = isWin7UlwActive();
   // Skins with pinnedFirst are promoted to slot #1 in the main role pills so avoid duplicating them here.
-  const list = (wardrobe.importedSkins || []).filter(
-    (s) => !s.pinnedFirst && !(win7Only2d && is3DOnlyOpenSkin(s)),
-  );
+  const list = (wardrobe.importedSkins || []).filter((s) => !s.pinnedFirst);
   importedSkinsWrapEl.classList.toggle('hidden', list.length === 0);
   importedSkinsWrapEl.classList.toggle('is-collapsed', inlineSkinsCollapsed);
   btnSkinsCollapseEl?.setAttribute('aria-expanded', inlineSkinsCollapsed ? 'false' : 'true');

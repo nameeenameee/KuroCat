@@ -1959,10 +1959,13 @@ export class KuroCatEngine3D {
   private gpInputLive = false;
   private readonly gpLiveState = { lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, buttons: 0 };
   private fpsCap = 0;
+  private maxDprCap = 1.25;
+  private softwareRenderer = false;
   private sleepTrimSent = false;
   public onDeepSleep: (() => void) | null = null;
   public onInteractionSync: ((ev: PetInteractionEvent) => void) | null = null;
   public onTreatUpdate: ((status: TreatStatusSnapshot) => void) | null = null;
+  public onAfterRender: (() => void) | null = null;
 
   // Interactive "喂猫条" (Churu squeeze-tube treat) 3D prop & 5-phase state machine
   private treatGroup = new THREE.Group();
@@ -2145,7 +2148,19 @@ export class KuroCatEngine3D {
       });
     }
     this.renderer = createResilientWebGLRenderer(canvas);
-    this.renderer.setPixelRatio(Math.min(1.25, window.devicePixelRatio || 1));
+    try {
+      const gl = this.renderer.getContext();
+      let glRenderer = String(gl.getParameter(gl.RENDERER) || '');
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      if (dbg) {
+        const unmasked = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
+        if (unmasked) glRenderer = `${glRenderer} ${unmasked}`;
+      }
+      this.softwareRenderer = /swiftshader|llvmpipe|software|microsoft basic render/i.test(glRenderer);
+    } catch {
+      this.softwareRenderer = false;
+    }
+    this.renderer.setPixelRatio(Math.min(this.maxDprCap, window.devicePixelRatio || 1));
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.localClippingEnabled = true;
@@ -3907,8 +3922,8 @@ export class KuroCatEngine3D {
       Math.abs(h - g.baseHeight) <= Math.max(4, g.baseHeight * 0.05);
     this.stageViewActive = stageViewActive;
     // Cap expanded full-monitor handover stage at 1.0 DPR (-56% 4x MSAA SwapChain GPU Commit)
-    // and seated HiDPI desk at 1.25 DPR (-31% permanent WebGL MSAA backbuffer while staying 1:1 on 125% Windows).
-    const targetDpr = stageViewActive ? 1.0 : Math.min(1.25, window.devicePixelRatio || 1);
+    // and seated HiDPI desk at `maxDprCap` (default 1.25 DPR; 1.0 on Win7 software WebGL).
+    const targetDpr = stageViewActive ? 1.0 : Math.min(this.maxDprCap, window.devicePixelRatio || 1);
     const dprChanged = Math.abs(this.renderer.getPixelRatio() - targetDpr) > 1e-3;
     if (dprChanged) this.renderer.setPixelRatio(targetDpr);
     this.renderer.getSize(this.viewportSize);
@@ -4241,6 +4256,17 @@ export class KuroCatEngine3D {
     }
   }
 
+  public isSoftwareRenderer(): boolean {
+    return this.softwareRenderer;
+  }
+
+  public setMaxDprCap(cap: number): void {
+    const next = Math.max(0.75, Math.min(1.25, Number.isFinite(cap) ? cap : 1.25));
+    if (Math.abs(next - this.maxDprCap) < 1e-3) return;
+    this.maxDprCap = next;
+    if (!this.disposed) this.resize();
+  }
+
   public setFpsCap(cap: number): void {
     this.fpsCap = cap === 30 ? 30 : cap === 60 ? 60 : 0;
   }
@@ -4317,6 +4343,7 @@ export class KuroCatEngine3D {
     this.cancelInactiveNaiwaDispose();
     this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.canvas.style.transform = '';
+    this.onAfterRender = null;
     this.stop();
     this.customModel?.dispose();
     this.customModel = null;
@@ -4430,6 +4457,7 @@ export class KuroCatEngine3D {
       this.catRoot.updateMatrixWorld(true);
     }
     this.renderScene();
+    this.onAfterRender?.();
 
     if (this.rafId !== frameId) return;
 
