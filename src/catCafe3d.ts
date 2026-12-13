@@ -78,7 +78,7 @@ interface KuroCat3DRigBridge {
   attachLocal(local: THREE.Vector3, out: THREE.Vector3): THREE.Vector3;
   deformCatBody(): void;
   placeHeadAndCollar(): void;
-  currentSkin?: { id: string; name?: string } | null;
+  currentSkin?: { id: string; name?: string; model3d?: { modelFile?: string } } | null;
   activeCustomAdapter?: Character3DAdapter | null;
   setSeatedCatVisible?(visible: boolean): void;
   wakeRendering?: () => void;
@@ -86,7 +86,6 @@ interface KuroCat3DRigBridge {
     updateCafePose?(cafe: Character3DCafeState): boolean;
     getAccessoryFit?(): Character3DAccessoryFit | null;
   } | null;
-  currentSkin?: { id: string; model3d?: { modelFile?: string } } | null;
 }
 
 interface SteamPuff3D {
@@ -568,9 +567,11 @@ export class CatCafeController3D {
     lookTargetWorld: new THREE.Vector3(),
     leanX: 0,
     leanZ: 0,
+    hopY: 0,
     headYaw: 0,
     headPitch: 0,
     headRoll: 0,
+    happy: false,
     isHappy: false,
     sipPulse: 0,
     bellTapAmt: 0,
@@ -663,25 +664,6 @@ export class CatCafeController3D {
   private smoothHeadRoll = 0;
   private readonly smoothPawL = new THREE.Vector3(-0.30, 0.56, 0.52);
   private readonly smoothPawR = new THREE.Vector3(0.32, 0.56, 0.52);
-  private readonly cafeAdapterState: Character3DCafeState = {
-    active: false,
-    dt: 1 / 60,
-    elapsed: 0,
-    phase: 'grinding',
-    phaseTime: 0,
-    rootPos: new THREE.Vector3(),
-    rootRot: new THREE.Euler(),
-    rootScale: 1,
-    leftHandWorld: new THREE.Vector3(),
-    rightHandWorld: new THREE.Vector3(),
-    lookTargetWorld: new THREE.Vector3(),
-    leanX: 0,
-    leanZ: 0,
-    hopY: 0,
-    happy: false,
-    sipPulse: 0,
-    privacyAmt: 0,
-  };
 
   private getActiveCustomModel() {
     return this.rig.currentSkin?.model3d?.modelFile && this.rig.customModel

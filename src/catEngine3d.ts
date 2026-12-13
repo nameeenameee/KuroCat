@@ -35,6 +35,7 @@ import {
   TaperTube3D,
   approach,
   clamp,
+  type DeskTableStyle,
   type MouseStyle,
   mergeStaticGeometries,
   mix,
@@ -1721,6 +1722,10 @@ export class KuroCatEngine3D {
   private readonly customDeskProvider: DeskTargetProvider = {
     keyTopWorld: (keyId, out) => this.desk.keyTopWorld(keyId, out),
     mouseTopWorld: (out) => this.desk.mouseTopWorld(out),
+    mousePalmAnchorWorld: (outPos, outForward, outUp) =>
+      this.desk.mousePalmAnchorWorld(outPos, outForward, outUp),
+    syncMouseToPalmAnchor: (palmWorld, weight) => this.desk.syncMouseToPalmAnchor(palmWorld, weight),
+    resolveMouseCollision: (worldPoint, radius, out) => this.desk.resolveMouseCollision(worldPoint, radius, out),
     gamepadLimbTargets: (outL, outR, outTail) => this.desk.gamepadLimbTargets(outL, outR, outTail),
     leftMouseDown: false,
     rightMouseDown: false,
@@ -5793,6 +5798,25 @@ export class KuroCatEngine3D {
     this.wakeRendering();
   }
 
+  public setTableVisible(visible: boolean): void {
+    this.desk.setTableVisible(visible);
+    this.lastCamKey = '';
+    this.wakeRendering();
+  }
+
+  public isTableVisible(): boolean {
+    return this.desk.isTableVisible();
+  }
+
+  public setTableStyle(style: DeskTableStyle): void {
+    this.desk.setTableStyle(style);
+    this.wakeRendering();
+  }
+
+  public getTableStyle(): DeskTableStyle {
+    return this.desk.getTableStyle();
+  }
+
   public setMouseStyle(style: MouseStyle): void {
     this.desk.setMouseStyle(style);
     this.wakeRendering();
@@ -6785,6 +6809,16 @@ export class KuroCatEngine3D {
     const impulseScale = (synthetic ? 0.42 : 1.0) * this.getSmallStageAtten();
     const bubble = formatBubbleForVk(vk, k.spec, this.desk.getLayoutId()) || k.spec.label || k.spec.id;
 
+    const useTail =
+      this.currentSkin?.id === 'naiwa'
+        ? false
+        : this.tailKeyMode === 'custom'
+          ? this.tailKeyIdSet.has(k.spec.id)
+          : !this.isCross &&
+            this.tailKeyMode !== 'off' &&
+            (this.desk.isRightEdgeTailKey(k.spec.id) ||
+              (this.tailKeyMode === 'smart' && (k.spec.id === 'space' || k.spec.id === 'enter')));
+
     // Allow custom 3D models to override key routing (e.g. 4-zone split or autonomous items);
     // returning null falls through to KuroCat's standard paw/tail typing algorithm.
     if (this.currentSkin?.model3d?.modelFile && this.customModel) {
@@ -6797,6 +6831,8 @@ export class KuroCatEngine3D {
       const route = this.customModel.onKeyDown(k.spec.id, keyWorld, {
         elapsed: this.elapsed,
         pointerBusy,
+        tailKeyMode: this.tailKeyMode,
+        isCustomTailKey: this.tailKeyMode === 'custom' && this.tailKeyIdSet.has(k.spec.id),
         keyTopWorld: (id, out) => this.desk.keyTopWorld(id, out),
       });
       if (route?.handled) {
@@ -6806,15 +6842,6 @@ export class KuroCatEngine3D {
       }
     }
 
-    const useTail =
-      this.currentSkin?.id === 'naiwa'
-        ? false
-        : this.tailKeyMode === 'custom'
-          ? this.tailKeyIdSet.has(k.spec.id)
-          : !this.isCross &&
-            this.tailKeyMode !== 'off' &&
-            (this.desk.isRightEdgeTailKey(k.spec.id) ||
-              (this.tailKeyMode === 'smart' && (k.spec.id === 'space' || k.spec.id === 'enter')));
     if (useTail) {
       this.triggerTailKey(k.spec.id, bubble, impulseScale);
       return;
@@ -8488,15 +8515,21 @@ export class KuroCatEngine3D {
     const effAz = az * (1 - clamp(this.peekAmt, 0, 1));
     const layoutId = this.desk.getLayoutId();
     const tabletPad = this.desk.isTabletActive() ? 1 : 0;
+    const tablePad = this.desk.isTableVisible() ? 1 : 0;
     const padVisible = this.desk.pad.enabled && !this.desk.isTabletActive() && !this.desk.isGamepadActive();
-    const camKey = `${padVisible ? 1 : 0}|${effAz.toFixed(4)}|${el.toFixed(4)}|${layoutId}|${tabletPad}|${this.camera.aspect.toFixed(4)}|${this.renderScale.toFixed(3)}`;
+    const isCustomModelCam = Boolean(this.currentSkin?.model3d?.modelFile) && this.customModel !== null;
+    const isMintCam = isCustomModelCam && this.currentSkin?.id === 'mint';
+    const scruffT = isCustomModelCam ? clamp(this.scruffAmt, 0, 1) : 0;
+    const mintCamScale = isMintCam ? mix(0.78, 1.48, scruffT) : 1.0 + scruffT * 0.14;
+    const camAnchorY = isMintCam ? mix(0.72, 0.12, scruffT) : this.camAnchor.y;
+    const camKey = `${padVisible ? 1 : 0}|${effAz.toFixed(4)}|${el.toFixed(4)}|${layoutId}|${tabletPad}|${tablePad}|${this.camera.aspect.toFixed(4)}|${this.renderScale.toFixed(3)}|${mintCamScale.toFixed(3)}|${camAnchorY.toFixed(3)}`;
     if (camKey !== this.lastCamKey) {
       this.lastCamKey = camKey;
       const baseDist = layoutId === '108' ? 9.7 : layoutId === '98' ? 8.95 : 8.1;
-      const reqHalfW = (layoutId === '108' ? 1.98 : layoutId === '98' ? 1.79 : 1.56) + tabletPad * 0.12;
+      const reqHalfW = ((layoutId === '108' ? 1.98 : layoutId === '98' ? 1.79 : 1.56) + tabletPad * 0.12 + tablePad * 0.16) * (isMintCam ? 0.80 : 1.0);
       const tanHalfFov = Math.tan((this.camera.fov * Math.PI) / 360);
       const aspectFitDist = reqHalfW / (tanHalfFov * Math.max(0.55, this.camera.aspect));
-      const dist = Math.max(baseDist, aspectFitDist) / Math.max(0.25, this.renderScale);
+      const dist = (Math.max(baseDist * mintCamScale, aspectFitDist * (isMintCam ? mix(1.0, 1.42, scruffT) : 1 + scruffT * 0.14))) / Math.max(0.25, this.renderScale);
       // Dynamically tighten camera near/far planes around the active view distance to maximize
       // depth-buffer precision and prevent z-fighting on thin layered anime geometry.
       const desiredNear = clamp(dist * 0.12, 0.5, 2.0);
@@ -8508,10 +8541,10 @@ export class KuroCatEngine3D {
       }
       this.camera.position.set(
         this.camAnchor.x + Math.sin(effAz) * Math.cos(el) * dist,
-        this.camAnchor.y + Math.sin(el) * dist,
+        camAnchorY + Math.sin(el) * dist,
         this.camAnchor.z + Math.cos(effAz) * Math.cos(el) * dist,
       );
-      this.camera.lookAt(this.camAnchor);
+      this.camera.lookAt(this.camAnchor.x, camAnchorY, this.camAnchor.z);
       // Extend the image on the left for the Magic Trackpad without moving the viewpoint.
       // Preserve desktopStage's extended right-hand frustum whenever a handover stage is open.
       if (!this.stageViewActive) {
@@ -9177,13 +9210,19 @@ export class KuroCatEngine3D {
     this.desk.update(dt, this.leftMouseDown, this.rightMouseDown, deskHopY, this.privacyClose, mousing);
     const isCustomModel = Boolean(this.currentSkin?.model3d?.modelFile) && this.customModel !== null;
     if (isCustomModel) {
-      this.desk.deskGroup.scale.setScalar(0.78);
-      this.desk.deskGroup.position.set(0.16, -peek * 1.65, 0.08);
+      const deskHide = clamp(Math.max(peek, this.scruffAmt), 0, 1);
+      const isMintStanding = this.currentSkin?.id === 'mint';
+      const deskScale = isMintStanding ? 0.62 : 0.78;
+      const baseDeskX = isMintStanding ? 0.14 : 0.16;
+      const baseDeskY = isMintStanding ? 0.36 : 0;
+      const baseDeskZ = isMintStanding ? 0.02 : 0.08;
+      this.desk.deskGroup.scale.setScalar(deskScale);
+      this.desk.deskGroup.position.set(baseDeskX, baseDeskY - deskHide * 1.65, baseDeskZ);
       if (this.desk.isGamepadActive()) {
         this.desk.setGamepadHome(0.06, 0.96);
       }
-      this.desk.deskGroup.visible = !this.externalRenderHook && peek < 0.85;
-      this.catShadow.visible = !this.externalRenderHook && this.chromaKeyBg === null && peek < 0.35;
+      this.desk.deskGroup.visible = !this.externalRenderHook && deskHide < 0.85;
+      this.catShadow.visible = !this.externalRenderHook && this.chromaKeyBg === null && deskHide < 0.35;
     } else {
       const customDeskHandled =
         isNaiwaStanding && Boolean(this.activeCustomAdapter?.syncDeskTransform?.(deskHopY, peek));

@@ -105,6 +105,8 @@ interface AppSettings {
   keyboardLayout: KeyboardLayoutId;
   trackpadEnabled?: boolean;
   whiteKeyboard?: boolean;
+  deskTableVisible?: boolean;
+  deskTableStyle?: 'wood' | 'glass';
   keyboardOrientation: KeyboardOrientation;
   privacyPasswordGuard: boolean;
   tailKeyMode: TailKeyMode;
@@ -296,6 +298,8 @@ let settings: AppSettings = {
   keyboardLayout: isMacPlatform() ? 'macbook' : '65',
   trackpadEnabled: false,
   whiteKeyboard: false,
+  deskTableVisible: true,
+  deskTableStyle: 'wood',
   keyboardOrientation: 'cat',
   privacyPasswordGuard: true,
   tailKeyMode: 'smart',
@@ -1724,6 +1728,7 @@ function syncUI(): void {
 
   setToggleSwitch('sw-privacy', settings.privacyPasswordGuard !== false);
   setToggleSwitch('sw-bubbles', settings.showKeyBubbles);
+  setToggleSwitch('sw-desk-table', settings.deskTableVisible !== false);
   setToggleSwitch('sw-lock', settings.clickThroughLocked);
   setToggleSwitch('sw-sound', settings.soundEnabled);
   setToggleSwitch('sw-idle-purr', Boolean(settings.idlePurrEnabled));
@@ -1857,6 +1862,15 @@ function syncUI(): void {
   });
   document.querySelectorAll<HTMLButtonElement>('[data-kborient]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.kborient === kbOrient);
+  });
+  const deskTableMode =
+    settings.deskTableVisible === false
+      ? 'off'
+      : settings.deskTableStyle === 'glass'
+        ? 'glass'
+        : 'wood';
+  document.querySelectorAll<HTMLButtonElement>('[data-desktable]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.desktable === deskTableMode);
   });
 
   const fpsCap = settings.fpsCap === 30 ? '30' : settings.fpsCap === 60 ? '60' : '0';
@@ -2329,7 +2343,7 @@ async function bootstrap(): Promise<void> {
     }
 
     const target = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-action], [data-emotion], [data-treatflavor], [data-fishrule], [data-fishreel], [data-fishplay], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-hoverfade], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-livechroma]',
+      '[data-action], [data-emotion], [data-treatflavor], [data-fishrule], [data-fishreel], [data-fishplay], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-hoverfade], [data-kblayout], [data-kborient], [data-desktable], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-livechroma]',
     );
     if (!target) return;
 
@@ -2486,6 +2500,16 @@ async function bootstrap(): Promise<void> {
         return;
       }
 
+      const deskTableAttr = target.dataset.desktable;
+      if (deskTableAttr === 'wood' || deskTableAttr === 'glass' || deskTableAttr === 'off') {
+        if (deskTableAttr === 'off') {
+          void applySettingsPatch({ deskTableVisible: false });
+        } else {
+          void applySettingsPatch({ deskTableVisible: true, deskTableStyle: deskTableAttr });
+        }
+        return;
+      }
+
       const tailModeAttr = target.dataset.tailmode;
       if (
         tailModeAttr === 'smart' ||
@@ -2516,6 +2540,9 @@ async function bootstrap(): Promise<void> {
           break;
         case 'toggle-bubbles':
           void applySettingsPatch({ showKeyBubbles: !settings.showKeyBubbles });
+          break;
+        case 'toggle-desk-table':
+          void applySettingsPatch({ deskTableVisible: !(settings.deskTableVisible !== false) });
           break;
         case 'toggle-lock':
           void applySettingsPatch({ clickThroughLocked: !settings.clickThroughLocked });

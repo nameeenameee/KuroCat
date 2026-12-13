@@ -45,6 +45,15 @@ export interface ArmChain {
   handBackLocal?: THREE.Vector3;
   /** Optional max reach fraction of (lenA + lenB) to prevent straight-locked elbows (default 0.992). */
   maxReachFrac?: number;
+  /**
+   * Optional bone-local elbow hinge axis (`upperDir_local × foreDir_local`, e.g. `(0, 0, -1)` for Bip001).
+   * When set, `upper` is twist-aligned to the IK bend plane so `fore` bends as a pure 1-DOF hinge.
+   */
+  elbowHingeLocal?: THREE.Vector3;
+  /** Optional bone-local unit vector along `upper` toward `fore` (defaults to +Y). */
+  upperAxisLocal?: THREE.Vector3;
+  /** Optional bind-pose quaternion of `fore` used with `elbowHingeLocal`. */
+  foreBindQuat?: THREE.Quaternion;
 }
 
 /**
@@ -245,8 +254,32 @@ export function solveTwoBoneIK(
   const sinA = Math.sqrt(1 - cosA * cosA);
   const elbowGoal = TMP_V7.copy(S).addScaledVector(dir, a * cosA).addScaledVector(bend, a * sinA);
 
-  const E0 = arm.fore.getWorldPosition(TMP_V8);
-  swingBoneWorld(arm.upper, E0.sub(S), TMP_V9.copy(elbowGoal).sub(S), arm.fore);
+  if (arm.elbowHingeLocal) {
+    // Twist-align `upper` to the IK bend plane so `fore` bends purely around its anatomical hinge axis
+    const Uw = TMP_V8.copy(elbowGoal).sub(S).normalize();
+    const Hw = TMP_V9.crossVectors(bend, dir);
+    if (Hw.lengthSq() < 1e-8) Hw.set(0, 0, -1);
+    else Hw.normalize();
+    const Sw = TMP_V10.crossVectors(Uw, Hw).normalize();
+    const mWorld = TMP_M4.makeBasis(Uw, Hw, Sw);
+
+    const Ul = TMP_V4.copy(arm.upperAxisLocal ?? UP).normalize();
+    const Hl = TMP_V5.copy(arm.elbowHingeLocal).addScaledVector(Ul, -arm.elbowHingeLocal.dot(Ul)).normalize();
+    const Sl = TMP_V6.crossVectors(Ul, Hl).normalize();
+    const mLocalT = TMP_M4_B.makeBasis(Ul, Hl, Sl).transpose();
+    mWorld.multiply(mLocalT);
+
+    TMP_Q1.setFromRotationMatrix(mWorld);
+    const parentQ = arm.upper.parent ? arm.upper.parent.getWorldQuaternion(TMP_Q2) : TMP_Q2.identity();
+    arm.upper.quaternion.copy(parentQ.invert().multiply(TMP_Q1));
+    if (arm.foreBindQuat) arm.fore.quaternion.copy(arm.foreBindQuat);
+    updateBoneMatrixWorldSelf(arm.upper);
+    updateBoneMatrixWorldSelf(arm.fore);
+    updateBoneMatrixWorldSelf(arm.hand);
+  } else {
+    const E0 = arm.fore.getWorldPosition(TMP_V8);
+    swingBoneWorld(arm.upper, E0.sub(S), TMP_V9.copy(elbowGoal).sub(S), arm.fore);
+  }
 
   const E1 = arm.fore.getWorldPosition(TMP_V8);
   const W1 = arm.hand.getWorldPosition(TMP_V9);

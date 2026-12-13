@@ -95,6 +95,8 @@ interface ObsAppSettings {
   keyboardLayout?: KeyboardLayoutId;
   trackpadEnabled?: boolean;
   whiteKeyboard?: boolean;
+  deskTableVisible?: boolean;
+  deskTableStyle?: 'wood' | 'glass';
   keyboardOrientation?: KeyboardOrientation;
   tailKeyMode?: TailKeyMode;
   tailKeyIds?: string[];
@@ -1185,6 +1187,8 @@ function syncObs3D(
     engine3d.setTrackpad(currentSettings.trackpadEnabled === true);
     engine3d.onTrackpad(lastPadPoints);
     engine3d.setKeyboardConfig(layout, orient, currentSettings.whiteKeyboard === true);
+    engine3d.setTableStyle(currentSettings.deskTableStyle === 'glass' ? 'glass' : 'wood');
+    engine3d.setTableVisible(currentSettings.deskTableVisible !== false);
     engine3d.setTailKeyConfig(tailMode, tailIds);
     engine3d.setRenderScale(overrideScale ?? 1.0);
     engine3d.setPrivacyMode(privacyActive);
@@ -1358,6 +1362,8 @@ function applyState(): void {
   engine.setTrackpad(currentSettings.trackpadEnabled === true);
   engine.onTrackpad(lastPadPoints);
   engine.setKeyboardConfig(layout, orient, currentSettings.whiteKeyboard === true);
+  engine.setTableStyle(currentSettings.deskTableStyle === 'glass' ? 'glass' : 'wood');
+  engine.setTableVisible(currentSettings.deskTableVisible !== false);
   engine.setTailKeyConfig(tailMode, tailIds);
   engine.setRenderScale(overrideScale ?? 1.0);
   engine.setGameActive(gameActive || gpuEcoActive);

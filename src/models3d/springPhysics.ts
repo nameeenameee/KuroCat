@@ -19,6 +19,10 @@ export interface SpringBoneParams {
   collide: boolean;
   /** Optional lateral/forward inertia gain (default 1.0). */
   inertiaScale?: number;
+  /** Optional 0..1 blend pulling rest direction toward world-down (0, -1, 0) so long hair hangs with gravity regardless of head tilt. */
+  worldDownBias?: number;
+  /** Optional multi-frequency cloth flutter amplitude (world units/sec^2) for lively fabric ripple in idle/motion. */
+  flutterScale?: number;
 }
 
 export interface SpringSphereCollider {
@@ -28,6 +32,8 @@ export interface SpringSphereCollider {
   offsetLocal: THREE.Vector3;
   /** Sphere radius in world units. */
   radius: number;
+  /** Optional group filter; if set, only matching groups collide with this sphere. */
+  groups?: Set<string>;
   /** Cached world-space center updated once per frame. */
   worldCenter: THREE.Vector3;
 }
@@ -55,6 +61,29 @@ export interface SpringBoxCollider {
   maxZ: number;
 }
 
+export interface SpringStrandCollisionRule {
+  /** First bone group tag (e.g. 'hairBack', 'hairFront'). */
+  groupA: string;
+  /** Second bone group tag (e.g. 'sleeve', 'ribbon', 'chest', 'skirt'). */
+  groupB: string;
+  /** Fraction of separation push applied to groupA (0..1). */
+  weightA: number;
+  /** Fraction of separation push applied to groupB (0..1). */
+  weightB: number;
+  /** Multiplier on (hitRadiusA + hitRadiusB) (default 1.0). */
+  radiusScale?: number;
+  /** Extra surface clearance gap in world units (default 0). */
+  extraGap?: number;
+}
+
+interface StrandCollisionPair {
+  idxA: number;
+  idxB: number;
+  minDist: number;
+  weightA: number;
+  weightB: number;
+}
+
 interface SpringJoint {
   bone: THREE.Object3D;
   restQuat: THREE.Quaternion;
@@ -62,25 +91,52 @@ interface SpringJoint {
   boneAxisLocal: THREE.Vector3;
   /** Rest-pose segment length in world units. */
   boneLength: number;
+  /** Rest-pose world-space head & tail captured at registration (used to cap rest-pose strand minDist). */
+  restHeadWorld: THREE.Vector3;
+  restTailWorld: THREE.Vector3;
+  /** Current frame world-space bone head position. */
+  currHead: THREE.Vector3;
   /** Current world-space tip position. */
   currTail: THREE.Vector3;
   /** Current world-space tip velocity (units/sec). */
   vel: THREE.Vector3;
   /** Previous frame world-space bone origin (for teleport detection & inertia scaling). */
   prevHead: THREE.Vector3;
+  /** Cached per-frame rest direction, world quaternion, and scaled segment length for strand collision pass. */
+  restDirWorld: THREE.Vector3;
+  restWorldQ: THREE.Quaternion;
+  segLenLive: number;
+  /** Bounding sphere center & half-length for fast AABB strand collision culling. */
+  midX: number;
+  midY: number;
+  midZ: number;
+  boundR: number;
+  /** Connected chain ID (bones sharing an ancestor chain never self-collide). */
+  chainId: number;
+  /** Topological index of parent SpringJoint (-1 if chain root). */
+  parentJointIdx: number;
+  /** Scratch flag & multi-contact push accumulator for jitter-free strand collision pass. */
+  dirty: boolean;
+  /** True when this joint was pushed by a body or strand collider on the previous frame. */
+  wasCollided: boolean;
+  pushX: number;
+  pushY: number;
+  pushZ: number;
+  pushCount: number;
   /** Depth along the chain (0 = root, 1, 2, ...). */
   depth: number;
   /** Deterministic phase for gentle ambient wind variation. */
   phase: number;
   /** +1 = left, -1 = right, 0 = center. */
   side: number;
-  /** Group tag (e.g. 'hairFront', 'hairBack', 'ribbon', 'sleeve', 'chest', 'skirt', 'waist'). */
+  /** Group tag (e.g. 'hairFront', 'hairBack', 'ribbon', 'tie', 'sleeve', 'chest', 'skirt', 'waist'). */
   group: string;
   params: SpringBoneParams;
   initialized: boolean;
 }
 
 const TMP_HEAD = new THREE.Vector3();
+const TMP_RAW_REST_DIR = new THREE.Vector3();
 const TMP_REST_DIR = new THREE.Vector3();
 const TMP_REST_TAIL = new THREE.Vector3();
 const TMP_CLIP_TAIL = new THREE.Vector3();
@@ -93,10 +149,71 @@ const TMP_WIND = new THREE.Vector3();
 const TMP_DIFF = new THREE.Vector3();
 const TMP_AB = new THREE.Vector3();
 const TMP_CLOSEST = new THREE.Vector3();
+const TMP_MID = new THREE.Vector3();
+const TMP_MID_PUSH = new THREE.Vector3();
+const TMP_SEG_D1 = new THREE.Vector3();
+const TMP_SEG_D2 = new THREE.Vector3();
+const TMP_SEG_R = new THREE.Vector3();
+const TMP_SEG_CA = new THREE.Vector3();
+const TMP_SEG_CB = new THREE.Vector3();
+const TMP_SEG_N = new THREE.Vector3();
 const TMP_Q_PARENT = new THREE.Quaternion();
 const TMP_Q_REST_WORLD = new THREE.Quaternion();
 const TMP_Q_DELTA = new THREE.Quaternion();
 const TMP_WORLD_SCALE = new THREE.Vector3();
+
+/**
+ * Exact closest points between two 3D line segments [p1, q1] and [p2, q2] (Christer Ericson).
+ * Writes closest points into `TMP_SEG_CA` / `TMP_SEG_CB` and returns `[s, t, distSq]`.
+ */
+let segOutS = 0;
+let segOutT = 0;
+function closestPointsSegments(
+  p1: THREE.Vector3,
+  q1: THREE.Vector3,
+  p2: THREE.Vector3,
+  q2: THREE.Vector3,
+): number {
+  TMP_SEG_D1.subVectors(q1, p1);
+  TMP_SEG_D2.subVectors(q2, p2);
+  TMP_SEG_R.subVectors(p1, p2);
+  const a = TMP_SEG_D1.lengthSq();
+  const e = TMP_SEG_D2.lengthSq();
+  const f = TMP_SEG_D2.dot(TMP_SEG_R);
+
+  let s = 0;
+  let t = 0;
+  if (a <= 1e-10 && e <= 1e-10) {
+    s = 0;
+    t = 0;
+  } else if (a <= 1e-10) {
+    s = 0;
+    t = clamp(f / e, 0, 1);
+  } else {
+    const c = TMP_SEG_D1.dot(TMP_SEG_R);
+    if (e <= 1e-10) {
+      t = 0;
+      s = clamp(-c / a, 0, 1);
+    } else {
+      const b = TMP_SEG_D1.dot(TMP_SEG_D2);
+      const denom = a * e - b * b;
+      s = denom > 1e-10 ? clamp((b * f - c * e) / denom, 0, 1) : 0;
+      t = (b * s + f) / e;
+      if (t < 0) {
+        t = 0;
+        s = clamp(-c / a, 0, 1);
+      } else if (t > 1) {
+        t = 1;
+        s = clamp((b - c) / a, 0, 1);
+      }
+    }
+  }
+  segOutS = s;
+  segOutT = t;
+  TMP_SEG_CA.copy(p1).addScaledVector(TMP_SEG_D1, s);
+  TMP_SEG_CB.copy(p2).addScaledVector(TMP_SEG_D2, t);
+  return TMP_SEG_CA.distanceToSquared(TMP_SEG_CB);
+}
 
 function computeTreeDepth(obj: THREE.Object3D): number {
   let d = 0;
@@ -129,7 +246,10 @@ export class SpringBoneSolver {
   private readonly sphereColliders: SpringSphereCollider[] = [];
   private readonly capsuleColliders: SpringCapsuleCollider[] = [];
   private readonly boxColliders: SpringBoxCollider[] = [];
+  private readonly strandRules: SpringStrandCollisionRule[] = [];
+  private readonly strandPairs: StrandCollisionPair[] = [];
   private sorted = false;
+  private pairsDirty = true;
   private lastEnergy = 0;
 
   /**
@@ -183,17 +303,35 @@ export class SpringBoneSolver {
       boneLength = fallbackLength;
     }
 
+    const restTailW = headW
+      .clone()
+      .addScaledVector(boneAxisLocal.clone().applyQuaternion(boneWorldQ), boneLength);
     this.joints.push({
       bone,
       restQuat: bone.quaternion.clone(),
       boneAxisLocal,
       boneLength,
-      currTail: headW.clone().addScaledVector(
-        boneAxisLocal.clone().applyQuaternion(boneWorldQ),
-        boneLength,
-      ),
+      restHeadWorld: headW.clone(),
+      restTailWorld: restTailW.clone(),
+      currHead: headW.clone(),
+      currTail: restTailW.clone(),
       vel: new THREE.Vector3(),
       prevHead: headW.clone(),
+      restDirWorld: boneAxisLocal.clone().applyQuaternion(boneWorldQ).normalize(),
+      restWorldQ: boneWorldQ.clone(),
+      segLenLive: boneLength,
+      midX: (headW.x + restTailW.x) * 0.5,
+      midY: (headW.y + restTailW.y) * 0.5,
+      midZ: (headW.z + restTailW.z) * 0.5,
+      boundR: boneLength * 0.5,
+      chainId: -1,
+      parentJointIdx: -1,
+      dirty: false,
+      wasCollided: false,
+      pushX: 0,
+      pushY: 0,
+      pushZ: 0,
+      pushCount: 0,
       depth,
       phase: hashPhase(bone.name),
       side,
@@ -202,16 +340,18 @@ export class SpringBoneSolver {
       initialized: false,
     });
     this.sorted = false;
+    this.pairsDirty = true;
   }
 
   /**
    * Registers a sphere collider attached to `anchor` (e.g. head, chest, shoulder, pelvis).
-   * `worldOffsetAtRest` is specified in world space at setup time and converted to `anchor` local space.
+   * `worldCenterAtRest` is specified in world space at setup time and converted to `anchor` local space.
    */
   public addSphereCollider(
     anchor: THREE.Object3D | null,
     worldCenterAtRest: THREE.Vector3,
     radius: number,
+    groups?: string[],
   ): void {
     if (!anchor) return;
     anchor.updateWorldMatrix(true, false);
@@ -220,6 +360,7 @@ export class SpringBoneSolver {
       anchor,
       offsetLocal,
       radius,
+      groups: groups ? new Set(groups) : undefined,
       worldCenter: worldCenterAtRest.clone(),
     });
   }
@@ -244,6 +385,16 @@ export class SpringBoneSolver {
   public addBoxCollider(collider: SpringBoxCollider): SpringBoxCollider {
     this.boxColliders.push(collider);
     return collider;
+  }
+
+  /**
+   * Registers a strand-to-strand capsule collision rule between two bone groups (e.g. hair vs. clothing,
+   * ribbon vs. skirt, or cross-chain hair locks). Same-chain bones never self-collide, and rest-pose
+   * clearance is automatically capped so adjacent strands never pop or jitter at rest.
+   */
+  public addStrandCollisionRule(rule: SpringStrandCollisionRule): void {
+    this.strandRules.push({ ...rule });
+    this.pairsDirty = true;
   }
 
   /** Injects a world-space velocity impulse into matching bone groups (e.g. on hop, land, angry, boop, typing). */
@@ -272,9 +423,75 @@ export class SpringBoneSolver {
   }
 
   private ensureSorted(): void {
-    if (this.sorted) return;
-    this.joints.sort((a, b) => computeTreeDepth(a.bone) - computeTreeDepth(b.bone));
-    this.sorted = true;
+    if (!this.sorted) {
+      this.joints.sort((a, b) => computeTreeDepth(a.bone) - computeTreeDepth(b.bone));
+      const boneToIdx = new Map<THREE.Object3D, number>();
+      for (let i = 0; i < this.joints.length; i++) {
+        boneToIdx.set(this.joints[i].bone, i);
+      }
+      let nextChainId = 1;
+      for (let i = 0; i < this.joints.length; i++) {
+        const j = this.joints[i];
+        let pIdx = -1;
+        let cur = j.bone.parent;
+        while (cur) {
+          const found = boneToIdx.get(cur);
+          if (found !== undefined) {
+            pIdx = found;
+            break;
+          }
+          cur = cur.parent;
+        }
+        j.parentJointIdx = pIdx;
+        j.chainId = pIdx >= 0 ? this.joints[pIdx].chainId : nextChainId++;
+      }
+      this.sorted = true;
+      this.pairsDirty = true;
+    }
+
+    if (this.pairsDirty) {
+      this.strandPairs.length = 0;
+      const seenPairs = new Set<number>();
+      const n = this.joints.length;
+      for (let ri = 0; ri < this.strandRules.length; ri++) {
+        const rule = this.strandRules[ri];
+        const rScale = rule.radiusScale ?? 1.0;
+        const extraGap = rule.extraGap ?? 0;
+        const sameGroup = rule.groupA === rule.groupB;
+        for (let i = 0; i < n; i++) {
+          const a = this.joints[i];
+          if (a.group !== rule.groupA) continue;
+          const startJ = sameGroup ? i + 1 : 0;
+          for (let k = startJ; k < n; k++) {
+            if (k === i) continue;
+            const b = this.joints[k];
+            if (b.group !== rule.groupB) continue;
+            if (a.chainId === b.chainId) continue;
+            const lo = i < k ? i : k;
+            const hi = i < k ? k : i;
+            const pairKey = lo * n + hi;
+            if (seenPairs.has(pairKey)) continue;
+            seenPairs.add(pairKey);
+
+            const targetDist = (a.params.hitRadius + b.params.hitRadius) * rScale + extraGap;
+            if (targetDist <= 1e-4) continue;
+            // Cap minDist by rest-pose segment distance so strands starting close together never pop at rest
+            const dRest = Math.sqrt(
+              closestPointsSegments(a.restHeadWorld, a.restTailWorld, b.restHeadWorld, b.restTailWorld),
+            );
+            const effectiveMinDist = dRest < targetDist ? Math.max(0.010, dRest * 0.94) : targetDist;
+            this.strandPairs.push({
+              idxA: i,
+              idxB: k,
+              minDist: effectiveMinDist,
+              weightA: rule.weightA,
+              weightB: rule.weightB,
+            });
+          }
+        }
+      }
+      this.pairsDirty = false;
+    }
   }
 
   /**
@@ -321,17 +538,19 @@ export class SpringBoneSolver {
   }
 
   /**
-   * Resolves all active sphere, capsule & box colliders against `tailPos` in place (2 passes).
-   * Returns true if any collider pushed `tailPos`.
+   * Resolves all active sphere, capsule & box colliders against `tailPos` (and segment midpoint
+   * when `headPos` is supplied) in place (2 passes). Returns true if any collider pushed `tailPos`.
    */
-  private resolveColliders(tailPos: THREE.Vector3, j: SpringJoint): boolean {
+  private resolveColliders(tailPos: THREE.Vector3, j: SpringJoint, headPos?: THREE.Vector3): boolean {
     const p = j.params;
     if (!p.collide) return false;
+    const checkMid = headPos !== undefined && j.segLenLive > 0.055;
     let collided = false;
     for (let pass = 0; pass < 2; pass++) {
       let passHit = false;
       for (let ci = 0; ci < this.sphereColliders.length; ci++) {
         const col = this.sphereColliders[ci];
+        if (col.groups && !col.groups.has(j.group)) continue;
         const minDist = col.radius + p.hitRadius;
         TMP_DIFF.subVectors(tailPos, col.worldCenter);
         const dSq = TMP_DIFF.lengthSq();
@@ -339,6 +558,18 @@ export class SpringBoneSolver {
           const d = Math.sqrt(dSq);
           tailPos.copy(col.worldCenter).addScaledVector(TMP_DIFF, minDist / d);
           passHit = true;
+        }
+        if (checkMid) {
+          TMP_MID.addVectors(headPos, tailPos).multiplyScalar(0.5);
+          TMP_DIFF.subVectors(TMP_MID, col.worldCenter);
+          const mSq = TMP_DIFF.lengthSq();
+          const midMin = col.radius + p.hitRadius * 0.75;
+          if (mSq < midMin * midMin && mSq > 1e-10) {
+            const md = Math.sqrt(mSq);
+            TMP_MID_PUSH.copy(TMP_DIFF).multiplyScalar(((midMin - md) / md) * 1.15);
+            tailPos.add(TMP_MID_PUSH);
+            passHit = true;
+          }
         }
       }
 
@@ -360,6 +591,23 @@ export class SpringBoneSolver {
           tailPos.copy(TMP_CLOSEST).addScaledVector(TMP_DIFF, minDist / d);
           passHit = true;
         }
+        if (checkMid) {
+          TMP_MID.addVectors(headPos, tailPos).multiplyScalar(0.5);
+          const tMid =
+            abLenSq > 1e-10
+              ? clamp(TMP_DIFF.subVectors(TMP_MID, cap.worldA).dot(TMP_AB) / abLenSq, 0, 1)
+              : 0;
+          TMP_CLOSEST.copy(cap.worldA).addScaledVector(TMP_AB, tMid);
+          TMP_DIFF.subVectors(TMP_MID, TMP_CLOSEST);
+          const mSq = TMP_DIFF.lengthSq();
+          const midMin = cap.radius + p.hitRadius * 0.75;
+          if (mSq < midMin * midMin && mSq > 1e-10) {
+            const md = Math.sqrt(mSq);
+            TMP_MID_PUSH.copy(TMP_DIFF).multiplyScalar(((midMin - md) / md) * 1.15);
+            tailPos.add(TMP_MID_PUSH);
+            passHit = true;
+          }
+        }
       }
 
       for (let bi = 0; bi < this.boxColliders.length; bi++) {
@@ -379,13 +627,8 @@ export class SpringBoneSolver {
           tailPos.z > minZ &&
           tailPos.z < maxZ
         ) {
-          const pushBackZ = tailPos.z - minZ;
-          const pushUpY = maxY - tailPos.y;
-          if (pushBackZ <= pushUpY * 1.35) {
-            tailPos.z = minZ;
-          } else {
-            tailPos.y = maxY;
-          }
+          // Always push smoothly behind the keyboard (-Z) instead of snapping/teleporting between -Z and +Y
+          tailPos.z = minZ;
           passHit = true;
         }
       }
@@ -449,8 +692,23 @@ export class SpringBoneSolver {
       bone.getWorldScale(TMP_WORLD_SCALE);
       const scaleAvg = (TMP_WORLD_SCALE.x + TMP_WORLD_SCALE.y + TMP_WORLD_SCALE.z) / 3;
       const segLen = Math.max(1e-4, j.boneLength * (scaleAvg > 1e-4 ? scaleAvg : 1));
+      j.currHead.copy(TMP_HEAD);
+      j.restWorldQ.copy(TMP_Q_REST_WORLD);
+      j.segLenLive = segLen;
 
-      TMP_REST_DIR.copy(j.boneAxisLocal).applyQuaternion(TMP_Q_REST_WORLD).normalize();
+      TMP_RAW_REST_DIR.copy(j.boneAxisLocal).applyQuaternion(TMP_Q_REST_WORLD).normalize();
+      TMP_REST_DIR.copy(TMP_RAW_REST_DIR);
+      if (!useLiveRest && p.worldDownBias && p.worldDownBias > 0) {
+        const wDown = clamp(p.worldDownBias, 0, 0.95);
+        TMP_REST_DIR.set(
+          TMP_REST_DIR.x * (1 - wDown),
+          TMP_REST_DIR.y * (1 - wDown) - wDown,
+          TMP_REST_DIR.z * (1 - wDown),
+        );
+        if (TMP_REST_DIR.lengthSq() > 1e-8) TMP_REST_DIR.normalize();
+        else TMP_REST_DIR.set(0, -1, 0);
+      }
+      j.restDirWorld.copy(TMP_REST_DIR);
       TMP_REST_TAIL.copy(TMP_HEAD).addScaledVector(TMP_REST_DIR, segLen);
 
       const cosLimit = Math.cos(p.maxAngleRad);
@@ -459,7 +717,7 @@ export class SpringBoneSolver {
       // Compute oscillation-free collider-safe clip target when an embedded clip drives this bone
       if (useLiveRest) {
         TMP_CLIP_TAIL.copy(TMP_REST_TAIL);
-        if (this.resolveColliders(TMP_CLIP_TAIL, j)) {
+        if (this.resolveColliders(TMP_CLIP_TAIL, j, TMP_HEAD)) {
           TMP_CLIP_DIR.subVectors(TMP_CLIP_TAIL, TMP_HEAD);
           if (TMP_CLIP_DIR.lengthSq() > 1e-10) {
             TMP_CLIP_DIR.normalize();
@@ -484,10 +742,15 @@ export class SpringBoneSolver {
         // Pure clip mode (dance loop): apply exact collider-safe clip pose with ZERO spring oscillation!
         if (clipAmt >= 0.992) {
           j.currTail.copy(TMP_CLIP_TAIL);
+          j.midX = (TMP_HEAD.x + TMP_CLIP_TAIL.x) * 0.5;
+          j.midY = (TMP_HEAD.y + TMP_CLIP_TAIL.y) * 0.5;
+          j.midZ = (TMP_HEAD.z + TMP_CLIP_TAIL.z) * 0.5;
+          j.boundR = segLen * 0.5;
           j.vel.multiplyScalar(0.5);
           j.prevHead.copy(TMP_HEAD);
           j.initialized = true;
-          TMP_Q_DELTA.setFromUnitVectors(TMP_REST_DIR, TMP_CLIP_DIR);
+          j.wasCollided = false;
+          TMP_Q_DELTA.setFromUnitVectors(TMP_RAW_REST_DIR, TMP_CLIP_DIR);
           if (bone.parent) {
             bone.parent.getWorldQuaternion(TMP_Q_PARENT);
             bone.quaternion.copy(TMP_Q_PARENT).invert().multiply(TMP_Q_DELTA).multiply(TMP_Q_REST_WORLD);
@@ -503,9 +766,14 @@ export class SpringBoneSolver {
       const headJump = TMP_HEAD.distanceTo(j.prevHead);
       if (!j.initialized || headJump > 0.75) {
         j.currTail.copy(TMP_REST_TAIL);
+        j.midX = (TMP_HEAD.x + TMP_REST_TAIL.x) * 0.5;
+        j.midY = (TMP_HEAD.y + TMP_REST_TAIL.y) * 0.5;
+        j.midZ = (TMP_HEAD.z + TMP_REST_TAIL.z) * 0.5;
+        j.boundR = segLen * 0.5;
         j.vel.set(0, 0, 0);
         j.prevHead.copy(TMP_HEAD);
         j.initialized = true;
+        j.wasCollided = false;
         continue;
       }
 
@@ -530,8 +798,21 @@ export class SpringBoneSolver {
         waveB * 0.045 * wScale,
         waveA * 0.09 * wScale,
       );
+      if (p.flutterScale && p.flutterScale > 0) {
+        // Travelling cloth-ripple breeze scaled by segment length & natural stiffness so light fabric visibly breathes
+        const flutterGain = p.flutterScale * calmWind * (1 - clipAmt) * (0.65 + Math.min(j.depth, 4) * 0.18);
+        const gust = 0.72 + 0.28 * Math.sin(elapsed * 0.62 + j.phase * 0.35);
+        const rippleX = Math.sin(elapsed * 2.45 - j.depth * 0.85 + j.phase) * 0.72 +
+          Math.sin(elapsed * 4.1 - j.depth * 1.15 + j.side * 1.1 + j.phase * 1.7) * 0.28;
+        const rippleY = Math.cos(elapsed * 1.85 - j.depth * 0.7 + j.phase * 0.8) * 0.32;
+        const rippleZ = Math.cos(elapsed * 2.15 - j.depth * 0.8 + j.side * 0.6 + j.phase * 1.2) * 0.62 +
+          Math.sin(elapsed * 3.6 - j.depth * 1.05 + j.phase * 0.4) * 0.25;
+        TMP_WIND.x += rippleX * flutterGain * gust;
+        TMP_WIND.y += rippleY * flutterGain * gust;
+        TMP_WIND.z += rippleZ * flutterGain * gust;
+      }
 
-      const maxVel = Math.max(2.5, segLen * 24);
+      const maxVel = Math.min(1.45, Math.max(0.85, segLen * 12));
       const maxVelSq = maxVel * maxVel;
       TMP_NEXT_TAIL.copy(j.currTail);
       for (let step = 0; step < subSteps; step++) {
@@ -555,31 +836,43 @@ export class SpringBoneSolver {
         TMP_DIR.normalize();
       }
 
-      // 4. Clamp maximum deflection angle from rest pose
+      // 4. Clamp maximum deflection angle from rest pose.
+      //    When a body or strand collider pushed this bone out on the previous frame, use the
+      //    generous post-collision cone here so Step 4 never yanks the bone back into the obstacle
+      //    (creating a frame-to-frame snap-back loop); the harmonic spring smoothly pulls it back
+      //    inside `maxAngleRad` as soon as the obstacle clears.
+      const prevCollided = j.wasCollided;
+      const postLimit = Math.min(Math.PI * 0.65, Math.max(p.maxAngleRad * 2.2, 0.65));
+      const activeCosLimit = prevCollided ? Math.cos(postLimit) : cosLimit;
+      const activeSinLimit = prevCollided ? Math.sqrt(Math.max(0, 1 - activeCosLimit * activeCosLimit)) : sinLimit;
       const dot = TMP_DIR.dot(TMP_REST_DIR);
-      if (dot < cosLimit) {
+      if (dot < activeCosLimit) {
         TMP_PERP.copy(TMP_DIR).addScaledVector(TMP_REST_DIR, -dot);
         if (TMP_PERP.lengthSq() < 1e-10) {
           TMP_DIR.copy(TMP_REST_DIR);
         } else {
           TMP_PERP.normalize();
-          TMP_DIR.copy(TMP_REST_DIR).multiplyScalar(cosLimit).addScaledVector(TMP_PERP, sinLimit).normalize();
+          TMP_DIR.copy(TMP_REST_DIR).multiplyScalar(activeCosLimit).addScaledVector(TMP_PERP, activeSinLimit).normalize();
         }
       }
 
       TMP_NEXT_TAIL.copy(TMP_HEAD).addScaledVector(TMP_DIR, segLen);
 
-      // 5. Resolve sphere, capsule & desk-box colliders
-      if (this.resolveColliders(TMP_NEXT_TAIL, j)) {
+      // 5. Resolve sphere, capsule & desk-box colliders (use a generous post-collision safety cone
+      //    so colliders actually push hair/cloth cleanly out of arms & chest instead of clamping back inside!)
+      const didCollide = this.resolveColliders(TMP_NEXT_TAIL, j, TMP_HEAD);
+      if (didCollide) {
         TMP_DIR.subVectors(TMP_NEXT_TAIL, TMP_HEAD);
         if (TMP_DIR.lengthSq() > 1e-10) {
           TMP_DIR.normalize();
+          const cosPost = Math.cos(postLimit);
           const dot2 = TMP_DIR.dot(TMP_REST_DIR);
-          if (dot2 < cosLimit) {
+          if (dot2 < cosPost) {
             TMP_PERP.copy(TMP_DIR).addScaledVector(TMP_REST_DIR, -dot2);
             if (TMP_PERP.lengthSq() > 1e-10) {
+              const sinPost = Math.sqrt(Math.max(0, 1 - cosPost * cosPost));
               TMP_PERP.normalize();
-              TMP_DIR.copy(TMP_REST_DIR).multiplyScalar(cosLimit).addScaledVector(TMP_PERP, sinLimit).normalize();
+              TMP_DIR.copy(TMP_REST_DIR).multiplyScalar(cosPost).addScaledVector(TMP_PERP, sinPost).normalize();
             } else {
               TMP_DIR.copy(TMP_REST_DIR);
             }
@@ -587,6 +880,8 @@ export class SpringBoneSolver {
           TMP_NEXT_TAIL.copy(TMP_HEAD).addScaledVector(TMP_DIR, segLen);
         }
       }
+      // Keep `wasCollided` active while outside `maxAngleRad` so the spring returns smoothly with zero snap
+      j.wasCollided = didCollide || (prevCollided && TMP_DIR.dot(TMP_REST_DIR) < cosLimit);
 
       // During clip transition (0 < clipAmt < 1), smoothly blend spring direction toward collider-safe clip direction
       if (useLiveRest) {
@@ -596,13 +891,28 @@ export class SpringBoneSolver {
         TMP_NEXT_TAIL.copy(TMP_HEAD).addScaledVector(TMP_DIR, segLen);
       }
 
-      // Update velocity consistently with constrained position
-      j.vel.subVectors(TMP_NEXT_TAIL, j.currTail).multiplyScalar(1 / dt);
-      j.vel.multiplyScalar(useLiveRest ? 0.85 : 0.96);
+      // Update velocity consistently without turning collider push-out into explosive velocity spikes
+      if (didCollide) {
+        j.vel.multiplyScalar(0.35);
+      } else {
+        j.vel.subVectors(TMP_NEXT_TAIL, j.currTail).multiplyScalar(1 / dt);
+        const vSq = j.vel.lengthSq();
+        if (vSq > maxVelSq) {
+          j.vel.multiplyScalar(maxVel / Math.sqrt(vSq));
+        }
+        // Framerate-independent mild velocity decay (preserves lively cloth swing at 60–240 FPS)
+        const dragPer60 = useLiveRest ? 0.85 : p.flutterScale ? 0.975 : 0.94;
+        j.vel.multiplyScalar(Math.pow(dragPer60, dt * 60));
+      }
       j.currTail.copy(TMP_NEXT_TAIL);
+      j.midX = (TMP_HEAD.x + TMP_NEXT_TAIL.x) * 0.5;
+      j.midY = (TMP_HEAD.y + TMP_NEXT_TAIL.y) * 0.5;
+      j.midZ = (TMP_HEAD.z + TMP_NEXT_TAIL.z) * 0.5;
+      j.boundR = segLen * 0.5;
 
-      // 6. Apply world-space swing rotation to bone
-      TMP_Q_DELTA.setFromUnitVectors(TMP_REST_DIR, TMP_DIR);
+      // 6. Apply world-space swing rotation to bone (always swing from the bone's TRUE rest axis
+      //    `TMP_RAW_REST_DIR`, never the `worldDownBias`-shifted target `TMP_REST_DIR`!)
+      TMP_Q_DELTA.setFromUnitVectors(TMP_RAW_REST_DIR, TMP_DIR);
       if (bone.parent) {
         bone.parent.getWorldQuaternion(TMP_Q_PARENT);
         bone.quaternion.copy(TMP_Q_PARENT).invert().multiply(TMP_Q_DELTA).multiply(TMP_Q_REST_WORLD);
@@ -614,6 +924,171 @@ export class SpringBoneSolver {
       totalEnergy += j.vel.length();
     }
 
+    // 7. Strand-to-strand capsule collision pass (hair <-> clothing, clothing <-> clothing, hair <-> hair)
+    if (this.strandPairs.length > 0) {
+      this.resolveStrandCollisions();
+    }
+
     this.lastEnergy = totalEnergy / Math.max(1, this.joints.length);
+  }
+
+  /**
+   * Two-pass segment-to-segment (capsule-to-capsule) strand collision solver.
+   * Accumulates and averages multi-contact pushes with damped relaxation and normal-velocity
+   * cancellation so overlapping hair & clothing strands glide smoothly apart with ZERO
+   * ping-pong oscillation or physics fighting.
+   */
+  private resolveStrandCollisions(): void {
+    const joints = this.joints;
+    const pairs = this.strandPairs;
+    const nJoints = joints.length;
+    const nPairs = pairs.length;
+    const RELAX = 0.45;
+
+    for (let iter = 0; iter < 2; iter++) {
+      let anyHit = false;
+      for (let i = 0; i < nJoints; i++) {
+        const j = joints[i];
+        j.dirty = false;
+        j.pushX = 0;
+        j.pushY = 0;
+        j.pushZ = 0;
+        j.pushCount = 0;
+      }
+
+      for (let pi = 0; pi < nPairs; pi++) {
+        const pair = pairs[pi];
+        const a = joints[pair.idxA];
+        const b = joints[pair.idxB];
+        if (!a.initialized || !b.initialized) continue;
+
+        const rSum = a.boundR + b.boundR + pair.minDist;
+        if (Math.abs(a.midX - b.midX) > rSum) continue;
+        if (Math.abs(a.midY - b.midY) > rSum) continue;
+        if (Math.abs(a.midZ - b.midZ) > rSum) continue;
+
+        const dSq = closestPointsSegments(a.currHead, a.currTail, b.currHead, b.currTail);
+        const minDist = pair.minDist;
+        if (dSq >= minDist * minDist) continue;
+
+        let d = 0;
+        if (dSq > 1e-10) {
+          d = Math.sqrt(dSq);
+          TMP_SEG_N.subVectors(TMP_SEG_CA, TMP_SEG_CB).multiplyScalar(1 / d);
+        } else {
+          TMP_SEG_N.subVectors(a.currTail, b.currTail);
+          if (TMP_SEG_N.lengthSq() > 1e-10) TMP_SEG_N.normalize();
+          else TMP_SEG_N.set(a.side >= 0 ? 1 : -1, 0.15, -0.35).normalize();
+        }
+
+        const pen = minDist - d;
+        if (pair.weightA > 0) {
+          const pushA = pen * pair.weightA * clamp(segOutS * 1.1, 0.45, 1.0);
+          a.pushX += TMP_SEG_N.x * pushA;
+          a.pushY += TMP_SEG_N.y * pushA;
+          a.pushZ += TMP_SEG_N.z * pushA;
+          a.pushCount++;
+          a.dirty = true;
+        }
+        if (pair.weightB > 0) {
+          const pushB = pen * pair.weightB * clamp(segOutT * 1.1, 0.45, 1.0);
+          b.pushX -= TMP_SEG_N.x * pushB;
+          b.pushY -= TMP_SEG_N.y * pushB;
+          b.pushZ -= TMP_SEG_N.z * pushB;
+          b.pushCount++;
+          b.dirty = true;
+        }
+        anyHit = true;
+      }
+
+      if (!anyHit) break;
+
+      // Re-project affected joints in topological order (parent before child) so chains stay continuous
+      for (let i = 0; i < nJoints; i++) {
+        const j = joints[i];
+        const parentDirty = j.parentJointIdx >= 0 && joints[j.parentJointIdx].dirty;
+        if (!j.dirty && !parentDirty) continue;
+
+        const bone = j.bone;
+        if (parentDirty) {
+          updateBoneMatrixWorldSelf(bone);
+          bone.getWorldPosition(TMP_HEAD);
+          TMP_DIFF.subVectors(TMP_HEAD, j.currHead);
+          j.currHead.copy(TMP_HEAD);
+          j.currTail.add(TMP_DIFF);
+          j.dirty = true;
+        }
+
+        if (j.pushCount > 0) {
+          const invCount = RELAX / j.pushCount;
+          TMP_MID_PUSH.set(j.pushX * invCount, j.pushY * invCount, j.pushZ * invCount);
+          const pushLen = TMP_MID_PUSH.length();
+          const maxPush = j.segLenLive * 0.18;
+          if (pushLen > maxPush && pushLen > 1e-8) {
+            TMP_MID_PUSH.multiplyScalar(maxPush / pushLen);
+          }
+          j.currTail.add(TMP_MID_PUSH);
+          j.wasCollided = true;
+          // Cancel inward velocity component moving back toward the obstacle so strands glide instead of buzzing
+          if (pushLen > 1e-6) {
+            TMP_SEG_N.copy(TMP_MID_PUSH).multiplyScalar(1 / Math.min(pushLen, maxPush));
+            const vn = j.vel.dot(TMP_SEG_N);
+            if (vn < 0) {
+              j.vel.addScaledVector(TMP_SEG_N, -vn);
+            }
+          }
+          j.vel.multiplyScalar(0.82);
+        }
+
+        // Enforce bone length, body colliders, and post-collision angle cone
+        TMP_DIR.subVectors(j.currTail, j.currHead);
+        if (TMP_DIR.lengthSq() < 1e-10) {
+          TMP_DIR.copy(j.restDirWorld);
+        } else {
+          TMP_DIR.normalize();
+        }
+        TMP_NEXT_TAIL.copy(j.currHead).addScaledVector(TMP_DIR, j.segLenLive);
+        if (this.resolveColliders(TMP_NEXT_TAIL, j, j.currHead)) {
+          j.wasCollided = true;
+        }
+
+        TMP_DIR.subVectors(TMP_NEXT_TAIL, j.currHead);
+        if (TMP_DIR.lengthSq() < 1e-10) {
+          TMP_DIR.copy(j.restDirWorld);
+        } else {
+          TMP_DIR.normalize();
+        }
+        const postLimit = Math.min(Math.PI * 0.72, Math.max(j.params.maxAngleRad * 2.2, 0.72));
+        const cosPost = Math.cos(postLimit);
+        const dotPost = TMP_DIR.dot(j.restDirWorld);
+        if (dotPost < cosPost) {
+          TMP_PERP.copy(TMP_DIR).addScaledVector(j.restDirWorld, -dotPost);
+          if (TMP_PERP.lengthSq() > 1e-10) {
+            const sinPost = Math.sqrt(Math.max(0, 1 - cosPost * cosPost));
+            TMP_PERP.normalize();
+            TMP_DIR.copy(j.restDirWorld).multiplyScalar(cosPost).addScaledVector(TMP_PERP, sinPost).normalize();
+          } else {
+            TMP_DIR.copy(j.restDirWorld);
+          }
+        }
+
+        j.currTail.copy(j.currHead).addScaledVector(TMP_DIR, j.segLenLive);
+        j.midX = (j.currHead.x + j.currTail.x) * 0.5;
+        j.midY = (j.currHead.y + j.currTail.y) * 0.5;
+        j.midZ = (j.currHead.z + j.currTail.z) * 0.5;
+
+        // Apply exact incremental swing from bone's current live orientation to TMP_DIR
+        bone.getWorldQuaternion(TMP_Q_REST_WORLD);
+        TMP_REST_DIR.copy(j.boneAxisLocal).applyQuaternion(TMP_Q_REST_WORLD).normalize();
+        TMP_Q_DELTA.setFromUnitVectors(TMP_REST_DIR, TMP_DIR);
+        if (bone.parent) {
+          bone.parent.getWorldQuaternion(TMP_Q_PARENT);
+          bone.quaternion.copy(TMP_Q_PARENT).invert().multiply(TMP_Q_DELTA).multiply(TMP_Q_REST_WORLD);
+        } else {
+          bone.quaternion.copy(TMP_Q_DELTA).multiply(TMP_Q_REST_WORLD);
+        }
+        updateBoneMatrixWorldSelf(bone);
+      }
+    }
   }
 }

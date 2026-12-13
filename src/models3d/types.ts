@@ -1,4 +1,5 @@
 import type * as THREE from 'three';
+import type { TailKeyMode } from '../tailKeyTypes';
 
 export type CustomModelDevice = 'keyboard' | 'mouse' | 'trackpad' | 'tablet' | 'gamepad';
 export type HairActionMode = 'idle' | 'mouseWrap' | 'tipStrike';
@@ -19,6 +20,10 @@ export type CustomModelImpulse =
 export interface KeyRoutingContext {
   elapsed: number;
   pointerBusy: boolean;
+  /** KuroCat's Tail Key menu mode (`'off' | 'edge' | 'smart' | 'custom'`). */
+  tailKeyMode?: TailKeyMode;
+  /** True when `tailKeyMode === 'custom'` and this key is in the user's custom tail-key set. */
+  isCustomTailKey?: boolean;
   keyTopWorld: (keyId: string, out: THREE.Vector3) => THREE.Vector3;
 }
 
@@ -30,6 +35,15 @@ export interface KeyRouteResult {
 export interface DeskTargetProvider {
   keyTopWorld: (keyId: string, out: THREE.Vector3) => THREE.Vector3;
   mouseTopWorld: (out: THREE.Vector3) => THREE.Vector3;
+  /** World-space position and orientation (forward +Z, up +Y) of the palm anchor attached to the 3D mouse. */
+  mousePalmAnchorWorld?: (
+    outPos: THREE.Vector3,
+    outForward?: THREE.Vector3,
+    outUp?: THREE.Vector3,
+  ) => THREE.Vector3;
+  /** Gently couples the mouse's horizontal desk position to follow the character's palm anchor while gripping. */
+  syncMouseToPalmAnchor?: (palmWorld: THREE.Vector3, weight: number) => void;
+  resolveMouseCollision?: (worldPoint: THREE.Vector3, radius: number, out: THREE.Vector3) => boolean;
   gamepadLimbTargets: (
     outL: THREE.Vector3,
     outR: THREE.Vector3,

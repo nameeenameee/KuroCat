@@ -196,7 +196,8 @@ export abstract class HumanoidModel3D extends BaseModel3D {
   protected readonly sHeadPitch = new Spring1D(0, 5.2, 0.62);
   protected readonly sEyeX = new Spring1D(0, 13, 0.88);
   protected readonly sEyeY = new Spring1D(0, 13, 0.88);
-  protected readonly sLegSwing = new Spring1D(0, 1.8, 0.22);
+  protected readonly sLegSwing = new Spring1D(0, 2.0, 0.44);
+  private smoothDragVelX = 0;
   protected readonly sFlail = new Spring1D(0, 2.6, 0.62);
   protected readonly sCrossArms = new Spring1D(0, 4.6, 0.68);
   protected readonly sEyeOpen = new Spring1D(1, 13, 0.84);
@@ -1050,6 +1051,7 @@ export abstract class HumanoidModel3D extends BaseModel3D {
       scruff,
       scruffSwing,
       scruffBob,
+      dragVelX,
       dragSpeed,
       cross,
       huff,
@@ -1100,21 +1102,34 @@ export abstract class HumanoidModel3D extends BaseModel3D {
     applyBoneAngles(this.shoulderL, -0.18 * shSleep, 0.14 * shSleep, 0.10 * shSleep);
     applyBoneAngles(this.shoulderR, -0.18 * shSleep, -0.14 * shSleep, -0.10 * shSleep);
 
-    // Dangling / kicking legs when picked up (or jumping)
-    const legSwing = this.sLegSwing.step(scruffSwing * 0.9, dt);
+    // Dangling / kicking legs when picked up (or jumping) with clamped, exponentially smoothed drag velocity inertia
+    const clampedDragVelX = clamp(dragVelX, -2.5, 2.5);
+    const smoothAlpha = 1 - Math.exp(-8.0 * dt);
+    this.smoothDragVelX += (clampedDragVelX * scruff - this.smoothDragVelX) * smoothAlpha;
+    const dragLegImpulse = clamp(-this.smoothDragVelX * 0.20, -0.45, 0.45);
+    const legSwing = clamp(this.sLegSwing.step(clamp(scruffSwing * 0.72 + dragLegImpulse, -0.85, 0.85), dt), -0.85, 0.85);
     const flail = this.sFlail.step(scruff > 0.25 ? 1 : 0, dt);
     const legActive = clamp(scruff * 1.15 + Math.abs(hopY) * 1.2 + Math.abs(legSwing) * 0.25, 0, 1);
     if (legActive > 0.004) {
-      const kickAmp = (0.16 + dragSpeed * 0.16) * flail;
-      const kickL = Math.sin(elapsed * 10.5) * kickAmp;
-      const kickR = Math.sin(elapsed * 10.5 + Math.PI) * kickAmp;
-      const airTuck = scruff * 0.24 + clamp(scruffBob * 0.12, -0.15, 0.22) + Math.max(0, hopY) * 0.5;
-      const legLag = legSwing * 0.34;
-      const kneeBob = clamp(scruffBob * 0.22, -0.25, 0.35);
-      applyBoneAngles(this.thighL, airTuck + kickL, 0, 0.08 * scruff + legLag);
-      applyBoneAngles(this.thighR, airTuck + kickR, 0, -0.08 * scruff + legLag);
-      applyBoneAngles(this.shinL, -0.52 * scruff - kneeBob + Math.max(0, -kickL) * 0.45 - Math.max(0, hopY) * 0.6, 0, 0);
-      applyBoneAngles(this.shinR, -0.52 * scruff - kneeBob + Math.max(0, -kickR) * 0.45 - Math.max(0, hopY) * 0.6, 0, 0);
+      // Realistic pendulum angle limits: ±25° (0.436 rad) roll/swing, ±15° (0.262 rad) forward/back pitch
+      const MAX_THIGH_ROLL = 0.436;
+      const MAX_THIGH_PITCH = 0.262;
+      const kickAmp = clamp((0.08 + clamp(dragSpeed, 0, 3.0) * 0.025) * flail, 0, 0.14);
+      const kickL = Math.sin(elapsed * 9.5) * kickAmp;
+      const kickR = Math.sin(elapsed * 9.5 + Math.PI) * kickAmp;
+      const airTuck = scruff * 0.12 + clamp(scruffBob * 0.08, -0.08, 0.12) + Math.max(0, hopY) * 0.35;
+      const legLag = clamp(legSwing * 0.38, -0.36, 0.36);
+      const kneeBob = clamp(scruffBob * 0.16, -0.16, 0.20);
+      const thighPitchL = clamp(airTuck + kickL, -MAX_THIGH_PITCH, MAX_THIGH_PITCH);
+      const thighPitchR = clamp(airTuck + kickR, -MAX_THIGH_PITCH, MAX_THIGH_PITCH);
+      const thighRollL = clamp(0.06 * scruff + legLag, -MAX_THIGH_ROLL, MAX_THIGH_ROLL);
+      const thighRollR = clamp(-0.06 * scruff + legLag, -MAX_THIGH_ROLL, MAX_THIGH_ROLL);
+      const shinBendL = clamp(-0.36 * scruff - kneeBob + Math.max(0, -kickL) * 0.35 - Math.max(0, hopY) * 0.45, -0.58, 0);
+      const shinBendR = clamp(-0.36 * scruff - kneeBob + Math.max(0, -kickR) * 0.35 - Math.max(0, hopY) * 0.45, -0.58, 0);
+      applyBoneAngles(this.thighL, thighPitchL, 0, thighRollL);
+      applyBoneAngles(this.thighR, thighPitchR, 0, thighRollR);
+      applyBoneAngles(this.shinL, shinBendL, 0, 0);
+      applyBoneAngles(this.shinR, shinBendR, 0, 0);
     } else {
       applyBoneAngles(this.thighL, 0, 0, 0);
       applyBoneAngles(this.thighR, 0, 0, 0);

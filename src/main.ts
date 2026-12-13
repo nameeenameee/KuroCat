@@ -176,6 +176,8 @@ interface AppSettings {
   keyboardLayout: KeyboardLayoutId;
   trackpadEnabled?: boolean;
   whiteKeyboard?: boolean;
+  deskTableVisible?: boolean;
+  deskTableStyle?: 'wood' | 'glass';
   keyboardOrientation: KeyboardOrientation;
   privacyPasswordGuard: boolean;
   tailKeyMode: TailKeyMode;
@@ -337,6 +339,8 @@ let settings: AppSettings = {
   keyboardLayout: isMacPlatform() ? 'macbook' : '65',
   trackpadEnabled: false,
   whiteKeyboard: false,
+  deskTableVisible: true,
+  deskTableStyle: 'wood',
   keyboardOrientation: 'cat',
   privacyPasswordGuard: true,
   tailKeyMode: 'smart',
@@ -4902,6 +4906,8 @@ function syncEngine3DState(): void {
   engine3d.setTrackpad(settings.trackpadEnabled === true);
   engine3d.onTrackpad(lastPadPoints);
   engine3d.setKeyboardConfig(kbLayout, kbOrient, settings.whiteKeyboard === true);
+  engine3d.setTableStyle(settings.deskTableStyle === 'glass' ? 'glass' : 'wood');
+  engine3d.setTableVisible(settings.deskTableVisible !== false);
   engine3d.setTailKeyConfig(tailMode, tailIds);
   engine3d.setPrivacyMode(privacyActive);
   engine3d.setCrownVisible(isGoldenCrownActive(), getActiveCrownVariant());
@@ -4984,6 +4990,8 @@ function syncEngine2DState(): void {
   engine.setTrackpad(settings.trackpadEnabled === true);
   engine.onTrackpad(lastPadPoints);
   engine.setKeyboardConfig(kbLayout, kbOrient, settings.whiteKeyboard === true);
+  engine.setTableStyle(settings.deskTableStyle === 'glass' ? 'glass' : 'wood');
+  engine.setTableVisible(settings.deskTableVisible !== false);
   engine.setTailKeyConfig(tailMode, tailIds);
   engine.setPrivacyMode(privacyActive);
   engine.setCrownVisible(isGoldenCrownActive(), getActiveCrownVariant());
@@ -5610,6 +5618,7 @@ function syncMenuUI(): void {
     };
     setCheck('chk-privacy', settings.privacyPasswordGuard !== false);
     setCheck('chk-bubbles', settings.showKeyBubbles);
+    setCheck('chk-desk-table', settings.deskTableVisible !== false);
     setCheck('chk-lock', settings.clickThroughLocked);
     setCheck('chk-sound', settings.soundEnabled);
     setCheck('chk-idle-purr', Boolean(settings.idlePurrEnabled));
@@ -5644,6 +5653,15 @@ function syncMenuUI(): void {
     });
     menuEl.querySelectorAll<HTMLButtonElement>('[data-kborient]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.kborient === kbOrient);
+    });
+    const deskTableMode =
+      settings.deskTableVisible === false
+        ? 'off'
+        : settings.deskTableStyle === 'glass'
+          ? 'glass'
+          : 'wood';
+    menuEl.querySelectorAll<HTMLButtonElement>('[data-desktable]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.desktable === deskTableMode);
     });
     menuEl.querySelectorAll<HTMLButtonElement>('[data-tailmode]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tailmode === tailMode);
@@ -5870,6 +5888,11 @@ function syncMenuUI(): void {
   engine?.setTrackpad(settings.trackpadEnabled === true);
   engine?.onTrackpad(lastPadPoints);
   engine?.setKeyboardConfig(kbLayout, kbOrient, settings.whiteKeyboard === true);
+  const deskStyle = settings.deskTableStyle === 'glass' ? 'glass' : 'wood';
+  engine?.setTableStyle(deskStyle);
+  engine3d?.setTableStyle(deskStyle);
+  engine?.setTableVisible(settings.deskTableVisible !== false);
+  engine3d?.setTableVisible(settings.deskTableVisible !== false);
   engine?.setTailKeyConfig(tailMode, tailIds);
   engine?.setEyeGazeMode(eyeGazeMode);
   engine3d?.setEyeGazeMode(eyeGazeMode);
@@ -8995,7 +9018,7 @@ async function bootstrap(): Promise<void> {
 
   menuEl?.addEventListener('click', (e) => {
     const target = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-action], [data-scale], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-hoverfade], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-lang]',
+      '[data-action], [data-scale], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-hoverfade], [data-kblayout], [data-kborient], [data-desktable], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-lang]',
     );
     if (!target) return;
 
@@ -9110,6 +9133,17 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
+    const deskTableAttr = target.dataset.desktable;
+    if (deskTableAttr === 'wood' || deskTableAttr === 'glass' || deskTableAttr === 'off') {
+      if (deskTableAttr === 'off') {
+        void applySettingsPatch({ deskTableVisible: false });
+      } else {
+        void applySettingsPatch({ deskTableVisible: true, deskTableStyle: deskTableAttr });
+      }
+      closeContextMenu();
+      return;
+    }
+
     const tailModeAttr = target.dataset.tailmode;
     if (
       tailModeAttr === 'smart' ||
@@ -9150,6 +9184,9 @@ async function bootstrap(): Promise<void> {
         break;
       case 'toggle-bubbles':
         void applySettingsPatch({ showKeyBubbles: !settings.showKeyBubbles });
+        break;
+      case 'toggle-desk-table':
+        void applySettingsPatch({ deskTableVisible: !(settings.deskTableVisible !== false) });
         break;
       case 'toggle-lock':
         void applySettingsPatch({ clickThroughLocked: !settings.clickThroughLocked });

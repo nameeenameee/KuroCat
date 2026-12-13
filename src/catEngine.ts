@@ -2176,6 +2176,28 @@ export class KuroCatEngine {
     this.wakeAction();
   }
 
+  public setTableVisible(visible: boolean): void {
+    const next = Boolean(visible);
+    if (this.deskTableVisible === next) return;
+    this.deskTableVisible = next;
+    this.wakeAction();
+  }
+
+  public isTableVisible(): boolean {
+    return this.deskTableVisible;
+  }
+
+  public setTableStyle(style: 'wood' | 'glass'): void {
+    const next = style === 'glass' ? 'glass' : 'wood';
+    if (this.deskTableStyle === next) return;
+    this.deskTableStyle = next;
+    this.wakeAction();
+  }
+
+  public getTableStyle(): 'wood' | 'glass' {
+    return this.deskTableStyle;
+  }
+
   public setGamepadActive(active: boolean): void {
     const next = Boolean(active);
     if (next !== this.gamepadActive) {
@@ -2370,6 +2392,8 @@ export class KuroCatEngine {
 
   // True-scale white oval mouse / optional drawing tablet to the left of keyboard + optional 2D Pro Gamepad
   private mouseVisible = true;
+  private deskTableVisible = true;
+  private deskTableStyle: 'wood' | 'glass' = 'wood';
   private tabletActive = false;
   private gamepadActive = false;
   private fishing2dHook: Fishing2DHook | null = null;
@@ -6524,6 +6548,7 @@ export class KuroCatEngine {
             ctx.globalAlpha = Math.max(0, 1 - peekP * 1.35);
             ctx.translate(0, peekP * 54);
           }
+          this.drawDeskTable(ctx);
           if (this.mouseVisible) {
             this.drawMiniMouse(ctx);
           }
@@ -6690,6 +6715,7 @@ export class KuroCatEngine {
             ctx.globalAlpha = Math.max(0, 1 - peekP * 1.35);
             ctx.translate(0, peekP * 54);
           }
+          this.drawDeskTable(ctx);
           if (this.tabletActive) {
             this.drawDrawingTablet(ctx);
           } else if (this.mouseVisible) {
@@ -6733,6 +6759,7 @@ export class KuroCatEngine {
     const fishing2dScene = Boolean(this.fishing2dHook && !this.treatActive);
     const fishing2dActive = Boolean(fishing2dScene && !this.privacyMode);
     let fishingRc: Fishing2DRenderContext | null = null;
+    const bongoDeskOverlay = !fishing2dScene && !this.gamepadActive && this.deskTableVisible && peekP < 0.78;
     if (fishing2dScene && this.fishing2dHook) {
       const catShiftY = (this.fishing2dHook.catOffsetY ?? 0) + (this.fishing2dPose?.hopY ?? 0);
       const headCenter = this.spinePoint(0.24, breath);
@@ -6771,7 +6798,7 @@ export class KuroCatEngine {
         },
       };
       this.fishing2dHook.drawBackground(fishingRc);
-    } else if (peekP < 0.78) {
+    } else if (peekP < 0.78 && !bongoDeskOverlay) {
       if (this.gamepadActive) {
         this.drawGamepad2D(ctx, peekP);
       } else {
@@ -6803,21 +6830,54 @@ export class KuroCatEngine {
       ctx.translate(-pivotX, -pivotY);
     }
 
-    // Layer 2: Plush cat tail (tucks away cleanly when peeking from edge!)
-    if (peekP < 0.55) {
-      ctx.save();
-      if (peekP > 0.02 && !fishingRc) ctx.globalAlpha = Math.max(0, 1 - peekP * 1.9);
-      this.drawTail(ctx);
-      ctx.restore();
-    }
-
     // Layer 2.5: Vintage pleated-silk pull-chain bedside night lamp beside the cat (2D parity)
     if (this.nightLampPresence > 0.008 && peekP < 0.25 && !fishing2dScene) {
       this.drawNightLamp2D(ctx, peekP);
     }
 
-    // Layer 3: Exact measured spine-deformable cat silhouette (ears, cheeks, neck, pear belly, grounded hind feet, eyes & tiny whiskers)
-    this.drawCatBody(ctx, breath, purrShift);
+    if (bongoDeskOverlay) {
+      // Bongo Cat mode: draw cat body BEHIND the big wooden desk, then desk + peripherals, then tail & paws ON TOP!
+      this.drawCatBody(ctx, breath, purrShift);
+
+      ctx.save();
+      if (peekP > 0.004) {
+        const { tx, ty, rot, pivotX, pivotY } = this.peekTransform;
+        ctx.translate(pivotX, pivotY);
+        ctx.rotate(-rot);
+        ctx.translate(-(pivotX + tx), -(pivotY + ty));
+      }
+      if (peekP > 0.01) {
+        ctx.globalAlpha = Math.max(0, 1 - peekP * 1.35);
+        ctx.translate(0, peekP * 54);
+      }
+      this.drawDeskTable(ctx);
+      if (this.tabletActive) {
+        this.drawDrawingTablet(ctx);
+      } else if (this.mouseVisible) {
+        this.drawMiniMouse(ctx);
+      }
+      this.drawKeyboard(ctx);
+      if (!this.tabletActive && this.mouseVisible) this.drawPadClick(ctx);
+      ctx.restore();
+
+      if (peekP < 0.55) {
+        ctx.save();
+        if (peekP > 0.02) ctx.globalAlpha = Math.max(0, 1 - peekP * 1.9);
+        this.drawTail(ctx);
+        ctx.restore();
+      }
+    } else {
+      // Layer 2: Plush cat tail (tucks away cleanly when peeking from edge!)
+      if (peekP < 0.55) {
+        ctx.save();
+        if (peekP > 0.02 && !fishingRc) ctx.globalAlpha = Math.max(0, 1 - peekP * 1.9);
+        this.drawTail(ctx);
+        ctx.restore();
+      }
+
+      // Layer 3: Exact measured spine-deformable cat silhouette (ears, cheeks, neck, pear belly, grounded hind feet, eyes & tiny whiskers)
+      this.drawCatBody(ctx, breath, purrShift);
+    }
 
     // Helper for 2D Cat Collar Name Tag:
     // Normally drawn AFTER front arms so mouse-reaching/typing shoulder caps never bite into the fish tag;
@@ -10402,6 +10462,208 @@ export class KuroCatEngine {
     };
     drawEar(-1, rPress);
     drawEar(1, lPress);
+
+    ctx.restore();
+  }
+
+  private drawDeskTable(ctx: CanvasRenderingContext2D): void {
+    if (!this.deskTableVisible) return;
+
+    const hasSidePeripheral = this.tabletActive || this.mouseVisible;
+    // Generous Bongo-Cat tabletop spanning far left for mouse room and full right margin
+    const rawLeft = hasSidePeripheral
+      ? Math.min(this.kbCenterX - this.kbWidth * 0.5 - 26, this.mouseBaseX - 64)
+      : this.kbCenterX - this.kbWidth * 0.5 - 40;
+    const rawRight = this.kbCenterX + this.kbWidth * 0.5 + 34;
+    const leftEdge = Math.max(2, rawLeft);
+    const rightEdge = Math.min(this.logicalW - 2, rawRight);
+    const tableW = Math.max(160, rightEdge - leftEdge);
+    const tableCenterX = (leftEdge + rightEdge) * 0.5;
+
+    // Back edge rises up to cover lower torso/legs entirely (Bongo Cat style!)
+    const deskTopY = Math.min(this.catBaseY - 40, this.kbCenterY - this.kbHeight * 0.5 - 26) + this.deskHopY;
+    const deskFrontY = this.kbCenterY + this.kbHeight * 0.5 + 22 + this.deskHopY;
+    const tableH = Math.max(this.kbHeight + 52, deskFrontY - deskTopY);
+    const halfH = tableH * 0.5;
+    const tableCenterY = (deskTopY + deskFrontY) * 0.5;
+
+    const topHalfW = (tableW * 0.94) * 0.5;
+    const botHalfW = (tableW * 1.03) * 0.5;
+    const slabDepth = 12;
+    // Solid front modesty panel extends well past the bottom of the canvas so legs are 100% hidden
+    const panelBottomY = Math.max(halfH + slabDepth + 40, this.logicalH - tableCenterY + 40);
+
+    ctx.save();
+    ctx.translate(tableCenterX, tableCenterY);
+    ctx.rotate(this.kbTiltRad * 0.55);
+
+    if (this.deskTableStyle === 'glass') {
+      const glassSlabDepth = 8;
+      // 1) Brushed-aluminum slender corner legs + chrome glass-mount pucks
+      const legInset = 16;
+      for (const side of [-1, 1]) {
+        const lxTop = side * (botHalfW - legInset);
+        const lxBot = side * (botHalfW - legInset + 2);
+        const legGrad = ctx.createLinearGradient(lxTop - 5, 0, lxTop + 5, 0);
+        legGrad.addColorStop(0, '#9aa8b8');
+        legGrad.addColorStop(0.45, '#e4edf6');
+        legGrad.addColorStop(1, '#8c9bab');
+        ctx.fillStyle = legGrad;
+        ctx.beginPath();
+        ctx.moveTo(lxTop - 4.5, halfH + glassSlabDepth - 1);
+        ctx.lineTo(lxTop + 4.5, halfH + glassSlabDepth - 1);
+        ctx.lineTo(lxBot + 3.8, panelBottomY);
+        ctx.lineTo(lxBot - 3.8, panelBottomY);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(110, 128, 148, 0.7)';
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+
+        // Chrome mounting puck visible under the glass tabletop
+        ctx.fillStyle = 'rgba(235, 244, 252, 0.78)';
+        ctx.beginPath();
+        ctx.ellipse(side * (topHalfW - 18), -halfH + 12, 7.5, 4.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(lxTop, halfH - 10, 8.2, 4.6, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 2) Tempered glass aqua front slab edge
+      const glassEdgeGrad = ctx.createLinearGradient(0, halfH - 1, 0, halfH + glassSlabDepth);
+      glassEdgeGrad.addColorStop(0, 'rgba(155, 234, 255, 0.52)');
+      glassEdgeGrad.addColorStop(1, 'rgba(98, 206, 245, 0.44)');
+      ctx.fillStyle = glassEdgeGrad;
+      this.trapezoidPath(ctx, topHalfW, botHalfW, -halfH + 3, halfH + glassSlabDepth, 11);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(195, 246, 255, 0.78)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+
+      // 4) See-through glossy glass tabletop surface
+      const glassTopGrad = ctx.createLinearGradient(-botHalfW, -halfH, botHalfW, halfH);
+      glassTopGrad.addColorStop(0.0, 'rgba(208, 244, 255, 0.26)');
+      glassTopGrad.addColorStop(0.5, 'rgba(156, 224, 252, 0.18)');
+      glassTopGrad.addColorStop(1.0, 'rgba(195, 240, 255, 0.28)');
+      ctx.fillStyle = glassTopGrad;
+      this.trapezoidPath(ctx, topHalfW, botHalfW, -halfH, halfH, 11);
+      ctx.fill();
+
+      // Clipped diagonal glossy specular reflection bands across the glass top
+      ctx.save();
+      this.trapezoidPath(ctx, topHalfW - 1, botHalfW - 1, -halfH + 1, halfH - 1, 10);
+      ctx.clip();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.30)';
+      ctx.beginPath();
+      ctx.moveTo(-botHalfW * 0.68, -halfH - 4);
+      ctx.lineTo(-botHalfW * 0.38, -halfH - 4);
+      ctx.lineTo(-botHalfW * 0.74, halfH + 4);
+      ctx.lineTo(-botHalfW * 1.04, halfH + 4);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+      ctx.beginPath();
+      ctx.moveTo(-botHalfW * 0.26, -halfH - 4);
+      ctx.lineTo(-botHalfW * 0.13, -halfH - 4);
+      ctx.lineTo(-botHalfW * 0.49, halfH + 4);
+      ctx.lineTo(-botHalfW * 0.62, halfH + 4);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.beginPath();
+      ctx.moveTo(botHalfW * 0.52, -halfH - 4);
+      ctx.lineTo(botHalfW * 0.76, -halfH - 4);
+      ctx.lineTo(botHalfW * 0.40, halfH + 4);
+      ctx.lineTo(botHalfW * 0.16, halfH + 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Crisp frosted tempered-glass rim glow
+      ctx.strokeStyle = 'rgba(238, 253, 255, 0.84)';
+      ctx.lineWidth = 1.25;
+      this.trapezoidPath(ctx, topHalfW - 0.7, botHalfW - 0.7, -halfH + 0.7, halfH - 0.7, 10);
+      ctx.stroke();
+
+      ctx.restore();
+      return;
+    }
+
+    // 1) Full-height solid Bongo-Cat front modesty desk panel (covers legs completely!)
+    const panelGrad = ctx.createLinearGradient(0, halfH + slabDepth, 0, panelBottomY);
+    panelGrad.addColorStop(0.0, '#966136');
+    panelGrad.addColorStop(0.35, '#85532c');
+    panelGrad.addColorStop(1.0, '#6e4220');
+    ctx.fillStyle = panelGrad;
+    this.trapezoidPath(ctx, topHalfW - 10, botHalfW - 8, halfH + 4, panelBottomY, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#623a1c';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+
+    // Recessed decorative front inlay
+    const inlayW = Math.max(40, (botHalfW - 28) * 2);
+    const inlayTopY = halfH + slabDepth + 7;
+    const inlayH = Math.max(12, panelBottomY - inlayTopY - 6);
+    ctx.fillStyle = 'rgba(72, 40, 18, 0.24)';
+    this.roundRect(ctx, -inlayW * 0.5, inlayTopY, inlayW, inlayH, 4);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(230, 182, 130, 0.16)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // 2) Thick warm oak front slab edge
+    const edgeGrad = ctx.createLinearGradient(0, halfH - 2, 0, halfH + slabDepth);
+    edgeGrad.addColorStop(0, '#c28954');
+    edgeGrad.addColorStop(1, '#9d683a');
+    ctx.fillStyle = edgeGrad;
+    this.trapezoidPath(ctx, topHalfW, botHalfW, -halfH + 4, halfH + slabDepth, 11);
+    ctx.fill();
+    ctx.strokeStyle = '#7e502a';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+
+    // 3) Honey-oak tabletop surface
+    const topGrad = ctx.createLinearGradient(0, -halfH, 0, halfH);
+    topGrad.addColorStop(0.0, '#e8be8c');
+    topGrad.addColorStop(0.55, '#dca972');
+    topGrad.addColorStop(1.0, '#cf965d');
+    ctx.fillStyle = topGrad;
+    this.trapezoidPath(ctx, topHalfW, botHalfW, -halfH, halfH, 11);
+    ctx.fill();
+
+    // Subtle clipped wood-grain planks & streaks on tabletop
+    ctx.save();
+    this.trapezoidPath(ctx, topHalfW - 1, botHalfW - 1, -halfH + 1, halfH - 1, 10);
+    ctx.clip();
+    ctx.strokeStyle = 'rgba(130, 78, 38, 0.14)';
+    ctx.lineWidth = 0.9;
+    for (const frac of [0.22, 0.48, 0.74]) {
+      const y = -halfH + tableH * frac;
+      ctx.beginPath();
+      ctx.moveTo(-botHalfW, y);
+      ctx.lineTo(botHalfW, y);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = 'rgba(255, 240, 214, 0.22)';
+    ctx.lineWidth = 1.0;
+    for (const frac of [0.12, 0.36, 0.62, 0.86]) {
+      const y = -halfH + tableH * frac;
+      ctx.beginPath();
+      ctx.moveTo(-botHalfW * 0.85, y);
+      ctx.quadraticCurveTo(0, y + 1.8, botHalfW * 0.85, y - 0.8);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Crisp rim highlight
+    ctx.strokeStyle = 'rgba(255, 242, 218, 0.58)';
+    ctx.lineWidth = 1.1;
+    this.trapezoidPath(ctx, topHalfW - 0.8, botHalfW - 0.8, -halfH + 0.8, halfH - 0.8, 10);
+    ctx.stroke();
 
     ctx.restore();
   }

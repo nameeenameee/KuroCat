@@ -19,6 +19,7 @@ import {
 import type { KeyboardOrientation } from './tailKeyTypes';
 export { GAMEPAD_BTN, type GamepadInputState } from './gamepadTypes';
 export type MouseStyle = 'classic' | 'critter';
+export type DeskTableStyle = 'wood' | 'glass';
 import { GAMEPAD_BTN, type GamepadInputState } from './gamepadTypes';
 import { t } from './i18n';
 
@@ -561,6 +562,159 @@ function makeRoundedSlabGeo(w: number, d: number, h: number, r: number, y: numbe
   return g;
 }
 
+function makeRoundedTopPlaneGeo(w: number, d: number, r: number): THREE.ShapeGeometry {
+  const s = new THREE.Shape();
+  const x0 = -w / 2;
+  const y0 = -d / 2;
+  s.moveTo(x0 + r, y0);
+  s.lineTo(x0 + w - r, y0);
+  s.quadraticCurveTo(x0 + w, y0, x0 + w, y0 + r);
+  s.lineTo(x0 + w, y0 + d - r);
+  s.quadraticCurveTo(x0 + w, y0 + d, x0 + w - r, y0 + d);
+  s.lineTo(x0 + r, y0 + d);
+  s.quadraticCurveTo(x0, y0 + d, x0, y0 + d - r);
+  s.lineTo(x0, y0 + r);
+  s.quadraticCurveTo(x0, y0, x0 + r, y0);
+  const g = new THREE.ShapeGeometry(s, 6);
+  const pos = g.attributes.position;
+  const uv = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    uv[i * 2] = pos.getX(i) / w + 0.5;
+    uv[i * 2 + 1] = pos.getY(i) / d + 0.5;
+  }
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  g.rotateX(-Math.PI / 2);
+  return g;
+}
+
+function makeWoodGrainTexture(): THREE.CanvasTexture {
+  const key = 'desk:wood-grain';
+  const hit = miscTextureCache.get(key);
+  if (hit) return hit;
+
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 128;
+  const g = c.getContext('2d')!;
+
+  // Warm honey-oak base gradient (slightly lighter near back/top, richer toward front edge)
+  const baseGrad = g.createLinearGradient(0, 0, 0, 128);
+  baseGrad.addColorStop(0.0, '#e6ba86');
+  baseGrad.addColorStop(0.52, '#dca972');
+  baseGrad.addColorStop(1.0, '#cf965d');
+  g.fillStyle = baseGrad;
+  g.fillRect(0, 0, 256, 128);
+
+  // Subtle horizontal oak planks
+  g.strokeStyle = 'rgba(130, 78, 38, 0.14)';
+  g.lineWidth = 1;
+  for (const py of [32, 64, 96]) {
+    g.beginPath();
+    g.moveTo(0, py + 0.5);
+    g.lineTo(256, py + 0.5);
+    g.stroke();
+  }
+
+  // Organic wood grain waves
+  for (let i = 0; i < 26; i++) {
+    const yBase = (i + 0.5) * (128 / 26);
+    const amp = 1.2 + (i % 4) * 0.65;
+    const freq = 0.022 + (i % 5) * 0.004;
+    const phase = i * 1.37;
+    g.strokeStyle =
+      i % 3 === 0 ? 'rgba(255, 236, 206, 0.16)' : 'rgba(128, 76, 36, 0.11)';
+    g.lineWidth = i % 4 === 0 ? 1.4 : 0.85;
+    g.beginPath();
+    for (let x = 0; x <= 256; x += 8) {
+      const y = yBase + Math.sin(x * freq + phase) * amp;
+      if (x === 0) g.moveTo(x, y);
+      else g.lineTo(x, y);
+    }
+    g.stroke();
+  }
+
+  // Soft sunlit center highlight
+  const sheen = g.createRadialGradient(132, 54, 12, 132, 58, 132);
+  sheen.addColorStop(0, 'rgba(255, 245, 224, 0.18)');
+  sheen.addColorStop(1, 'rgba(110, 62, 26, 0.10)');
+  g.fillStyle = sheen;
+  g.fillRect(0, 0, 256, 128);
+
+  // Crisp subtle inner edge highlight
+  g.strokeStyle = 'rgba(255, 240, 214, 0.34)';
+  g.lineWidth = 2;
+  g.strokeRect(2, 2, 252, 124);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  miscTextureCache.set(key, tex);
+  return tex;
+}
+
+function makeGlassTopTexture(): THREE.CanvasTexture {
+  const key = 'desk:glass-top';
+  const hit = miscTextureCache.get(key);
+  if (hit) return hit;
+
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 128;
+  const g = c.getContext('2d')!;
+  g.clearRect(0, 0, 256, 128);
+
+  // Crystal-clear tempered glass aqua tint (see-through!)
+  const baseGrad = g.createLinearGradient(0, 0, 256, 128);
+  baseGrad.addColorStop(0.0, 'rgba(205, 242, 255, 0.24)');
+  baseGrad.addColorStop(0.5, 'rgba(156, 222, 252, 0.18)');
+  baseGrad.addColorStop(1.0, 'rgba(185, 236, 255, 0.28)');
+  g.fillStyle = baseGrad;
+  g.fillRect(0, 0, 256, 128);
+
+  // Diagonal glossy specular reflection streaks across the glass surface
+  g.save();
+  g.fillStyle = 'rgba(255, 255, 255, 0.36)';
+  g.beginPath();
+  g.moveTo(26, 0);
+  g.lineTo(74, 0);
+  g.lineTo(18, 128);
+  g.lineTo(-30, 128);
+  g.closePath();
+  g.fill();
+
+  g.fillStyle = 'rgba(255, 255, 255, 0.20)';
+  g.beginPath();
+  g.moveTo(92, 0);
+  g.lineTo(112, 0);
+  g.lineTo(56, 128);
+  g.lineTo(36, 128);
+  g.closePath();
+  g.fill();
+
+  g.fillStyle = 'rgba(255, 255, 255, 0.26)';
+  g.beginPath();
+  g.moveTo(198, 0);
+  g.lineTo(232, 0);
+  g.lineTo(176, 128);
+  g.lineTo(142, 128);
+  g.closePath();
+  g.fill();
+  g.restore();
+
+  // Frosted tempered-glass perimeter rim glow
+  g.strokeStyle = 'rgba(130, 228, 255, 0.42)';
+  g.lineWidth = 5;
+  g.strokeRect(3, 3, 250, 122);
+
+  g.strokeStyle = 'rgba(236, 252, 255, 0.85)';
+  g.lineWidth = 2;
+  g.strokeRect(1.5, 1.5, 253, 125);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  miscTextureCache.set(key, tex);
+  return tex;
+}
+
 function makeGamepadContourShape(scaleX = 1, scaleZ = 1): THREE.Shape {
   const sx = (v: number) => v * scaleX;
   const sz = (v: number) => v * scaleZ;
@@ -773,12 +927,30 @@ function createInstancedKeyTopMaterial(atlasTex: THREE.CanvasTexture): THREE.Sha
 export class KeyboardAndMouse3D {
   public readonly boardGroup = new THREE.Group();
   public readonly mouseGroup = new THREE.Group();
+  public readonly tableGroup = new THREE.Group();
   public readonly deskGroup = new THREE.Group();
+  /** Anchor point mounted on the rear-upper dome of `mouseShape` where a character's palm anchor locks on. */
+  public readonly mousePalmAnchor = new THREE.Object3D();
 
   private readonly capSideGeo: THREE.CylinderGeometry;
   private readonly capTopBaseGeo: THREE.PlaneGeometry;
   private readonly capSideMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
   private readonly chassisMat = new THREE.MeshBasicMaterial({ vertexColors: true });
+  private readonly tableBodyMat = new THREE.MeshBasicMaterial({ vertexColors: true });
+  private readonly tableTopMat = new THREE.MeshBasicMaterial({ map: makeWoodGrainTexture() });
+  private readonly tableGlassTopMat = new THREE.MeshBasicMaterial({
+    map: makeGlassTopTexture(),
+    transparent: true,
+    depthWrite: false,
+  });
+  private readonly tableGlassEdgeMat = new THREE.MeshBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.46,
+    depthWrite: false,
+  });
+  private readonly tableChromeMat = new THREE.MeshBasicMaterial({ vertexColors: true });
+  private tableDisposables: Array<{ dispose(): void }> = [];
   private readonly kbShadowMat: THREE.MeshBasicMaterial;
   private readonly shadowTex = makeSoftShadowTexture();
 
@@ -799,6 +971,10 @@ export class KeyboardAndMouse3D {
   private layoutId: KeyboardLayoutId = '65';
   private orientation: KeyboardOrientation = 'cat';
   private whiteKeyboard = false;
+  private tableVisible = true;
+  private tableStyle: DeskTableStyle = 'wood';
+  private lastTableW = 0;
+  private lastTableD = 0;
   private readonly macSideColor = new THREE.Color();
   public readonly pad = new Trackpad();
   private readonly padGroup = new THREE.Group();
@@ -982,6 +1158,9 @@ export class KeyboardAndMouse3D {
       depthTest: false,
     });
 
+    // Cozy wooden table under the keyboard and desk peripherals
+    this.deskGroup.add(this.tableGroup);
+
     // Subtle playful KuroCat keyboard tilt matching original catEngine.ts
     this.boardGroup.position.set(0.24, 0.015, 1.08);
     this.boardGroup.rotation.set(0.06, -0.042, 0);
@@ -990,6 +1169,10 @@ export class KeyboardAndMouse3D {
     // Build Cordless KuroCat Oval Split-Plate Mini Mouse
     this.mouseGroup.position.copy(this.mouseHome);
     this.mouseShape.rotation.y = -0.10;
+    this.mousePalmAnchor.name = 'MousePalmAnchor';
+    // Mounted at the rear-upper palm contact point of the mouse dome (local +Z = forward toward buttons, +Y = dome up)
+    this.mousePalmAnchor.position.set(0.018, 0.198, -0.175);
+    this.mouseShape.add(this.mousePalmAnchor);
     this.mouseGroup.add(this.mouseShape);
 
     const MW = 0.165;
@@ -2233,6 +2416,253 @@ export class KeyboardAndMouse3D {
     this.padDots.instanceMatrix.needsUpdate = true;
   }
 
+  public setTableVisible(visible: boolean): void {
+    const next = Boolean(visible);
+    if (this.tableVisible === next) return;
+    this.tableVisible = next;
+    this.tableGroup.visible = next;
+  }
+
+  public isTableVisible(): boolean {
+    return this.tableVisible;
+  }
+
+  public setTableStyle(style: DeskTableStyle): void {
+    const next: DeskTableStyle = style === 'glass' ? 'glass' : 'wood';
+    if (this.tableStyle === next) return;
+    this.tableStyle = next;
+    if (this.lastTableW > 0 && this.lastTableD > 0) {
+      this.rebuildTable(this.lastTableW, this.lastTableD);
+    }
+  }
+
+  public getTableStyle(): DeskTableStyle {
+    return this.tableStyle;
+  }
+
+  private clearTableMeshes(): void {
+    while (this.tableGroup.children.length > 0) {
+      this.tableGroup.remove(this.tableGroup.children[0]);
+    }
+    for (const d of this.tableDisposables) {
+      d.dispose();
+    }
+    this.tableDisposables.length = 0;
+  }
+
+  private rebuildTable(W: number, D: number): void {
+    this.lastTableW = W;
+    this.lastTableD = D;
+    this.clearTableMeshes();
+
+    const boardLeft = this.boardGroup.position.x - W * 0.5;
+    const boardRight = this.boardGroup.position.x + W * 0.5;
+    // Generous mouse-pad room on the left + cozy right margin (Bongo Cat desk proportions)
+    const tableLeft = Math.min(boardLeft - 0.24, this.mouseHome.x - 0.72, this.tabletHome.x - 0.62);
+    const tableRight = boardRight + 0.30;
+    const tableW = tableRight - tableLeft;
+    const tableCenterX = (tableLeft + tableRight) * 0.5;
+
+    // Keep back edge cleanly in front of standing/seated torso & waist (zero clipping) while giving generous front room
+    const tableBackZ = 0.34;
+    const tableFrontZ = this.boardGroup.position.z + D * 0.5 + 0.42;
+    const tableD = tableFrontZ - tableBackZ;
+    const tableCenterZ = (tableBackZ + tableFrontZ) * 0.5;
+
+    // Top surface sits cleanly below the tilted keyboard base & grounded shadows (zero z-fighting)
+    const topY = -0.024;
+    const cornerR = 0.105;
+
+    if (this.tableStyle === 'glass') {
+      const glassSlabH = 0.056;
+      // Extend legs all the way down past full-body standing characters' feet (e.g. Mint at y = -2.05)
+      const legH = 4.2;
+      const bodyW = tableW - 0.16;
+      const bodyD = tableD - 0.16;
+
+      // 1) Sturdy brushed-metal tapered legs (splayed slightly outward) + chrome glass-mount pucks + frame rails
+      const chromeParts: Array<{ geo: THREE.BufferGeometry; matrix?: THREE.Matrix4; color: string }> = [];
+      const legGeo = new THREE.CylinderGeometry(0.056, 0.040, legH, 16);
+      const collarGeo = new THREE.CylinderGeometry(0.068, 0.062, 0.045, 16);
+      const puckGeo = new THREE.CylinderGeometry(0.076, 0.076, 0.016, 18);
+      const frontRailGeo = new THREE.BoxGeometry(bodyW - 0.08, 0.036, 0.036);
+      const sideRailGeo = new THREE.BoxGeometry(0.036, 0.036, bodyD - 0.08);
+      const legOffX = bodyW * 0.5 - 0.07;
+      const legOffZ = bodyD * 0.5 - 0.07;
+      const legTopY = topY - glassSlabH - 0.008;
+      const legEuler = new THREE.Euler();
+      const legQuat = new THREE.Quaternion();
+      const legDir = new THREE.Vector3();
+      const legPos = new THREE.Vector3();
+      const legScale = new THREE.Vector3(1, 1, 1);
+      const m = new THREE.Matrix4();
+      const corners: Array<[number, number]> = [
+        [-1, -1],
+        [1, -1],
+        [-1, 1],
+        [1, 1],
+      ];
+      for (const [sx, sz] of corners) {
+        const isFront = sz > 0;
+        // Gentle outward splay so front & rear legs read as a grounded 3D frame instead of parallel straws
+        legEuler.set(sz * 0.032, 0, -sx * 0.028);
+        legQuat.setFromEuler(legEuler);
+        legDir.set(0, -legH * 0.5, 0).applyQuaternion(legQuat);
+        legPos.set(sx * legOffX + legDir.x, legTopY + legDir.y, sz * legOffZ + legDir.z);
+        m.compose(legPos, legQuat, legScale);
+        chromeParts.push({ geo: legGeo, matrix: m.clone(), color: isFront ? '#bcc8d6' : '#8593a4' });
+
+        // Machined upper collar & chrome glass-mounting puck
+        m.makeTranslation(sx * legOffX, legTopY - 0.018, sz * legOffZ);
+        chromeParts.push({ geo: collarGeo, matrix: m.clone(), color: isFront ? '#d2dce6' : '#9aa8b8' });
+        m.makeTranslation(sx * legOffX, topY - glassSlabH - 0.005, sz * legOffZ);
+        chromeParts.push({ geo: puckGeo, matrix: m.clone(), color: isFront ? '#f0f6fc' : '#bcc8d6' });
+      }
+      // Clean perimeter under-frame rails tying all 4 legs together beneath the glass
+      m.makeTranslation(0, topY - glassSlabH - 0.024, legOffZ);
+      chromeParts.push({ geo: frontRailGeo, matrix: m.clone(), color: '#b4c2d2' });
+      m.makeTranslation(0, topY - glassSlabH - 0.024, -legOffZ);
+      chromeParts.push({ geo: frontRailGeo, matrix: m.clone(), color: '#8492a3' });
+      m.makeTranslation(-legOffX, topY - glassSlabH - 0.024, 0);
+      chromeParts.push({ geo: sideRailGeo, matrix: m.clone(), color: '#9aa8b8' });
+      m.makeTranslation(legOffX, topY - glassSlabH - 0.024, 0);
+      chromeParts.push({ geo: sideRailGeo, matrix: m.clone(), color: '#9aa8b8' });
+
+      const chromeGeo = mergeStaticGeometries(chromeParts);
+      legGeo.dispose();
+      collarGeo.dispose();
+      puckGeo.dispose();
+      frontRailGeo.dispose();
+      sideRailGeo.dispose();
+
+      // Cylindrical metallic shading (bright studio highlight on front-left, crisp shadow roll-off on sides)
+      const cNorm = chromeGeo.attributes.normal;
+      const cCol = chromeGeo.attributes.color;
+      for (let i = 0; i < cCol.count; i++) {
+        const nx = cNorm.getX(i);
+        const ny = cNorm.getY(i);
+        const nz = cNorm.getZ(i);
+        const spec = Math.pow(clamp(nz * 0.72 - nx * 0.45 + 0.15, 0, 1), 3) * 0.28;
+        const shade = clamp(0.68 + ny * 0.14 + nz * 0.24 - nx * 0.10 + spec, 0.42, 1.18);
+        cCol.setXYZ(i, cCol.getX(i) * shade, cCol.getY(i) * shade, cCol.getZ(i) * shade);
+      }
+      const chromeMesh = new THREE.Mesh(chromeGeo, this.tableChromeMat);
+
+      // 2) Tempered glass slab edge + glowing cyan-aqua polished bevel rims
+      const slabGeo = makeRoundedSlabGeo(tableW, tableD, glassSlabH, cornerR, topY - glassSlabH);
+      const topRimGeo = makeRoundedSlabGeo(tableW + 0.004, tableD + 0.004, 0.009, cornerR, topY - 0.008);
+      const botRimGeo = makeRoundedSlabGeo(tableW + 0.002, tableD + 0.002, 0.008, cornerR, topY - glassSlabH);
+      const edgeGeo = mergeStaticGeometries([
+        { geo: slabGeo, color: '#8adfff' },
+        { geo: topRimGeo, color: '#e8fbff' },
+        { geo: botRimGeo, color: '#bdf2ff' },
+      ]);
+      slabGeo.dispose();
+      topRimGeo.dispose();
+      botRimGeo.dispose();
+      const edgeMesh = new THREE.Mesh(edgeGeo, this.tableGlassEdgeMat);
+      edgeMesh.renderOrder = 7;
+
+      // 3) Glossy diagonal-reflection glass top surface
+      const topGeo = makeRoundedTopPlaneGeo(tableW - 0.008, tableD - 0.008, cornerR - 0.004);
+      const topMesh = new THREE.Mesh(topGeo, this.tableGlassTopMat);
+      topMesh.position.y = topY + 0.002;
+      topMesh.renderOrder = 8;
+
+      this.tableDisposables.push(chromeGeo, edgeGeo, topGeo);
+      this.tableGroup.position.set(tableCenterX, 0, tableCenterZ);
+      this.tableGroup.visible = this.tableVisible;
+      this.tableGroup.add(chromeMesh, edgeMesh, topMesh);
+      return;
+    }
+
+    const slabH = 0.092;
+    // Extend modesty panel all the way down past standing characters' feet (e.g. Mint at y = -2.05)
+    const panelH = 4.2;
+
+    const slabGeo = makeRoundedSlabGeo(tableW, tableD, slabH, cornerR, topY - slabH);
+    const trimGeo = makeRoundedSlabGeo(tableW - 0.016, tableD - 0.016, 0.012, cornerR - 0.008, topY - 0.009);
+
+    // Full-height solid modesty skirt/body under the tabletop so the character's legs are completely covered
+    const bodyW = tableW - 0.14;
+    const bodyD = tableD - 0.14;
+    const modestyGeo = makeRoundedSlabGeo(
+      bodyW,
+      bodyD,
+      panelH,
+      Math.max(0.04, cornerR - 0.04),
+      topY - slabH - panelH + 0.004,
+    );
+
+    // Decorative recessed front inlay panel for cozy desk craftsmanship
+    const frontInlayGeo = new THREE.BoxGeometry(Math.max(0.4, bodyW - 0.32), panelH - 0.18, 0.022);
+    frontInlayGeo.translate(0, topY - slabH - panelH * 0.5 - 0.01, bodyD * 0.5 + 0.004);
+
+    // Subtle horizontal top rail accent directly under the tabletop overhang
+    const topRailGeo = new THREE.BoxGeometry(bodyW + 0.01, 0.048, bodyD + 0.01);
+    topRailGeo.translate(0, topY - slabH - 0.022, 0);
+
+    const parts: Array<{ geo: THREE.BufferGeometry; matrix?: THREE.Matrix4; color: string }> = [
+      { geo: slabGeo, color: '#ba824d' },
+      { geo: trimGeo, color: '#e6b882' },
+      { geo: modestyGeo, color: '#9c673b' },
+      { geo: frontInlayGeo, color: '#86542e' },
+      { geo: topRailGeo, color: '#7d4d29' },
+    ];
+
+    // 4 sturdy corner posts framing the front & side panels
+    const postGeo = new THREE.BoxGeometry(0.11, panelH + 0.01, 0.11);
+    const postOffsetX = bodyW * 0.5 - 0.05;
+    const postOffsetZ = bodyD * 0.5 - 0.05;
+    const postCenterY = topY - slabH - panelH * 0.5;
+    const postMat = new THREE.Matrix4();
+    const corners: Array<[number, number]> = [
+      [-1, -1],
+      [1, -1],
+      [-1, 1],
+      [1, 1],
+    ];
+    for (const [sx, sz] of corners) {
+      postMat.makeTranslation(sx * postOffsetX, postCenterY, sz * postOffsetZ);
+      parts.push({ geo: postGeo, matrix: postMat.clone(), color: '#a87042' });
+    }
+
+    const bodyGeo = mergeStaticGeometries(parts);
+    slabGeo.dispose();
+    trimGeo.dispose();
+    modestyGeo.dispose();
+    frontInlayGeo.dispose();
+    topRailGeo.dispose();
+    postGeo.dispose();
+
+    // Bake soft studio directional shading into vertex colors (since scene uses unlit MeshBasicMaterial)
+    const normal = bodyGeo.attributes.normal;
+    const pos = bodyGeo.attributes.position;
+    const col = bodyGeo.attributes.color;
+    for (let i = 0; i < col.count; i++) {
+      const nx = normal.getX(i);
+      const ny = normal.getY(i);
+      const nz = normal.getZ(i);
+      const py = pos.getY(i);
+      const dirLight = 0.84 + ny * 0.18 + nz * 0.09 + nx * 0.04;
+      const depthGrad = py < topY - slabH ? clamp(0.92 - ((topY - slabH - py) / panelH) * 0.22, 0.68, 0.94) : 1.0;
+      const shade = clamp(dirLight * depthGrad, 0.52, 1.12);
+      col.setXYZ(i, col.getX(i) * shade, col.getY(i) * shade, col.getZ(i) * shade);
+    }
+
+    const bodyMesh = new THREE.Mesh(bodyGeo, this.tableBodyMat);
+
+    // Rounded wood-grain top surface plane
+    const topGeo = makeRoundedTopPlaneGeo(tableW - 0.014, tableD - 0.014, cornerR - 0.008);
+    const topMesh = new THREE.Mesh(topGeo, this.tableTopMat);
+    topMesh.position.y = topY + 0.002;
+
+    this.tableDisposables.push(bodyGeo, topGeo);
+    this.tableGroup.position.set(tableCenterX, 0, tableCenterZ);
+    this.tableGroup.visible = this.tableVisible;
+    this.tableGroup.add(bodyMesh, topMesh);
+  }
+
   public rebuildBoard(layoutId: KeyboardLayoutId, orientation: KeyboardOrientation, white = false): void {
     white = white && layoutId === 'macbook';
     // Skip redundant rebuild if nothing changed and meshes already exist
@@ -2264,6 +2694,7 @@ export class KeyboardAndMouse3D {
     while (this.boardGroup.children.length > 0) {
       this.boardGroup.remove(this.boardGroup.children[0]);
     }
+    this.clearTableMeshes();
     for (const d of this.boardDisposables) {
       d.dispose();
     }
@@ -2308,6 +2739,8 @@ export class KeyboardAndMouse3D {
       1.03,
     );
     this.tabletGroup.position.copy(this.tabletHome);
+
+    this.rebuildTable(W, D);
 
     // Soft grounded desk shadow under keyboard
     const kbShadowGeo = new THREE.PlaneGeometry(W * 1.18, D * 1.38);
@@ -2630,6 +3063,11 @@ export class KeyboardAndMouse3D {
     }
   }
 
+  private readonly tmpMouseInvM4 = new THREE.Matrix4();
+  private readonly tmpMouseLocal = new THREE.Vector3();
+  private readonly tmpAnchorQuat = new THREE.Quaternion();
+  private readonly tmpAnchorPos = new THREE.Vector3();
+
   public mouseTopWorld(out = new THREE.Vector3()): THREE.Vector3 {
     this.deskGroup.updateMatrixWorld(false);
     if (this.tabletActive) {
@@ -2645,6 +3083,129 @@ export class KeyboardAndMouse3D {
     }
     this.mouseShape.updateMatrixWorld(false);
     return out.set(0, 0.115, -0.05).applyMatrix4(this.mouseShape.matrixWorld);
+  }
+
+  /**
+   * Returns the world-space position (and optional forward/up basis vectors) of `mousePalmAnchor`
+   * mounted on `this.mouseShape`.
+   */
+  public mousePalmAnchorWorld(
+    outPos = new THREE.Vector3(),
+    outForward?: THREE.Vector3,
+    outUp?: THREE.Vector3,
+  ): THREE.Vector3 {
+    this.deskGroup.updateMatrixWorld(false);
+    this.mouseGroup.updateMatrixWorld(false);
+    this.mouseShape.updateMatrixWorld(false);
+    this.mousePalmAnchor.updateMatrixWorld(false);
+    outPos.setFromMatrixPosition(this.mousePalmAnchor.matrixWorld);
+    if (outForward || outUp) {
+      this.mousePalmAnchor.getWorldQuaternion(this.tmpAnchorQuat);
+      if (outForward) outForward.set(0, 0, 1).applyQuaternion(this.tmpAnchorQuat).normalize();
+      if (outUp) outUp.set(0, 1, 0).applyQuaternion(this.tmpAnchorQuat).normalize();
+    }
+    return outPos;
+  }
+
+  /**
+   * Gently couples the mouse's horizontal (XZ) position to follow a character's palm anchor
+   * so the mouse and palm stay mutually locked during breathing, sway, and rapid pointer movement.
+   */
+  public syncMouseToPalmAnchor(palmWorld: THREE.Vector3, weight: number): void {
+    const w = clamp(weight, 0, 1);
+    if (w < 0.01 || this.tabletActive || this.gamepadActive || this.pad.enabled || !this.mouseGroup.visible) {
+      return;
+    }
+    this.deskGroup.updateMatrixWorld(false);
+    this.mouseGroup.updateMatrixWorld(false);
+    this.mouseShape.updateMatrixWorld(false);
+    this.mousePalmAnchor.updateMatrixWorld(false);
+
+    const anchorW = this.tmpAnchorPos.setFromMatrixPosition(this.mousePalmAnchor.matrixWorld);
+    const deskScale = Math.max(0.05, this.deskGroup.scale.x);
+    const dxLocal = clamp(((palmWorld.x - anchorW.x) / deskScale) * w, -0.06, 0.06);
+    const dzLocal = clamp(((palmWorld.z - anchorW.z) / deskScale) * w, -0.06, 0.06);
+
+    const baseX = this.mouseHome.x + this.mouseOffset.x;
+    const baseZ = this.mouseHome.z + this.mouseOffset.z;
+    this.mouseGroup.position.x = clamp(this.mouseGroup.position.x + dxLocal, baseX - 0.06, baseX + 0.06);
+    this.mouseGroup.position.z = clamp(this.mouseGroup.position.z + dzLocal, baseZ - 0.06, baseZ + 0.06);
+    this.mouseGroup.updateMatrixWorld(true);
+  }
+
+  /**
+   * Resolves sphere-vs-mouse-dome collision for a world-space point (e.g. a finger joint or fingertip).
+   * Uses the exact tapered oval dome geometry of `this.mouseShape` (MW=0.165, MH=0.098, ML=0.228, baseY=0.012).
+   * Returns `true` and writes the closest non-penetrating surface point to `out` when penetrating.
+   */
+  public resolveMouseCollision(
+    worldPoint: THREE.Vector3,
+    radius: number,
+    out = new THREE.Vector3(),
+  ): boolean {
+    if (this.tabletActive || this.gamepadActive || this.pad.enabled || !this.mouseGroup.visible) {
+      return false;
+    }
+    this.deskGroup.updateMatrixWorld(false);
+    this.mouseGroup.updateMatrixWorld(false);
+    this.mouseShape.updateMatrixWorld(false);
+
+    const m = this.mouseShape.matrixWorld;
+    const e = m.elements;
+    const worldScale = Math.max(0.05, Math.hypot(e[0], e[1], e[2]));
+    const rLocal = Math.max(0, radius) / worldScale;
+
+    this.tmpMouseInvM4.copy(m).invert();
+    const lp = this.tmpMouseLocal.copy(worldPoint).applyMatrix4(this.tmpMouseInvM4);
+
+    const MW = 0.165;
+    const MH = 0.098;
+    const ML = 0.228;
+    const baseY = 0.012;
+
+    const az = ML + rLocal;
+    if (Math.abs(lp.z) >= az || lp.y < -rLocal) return false;
+
+    const zNorm = clamp(lp.z / ML, -1, 1);
+    const ax = MW * (1 - 0.07 * zNorm) + rLocal;
+    const ay = MH * (1 - 0.12 * zNorm) + rLocal;
+    if (Math.abs(lp.x) >= ax || lp.y >= baseY + ay) return false;
+
+    const nx = lp.x / ax;
+    const nz = lp.z / az;
+    const uXZ = nx * nx + nz * nz;
+    if (uXZ >= 1) return false;
+
+    const dy = lp.y - baseY;
+    if (dy >= 0) {
+      const ny = dy / ay;
+      const q = uXZ + ny * ny;
+      if (q >= 1) return false;
+
+      // Top/upper dome contact: lift cleanly onto the dome surface at the same (x, z) so fingertips stay on LMB/RMB.
+      // Steep side-wall contact (thumb / outer pinky): push radially outward along the dome normal.
+      if (ny > 0.18 || uXZ < 0.72) {
+        lp.y = baseY + ay * Math.sqrt(Math.max(0, 1 - uXZ));
+      } else {
+        const invLen = 1 / Math.max(1e-5, Math.sqrt(q));
+        lp.x *= invLen;
+        lp.y = baseY + dy * invLen;
+        lp.z *= invLen;
+      }
+    } else {
+      // Below the skirt plane inside the footprint: side fingers slide outward; plunged top fingers lift onto the dome.
+      if (uXZ > 0.58) {
+        const invU = 1 / Math.max(1e-5, Math.sqrt(uXZ));
+        lp.x *= invU;
+        lp.z *= invU;
+        lp.y = Math.max(lp.y, rLocal);
+      } else {
+        lp.y = baseY + ay * Math.sqrt(Math.max(0, 1 - uXZ));
+      }
+    }
+
+    out.copy(lp).applyMatrix4(m);
+    return true;
   }
 
   public syncPrivacyLabel(isDaFeiYu: boolean): boolean {
@@ -2995,8 +3556,17 @@ export class KeyboardAndMouse3D {
     this.boardDisposables.length = 0;
     this.capSideGeo.dispose();
     this.capTopBaseGeo.dispose();
+    for (const d of this.tableDisposables) {
+      d.dispose();
+    }
+    this.tableDisposables.length = 0;
     this.capSideMat.dispose();
     this.chassisMat.dispose();
+    this.tableBodyMat.dispose();
+    this.tableTopMat.dispose();
+    this.tableGlassTopMat.dispose();
+    this.tableGlassEdgeMat.dispose();
+    this.tableChromeMat.dispose();
     this.tabletPadTex.dispose();
     this.kbShadowMat.dispose();
     disposeKeyboardCaches();

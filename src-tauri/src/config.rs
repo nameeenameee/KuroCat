@@ -580,6 +580,22 @@ pub fn default_keyboard_orientation() -> String {
     "cat".to_string()
 }
 
+pub fn default_desk_table_visible() -> bool {
+    true
+}
+
+pub fn default_desk_table_style() -> String {
+    "wood".to_string()
+}
+
+pub fn normalize_desk_table_style(raw: &str) -> String {
+    if raw.trim() == "glass" {
+        "glass".to_string()
+    } else {
+        "wood".to_string()
+    }
+}
+
 pub fn normalize_keyboard_orientation(raw: &str) -> String {
     if raw.trim() == "viewer" {
         "viewer".to_string()
@@ -686,6 +702,10 @@ pub struct AppSettings {
     pub trackpad_enabled: bool,
     #[serde(default)]
     pub white_keyboard: bool,
+    #[serde(default = "default_desk_table_visible")]
+    pub desk_table_visible: bool,
+    #[serde(default = "default_desk_table_style")]
+    pub desk_table_style: String,
     #[serde(default = "default_keyboard_orientation")]
     pub keyboard_orientation: String,
     #[serde(default = "default_privacy_password_guard")]
@@ -775,6 +795,8 @@ impl Default for AppSettings {
             keyboard_layout: default_keyboard_layout(),
             trackpad_enabled: false,
             white_keyboard: false,
+            desk_table_visible: default_desk_table_visible(),
+            desk_table_style: default_desk_table_style(),
             keyboard_orientation: default_keyboard_orientation(),
             privacy_password_guard: default_privacy_password_guard(),
             tail_key_mode: default_tail_key_mode(),
@@ -852,6 +874,7 @@ pub fn load_settings() -> AppSettings {
             parsed.opacity = normalize_opacity(parsed.opacity);
             parsed.sound_volume = normalize_sound_volume(parsed.sound_volume);
             parsed.keyboard_layout = normalize_keyboard_layout(&parsed.keyboard_layout);
+            parsed.desk_table_style = normalize_desk_table_style(&parsed.desk_table_style);
             parsed.tail_key_mode = normalize_tail_key_mode(&parsed.tail_key_mode);
             parsed.tail_key_ids = normalize_tail_key_ids(&parsed.tail_key_ids);
             parsed.render_mode = normalize_render_mode(&parsed.render_mode);
