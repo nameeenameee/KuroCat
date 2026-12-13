@@ -1037,7 +1037,16 @@ export class MintModel3D extends HumanoidModel3D {
     this.upperLegMuscleL = makeBoneRig(findBoneByPrefix(scene, 'Bn_l_upperLegMuscleA_001'), this.root);
     this.upperLegMuscleR = makeBoneRig(findBoneByPrefix(scene, 'Bn_r_upperLegMuscleA_001'), this.root);
 
-    // Bind ALL ~300 NTE clip-animated bones (with draped visible tail rest pose preserved for interactive mode!)
+    // Snapshot exact frame-0 dance quaternions before sculpting Mint's straight NTE hair rest pose for interactive/idle play
+    const frame0Quats = new Map<THREE.Object3D, THREE.Quaternion>();
+    scene.traverse((obj) => {
+      if (this.nteTrackNodeNames.has(obj.name)) {
+        frame0Quats.set(obj, obj.quaternion.clone());
+      }
+    });
+    this.sculptStraightNteHairRestPose(scene);
+
+    // Bind ALL ~300 NTE clip-animated bones (with straight NTE hair & draped tail rest poses preserved for interactive mode!)
     this.nteBones.length = 0;
     const bipRootBone = findBoneByPrefix(scene, 'Bip001');
     const tailBoneSet = new Set<THREE.Object3D>();
@@ -1051,7 +1060,7 @@ export class MintModel3D extends HumanoidModel3D {
         bone: obj,
         restQuat: obj.quaternion.clone(),
         restPos: obj.position.clone(),
-        nteQuat: obj.quaternion.clone(),
+        nteQuat: (frame0Quats.get(obj) ?? obj.quaternion).clone(),
         ntePos: obj.position.clone(),
         hasPosTrack: this.ntePosTrackNodeNames.has(obj.name),
         isRootBip: obj === bipRootBone,
@@ -1205,20 +1214,22 @@ export class MintModel3D extends HumanoidModel3D {
       const side = n.includes('_l_') ? 1 : n.includes('_r_') ? -1 : 0;
 
       if (/^Bn_[lr]_hairB[A-Z]_/i.test(n)) {
-        // Long flowing back hair locks: hangs straight down naturally under gravity (no sideways idle tilt!)
+        // Long straight NTE back hair locks: sleek vertical hang with gravity-fall physics & calm damped settle
+        const isCrownOrFork = depth <= 1 || obj.children.length > 1;
         this.springSolver.addBone(
           obj,
           'hairBack',
           {
-            hz: Math.max(1.15, 1.75 - Math.min(depth, 5) * 0.10),
-            damping: 0.72,
-            gravity: 3.6,
-            maxAngleRad: 0.55 + Math.min(depth, 4) * 0.10,
-            windScale: 0.52,
-            hitRadius: 0.032,
+            hz: isCrownOrFork ? 3.2 : Math.max(2.35, 2.95 - Math.min(depth, 5) * 0.12),
+            damping: 0.84,
+            gravity: isCrownOrFork ? 0.18 : 0.62,
+            maxAngleRad: isCrownOrFork ? 0.18 : 0.26 + Math.min(depth, 4) * 0.04,
+            windScale: isCrownOrFork ? 0.05 : 0.14,
+            hitRadius: 0.034,
             collide: true,
-            inertiaScale: 0.72,
-            worldDownBias: clamp(0.74 + Math.min(depth, 4) * 0.05, 0.74, 0.94),
+            inertiaScale: isCrownOrFork ? 0.42 : 0.58,
+            gravityFall: isCrownOrFork ? 0.28 : clamp(0.62 + Math.min(depth, 5) * 0.06, 0.62, 0.88),
+            phaseOverride: side >= 0 ? 0.0 : 1.15,
           },
           depth,
           side,
@@ -1230,20 +1241,28 @@ export class MintModel3D extends HumanoidModel3D {
         /^Bn_m_hair(?:Ball)?_0\d\d_/i.test(n) ||
         /^Bone01[345]_/i.test(n)
       ) {
-        // Front bangs, cheek locks, side braid & crown hairball: falls softly downward with gravity
+        // Front bangs, cheek locks, collar braid & crown tuft: preserves exact sculpted brow/cheek arch when upright,
+        // falls gently with gravity on head tilt without ever collapsing into forehead, eyes, or collarbones
+        const isScalpRoot = depth === 0;
+        const isShoulderLock = /^Bn_[lr]_hair[CD]_/i.test(n) && !/^Bn_r_hairD_00[13]_/i.test(n);
         this.springSolver.addBone(
           obj,
           'hairFront',
           {
-            hz: Math.max(2.0, 2.85 - Math.min(depth, 4) * 0.20),
-            damping: 0.64,
-            gravity: 1.45,
-            maxAngleRad: 0.22 + Math.min(depth, 4) * 0.05,
-            windScale: 0.42,
-            hitRadius: 0.018,
-            collide: true,
-            inertiaScale: 0.74,
-            worldDownBias: clamp(0.34 + Math.min(depth, 4) * 0.06, 0.34, 0.56),
+            hz: isScalpRoot ? 4.4 : Math.max(3.1, 3.9 - Math.min(depth, 4) * 0.18),
+            damping: 0.82,
+            gravity: isScalpRoot ? 0.05 : 0.34,
+            maxAngleRad: isScalpRoot ? 0.08 : 0.14 + Math.min(depth, 4) * 0.035,
+            windScale: isScalpRoot ? 0.03 : 0.10,
+            hitRadius: isShoulderLock ? 0.024 : 0.018,
+            collide: !isScalpRoot,
+            inertiaScale: isScalpRoot ? 0.25 : 0.52,
+            gravityFall: isScalpRoot
+              ? 0.08
+              : isShoulderLock
+                ? clamp(0.45 + Math.min(depth, 3) * 0.10, 0.45, 0.72)
+                : 0.28,
+            phaseOverride: side > 0 ? 0.4 : side < 0 ? 1.55 : 0.95,
           },
           depth,
           side,
@@ -1251,20 +1270,20 @@ export class MintModel3D extends HumanoidModel3D {
           0.09,
         );
       } else if (/^Bn_[lr]_piaodai_0\d\d_/i.test(n)) {
-        // Long flowing shoulder/back ribbons (piaodai): silky, airy cloth with compact collision radius
+        // Long flowing shoulder/back ribbons (piaodai): silky, airy cloth layered cleanly beneath outer hair
         this.springSolver.addBone(
           obj,
           'ribbon',
           {
-            hz: Math.max(1.55, 2.35 - Math.min(depth, 5) * 0.14),
-            damping: 0.34,
-            gravity: 1.45,
-            maxAngleRad: 0.32 + Math.min(depth, 5) * 0.08,
-            windScale: 1.15,
-            flutterScale: 1.45,
-            hitRadius: 0.014,
+            hz: Math.max(1.65, 2.40 - Math.min(depth, 5) * 0.14),
+            damping: 0.42,
+            gravity: 1.35,
+            maxAngleRad: 0.28 + Math.min(depth, 5) * 0.07,
+            windScale: 0.95,
+            flutterScale: 1.15,
+            hitRadius: 0.016,
             collide: true,
-            inertiaScale: 0.94,
+            inertiaScale: 0.90,
             worldDownBias: clamp(0.24 + Math.min(depth, 5) * 0.07, 0.24, 0.56),
           },
           depth,
@@ -1284,7 +1303,7 @@ export class MintModel3D extends HumanoidModel3D {
             maxAngleRad: 0.20 + Math.min(depth, 3) * 0.07,
             windScale: 0.85,
             flutterScale: 1.15,
-            hitRadius: 0.010,
+            hitRadius: 0.012,
             collide: true,
             inertiaScale: 0.92,
             worldDownBias: clamp(0.12 + Math.min(depth, 3) * 0.05, 0.12, 0.28),
@@ -1306,7 +1325,7 @@ export class MintModel3D extends HumanoidModel3D {
             maxAngleRad: 0.22 + depth * 0.09,
             windScale: 0.72,
             flutterScale: 1.05,
-            hitRadius: 0.010,
+            hitRadius: 0.014,
             collide: true,
             inertiaScale: 0.95,
             worldDownBias: 0.12 + depth * 0.06,
@@ -1328,7 +1347,7 @@ export class MintModel3D extends HumanoidModel3D {
             maxAngleRad: 0.30,
             windScale: 0.55,
             flutterScale: 0.75,
-            hitRadius: 0.010,
+            hitRadius: 0.012,
             collide: true,
             inertiaScale: 0.96,
             worldDownBias: 0.22,
@@ -1353,7 +1372,7 @@ export class MintModel3D extends HumanoidModel3D {
             maxAngleRad: 0.18 + Math.min(depth, 3) * 0.06,
             windScale: 0.65,
             flutterScale: 1.0,
-            hitRadius: 0.010,
+            hitRadius: 0.012,
             collide: true,
             inertiaScale: 0.92,
             worldDownBias: 0.10 + Math.min(depth, 3) * 0.04,
@@ -1385,7 +1404,7 @@ export class MintModel3D extends HumanoidModel3D {
             maxAngleRad: 0.28 + Math.min(depth, 3) * 0.09,
             windScale: 0.95,
             flutterScale: 1.35,
-            hitRadius: 0.014,
+            hitRadius: 0.018,
             collide: true,
             inertiaScale: 0.95,
             worldDownBias: clamp(0.16 + Math.min(depth, 3) * 0.07, 0.16, 0.38),
@@ -1433,9 +1452,16 @@ export class MintModel3D extends HumanoidModel3D {
     const CLOTH_NON_TIE_UPPER_GROUPS = ['ribbon', 'sleeve', 'chest'];
 
     const headRaw = findBoneByPrefix(scene, 'Bip001-Head');
+    const neckRaw = findBoneByPrefix(scene, 'Bip001-Neck');
     if (headRaw) {
       const hw = headRaw.getWorldPosition(TMP_V1);
-      this.springSolver.addSphereCollider(headRaw, new THREE.Vector3(hw.x, hw.y + 0.19, hw.z + 0.01), 0.24);
+      this.springSolver.addSphereCollider(headRaw, new THREE.Vector3(hw.x, hw.y + 0.19, hw.z + 0.01), 0.235);
+      // Cheek & jaw clearance sphere so side bangs and cheek locks never slice into her face
+      this.springSolver.addSphereCollider(headRaw, new THREE.Vector3(hw.x, hw.y + 0.05, hw.z + 0.04), 0.165, ['hairFront']);
+    }
+    if (neckRaw) {
+      const nw = neckRaw.getWorldPosition(TMP_V1);
+      this.springSolver.addSphereCollider(neckRaw, new THREE.Vector3(nw.x, nw.y - 0.02, nw.z - 0.01), 0.135, HAIR_GROUPS);
     }
     const chestRaw = findBoneByPrefix(scene, 'Bip001-Spine2');
     this.chestColliderBone = chestRaw;
@@ -1443,30 +1469,39 @@ export class MintModel3D extends HumanoidModel3D {
     const pelvisRaw = findBoneByPrefix(scene, 'Bip001-Pelvis');
     if (chestRaw) {
       const cw = chestRaw.getWorldPosition(TMP_V1);
-      this.springSolver.addSphereCollider(chestRaw, new THREE.Vector3(cw.x, cw.y + 0.06, cw.z + 0.03), 0.245, HAIR_GROUPS);
+      this.springSolver.addSphereCollider(chestRaw, new THREE.Vector3(cw.x, cw.y + 0.08, cw.z + 0.02), 0.245, HAIR_GROUPS);
+      this.springSolver.addSphereCollider(chestRaw, new THREE.Vector3(cw.x, cw.y + 0.24, cw.z - 0.02), 0.235, HAIR_GROUPS);
+      // Upper-back, scapula & back-bow/ribbon mount collider so back hair drapes cleanly behind upper clothing
+      this.springSolver.addSphereCollider(chestRaw, new THREE.Vector3(cw.x - 0.02, cw.y + 0.18, cw.z - 0.11), 0.225, ['hairBack']);
       this.springSolver.addSphereCollider(chestRaw, new THREE.Vector3(cw.x, cw.y + 0.06, cw.z + 0.03), 0.195, CLOTH_GROUPS);
     }
     // Dedicated left & right bust sphere colliders so hair, chest ruffles, collar tie & ribbons glide over her bust
     for (const br of this.breastRigs) {
       if (br.depth !== 0) continue;
       const bw = br.rig.bone.getWorldPosition(TMP_V1);
-      this.springSolver.addSphereCollider(br.rig.bone, new THREE.Vector3(bw.x, bw.y, bw.z + 0.045), 0.15, HAIR_GROUPS);
+      this.springSolver.addSphereCollider(br.rig.bone, new THREE.Vector3(bw.x, bw.y, bw.z + 0.045), 0.16, HAIR_GROUPS);
       this.springSolver.addSphereCollider(br.rig.bone, new THREE.Vector3(bw.x, bw.y, bw.z + 0.038), 0.125, CLOTH_GROUPS);
     }
     if (spineMidRaw) {
       const sw = spineMidRaw.getWorldPosition(TMP_V1);
-      this.springSolver.addSphereCollider(spineMidRaw, new THREE.Vector3(sw.x, sw.y, sw.z), 0.23, HAIR_GROUPS);
+      this.springSolver.addSphereCollider(spineMidRaw, new THREE.Vector3(sw.x, sw.y, sw.z - 0.02), 0.235, HAIR_GROUPS);
       this.springSolver.addSphereCollider(spineMidRaw, new THREE.Vector3(sw.x, sw.y, sw.z), 0.165, CLOTH_GROUPS);
     }
     if (pelvisRaw) {
       const pw = pelvisRaw.getWorldPosition(TMP_V1);
-      this.springSolver.addSphereCollider(pelvisRaw, new THREE.Vector3(pw.x, pw.y - 0.06, pw.z), 0.24, HAIR_GROUPS);
+      this.springSolver.addSphereCollider(pelvisRaw, new THREE.Vector3(pw.x, pw.y - 0.05, pw.z - 0.02), 0.25, HAIR_GROUPS);
+      // Flared back-skirt (`qun`) & hip-frill clearance spheres so long hair never clips into skirt ruffles or lower back
+      this.springSolver.addSphereCollider(pelvisRaw, new THREE.Vector3(pw.x, pw.y - 0.04, pw.z - 0.13), 0.245, ['hairBack']);
+      this.springSolver.addSphereCollider(pelvisRaw, new THREE.Vector3(pw.x, pw.y - 0.18, pw.z - 0.09), 0.225, ['hairBack']);
       this.springSolver.addSphereCollider(pelvisRaw, new THREE.Vector3(pw.x, pw.y - 0.06, pw.z), 0.185, CLOTH_GROUPS);
     }
     // Continuous torso & neck capsules (hair-generous vs. compact cloth-fitted)
-    this.springSolver.addCapsuleCollider(pelvisRaw, chestRaw, 0.225, HAIR_GROUPS);
+    this.springSolver.addCapsuleCollider(pelvisRaw, chestRaw, 0.23, HAIR_GROUPS);
     this.springSolver.addCapsuleCollider(pelvisRaw, chestRaw, 0.175, CLOTH_GROUPS);
-    this.springSolver.addCapsuleCollider(chestRaw, headRaw, 0.15, HAIR_GROUPS);
+    this.springSolver.addCapsuleCollider(chestRaw, neckRaw ?? headRaw, 0.185, HAIR_GROUPS);
+    if (neckRaw) {
+      this.springSolver.addCapsuleCollider(neckRaw, headRaw, 0.135, HAIR_GROUPS);
+    }
     this.springSolver.addCapsuleCollider(chestRaw, headRaw, 0.10, CLOTH_NON_TIE_UPPER_GROUPS);
     this.springSolver.addCapsuleCollider(chestRaw, headRaw, 0.062, ['tie']);
 
@@ -1480,19 +1515,23 @@ export class MintModel3D extends HumanoidModel3D {
       if (butt) {
         const btw = butt.getWorldPosition(TMP_V1);
         this.springSolver.addSphereCollider(butt, new THREE.Vector3(btw.x, btw.y - 0.02, btw.z - 0.02), 0.125, CLOTH_LOWER_GROUPS);
-        this.springSolver.addSphereCollider(butt, new THREE.Vector3(btw.x, btw.y - 0.02, btw.z - 0.02), 0.155, HAIR_GROUPS);
+        this.springSolver.addSphereCollider(butt, new THREE.Vector3(btw.x, btw.y - 0.03, btw.z - 0.06), 0.195, HAIR_GROUPS);
       }
       this.springSolver.addCapsuleCollider(thigh, calf, 0.125, CLOTH_LOWER_GROUPS);
-      this.springSolver.addCapsuleCollider(thigh, calf, 0.155, HAIR_GROUPS);
+      this.springSolver.addCapsuleCollider(thigh, calf, 0.175, HAIR_GROUPS);
       this.springSolver.addCapsuleCollider(calf, foot, 0.090, CLOTH_LOWER_GROUPS);
     }
 
-    // Full arm & hand capsules (generous radii for hair; compact radii for sleeves & body cloth)
+    // Clavicle/shoulder-strap & full arm/hand capsules (generous radii for hair; compact radii for sleeves & body cloth)
     for (const side of ['L', 'R'] as const) {
+      const clav = findBoneByPrefix(scene, `Bip001-${side}-Clavicle`);
       const upper = findBoneByPrefix(scene, `Bip001-${side}-UpperArm`);
       const fore = findBoneByPrefix(scene, `Bip001-${side}-Forearm`);
       const hand = findBoneByPrefix(scene, `Bip001-${side}-Hand`);
       const finger = findBoneByPrefix(scene, `Bip001-${side}-Finger2`);
+      if (clav && upper) {
+        this.springSolver.addCapsuleCollider(clav, upper, 0.125, HAIR_GROUPS);
+      }
       if (upper) {
         const aw = upper.getWorldPosition(TMP_V1);
         this.springSolver.addSphereCollider(upper, new THREE.Vector3(aw.x, aw.y - 0.02, aw.z), 0.165, HAIR_GROUPS);
@@ -1529,17 +1568,17 @@ export class MintModel3D extends HumanoidModel3D {
       );
     }
 
-    // Compact layered strand-to-strand collision (heavier back hair stays calm while lighter ribbons part cleanly):
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'sleeve', weightA: 0.65, weightB: 0.35, radiusScale: 0.72 });
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairFront', groupB: 'sleeve', weightA: 0.75, weightB: 0.25, radiusScale: 0.72 });
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'ribbon', weightA: 0.15, weightB: 0.85, radiusScale: 0.70 });
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairFront', groupB: 'ribbon', weightA: 0.35, weightB: 0.65, radiusScale: 0.70 });
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairFront', groupB: 'chest', weightA: 1.0, weightB: 0.0, radiusScale: 0.75 });
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'chest', weightA: 1.0, weightB: 0.0, radiusScale: 0.72 });
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairFront', groupB: 'tie', weightA: 1.0, weightB: 0.0, radiusScale: 0.72 });
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'tie', weightA: 1.0, weightB: 0.0, radiusScale: 0.70 });
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'skirt', weightA: 1.0, weightB: 0.0, radiusScale: 0.70 });
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'waist', weightA: 1.0, weightB: 0.0, radiusScale: 0.68 });
+    // Cross-layer strand-to-strand collision so straight hair glides cleanly over sleeves, ribbons, chest, tie & skirt:
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'sleeve', weightA: 0.75, weightB: 0.25, radiusScale: 0.95, extraGap: 0.012 });
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairFront', groupB: 'sleeve', weightA: 0.85, weightB: 0.15, radiusScale: 0.95, extraGap: 0.010 });
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'ribbon', weightA: 0.35, weightB: 0.65, radiusScale: 1.0, extraGap: 0.038 });
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairFront', groupB: 'ribbon', weightA: 0.45, weightB: 0.55, radiusScale: 0.95, extraGap: 0.010 });
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairFront', groupB: 'chest', weightA: 1.0, weightB: 0.0, radiusScale: 0.95, extraGap: 0.010 });
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'chest', weightA: 1.0, weightB: 0.0, radiusScale: 0.95, extraGap: 0.010 });
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairFront', groupB: 'tie', weightA: 1.0, weightB: 0.0, radiusScale: 0.95, extraGap: 0.010 });
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'tie', weightA: 1.0, weightB: 0.0, radiusScale: 0.95, extraGap: 0.010 });
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'skirt', weightA: 1.0, weightB: 0.0, radiusScale: 0.98, extraGap: 0.015 });
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairBack', groupB: 'waist', weightA: 1.0, weightB: 0.0, radiusScale: 0.88, extraGap: 0.010 });
 
     // Layer 1 (Flowing ribbons & hanging charms) glide cleanly over Layer 0 (Skirt, sleeves, chest) — compact one-way!
     this.springSolver.addStrandCollisionRule({ groupA: 'ribbon', groupB: 'skirt', weightA: 1.0, weightB: 0.0, radiusScale: 0.68 });
@@ -1551,7 +1590,7 @@ export class MintModel3D extends HumanoidModel3D {
     this.springSolver.addStrandCollisionRule({ groupA: 'sleeve', groupB: 'chest', weightA: 1.0, weightB: 0.0, radiusScale: 0.68 });
 
     // Front hair locks stay cleanly in front of back hair locks (one-way, zero back-hair self-buzz)
-    this.springSolver.addStrandCollisionRule({ groupA: 'hairFront', groupB: 'hairBack', weightA: 1.0, weightB: 0.0, radiusScale: 0.72 });
+    this.springSolver.addStrandCollisionRule({ groupA: 'hairFront', groupB: 'hairBack', weightA: 1.0, weightB: 0.0, radiusScale: 0.85 });
 
     // Live desk/keyboard/mouse box collider (updated every frame from s.desk bounds)
     this.deskBoxCollider = this.springSolver.addBoxCollider({
@@ -1562,6 +1601,104 @@ export class MintModel3D extends HumanoidModel3D {
       minZ: 0.42,
       maxZ: 1.95,
     });
+  }
+
+  /**
+   * Reconstructs Mint's straight, symmetric NTE back-hair silhouette from the SkinnedMesh `boneInverses`
+   * bind matrices (eliminating frame-0's mid-dance lateral flare and forward-curled tip hooks) and drapes
+   * each lock straight vertically behind her upper back, flowing ribbons (`piaodai`), and skirt (`qun`).
+   */
+  private sculptStraightNteHairRestPose(scene: THREE.Group): void {
+    const trueBindWorld = new Map<THREE.Object3D, THREE.Matrix4>();
+    scene.traverse((obj) => {
+      const sm = obj as THREE.SkinnedMesh;
+      if (!sm.isSkinnedMesh || !sm.skeleton) return;
+      const bones = sm.skeleton.bones;
+      const invs = sm.skeleton.boneInverses;
+      for (let i = 0; i < bones.length; i++) {
+        const b = bones[i];
+        const inv = invs[i];
+        if (!b || !inv || trueBindWorld.has(b)) continue;
+        const e = inv.elements;
+        const isIdentity =
+          Math.abs(e[12]) < 1e-7 &&
+          Math.abs(e[13]) < 1e-7 &&
+          Math.abs(e[14]) < 1e-7 &&
+          Math.abs(e[0] - 1) < 1e-6 &&
+          Math.abs(e[5] - 1) < 1e-6 &&
+          Math.abs(e[10] - 1) < 1e-6;
+        if (!isIdentity) {
+          trueBindWorld.set(b, inv.clone().invert());
+        }
+      }
+    });
+    if (trueBindWorld.size === 0) return;
+
+    const tmpM = new THREE.Matrix4();
+    const tmpP = new THREE.Vector3();
+    const tmpQ = new THREE.Quaternion();
+    const tmpS = new THREE.Vector3();
+
+    // 1. Restore all back-hair bones to their true symmetric NTE bind local rotations
+    scene.traverse((b) => {
+      if (!/^Bn_[lr]_hairB[A-Z]_/i.test(b.name) || /_end(?:_|$)/i.test(b.name)) return;
+      const mB = trueBindWorld.get(b);
+      const mP = b.parent ? trueBindWorld.get(b.parent) : undefined;
+      if (mB && mP) {
+        tmpM.copy(mP).invert().multiply(mB);
+        tmpM.decompose(tmpP, tmpQ, tmpS);
+        b.quaternion.copy(tmpQ);
+      }
+    });
+    this.root.updateMatrixWorld(true);
+
+    // 2. Level the left & right back-hair crown anchors to upright NTE world bind orientation
+    //    so frame-0's slight contrapposto head roll doesn't skew her back hair sideways
+    for (const rootPrefix of ['Bn_l_hairBH_001', 'Bn_r_hairBB_001']) {
+      const rb = findBoneByPrefix(scene, rootPrefix);
+      const mB = rb ? trueBindWorld.get(rb) : undefined;
+      if (rb && mB && rb.parent) {
+        mB.decompose(tmpP, tmpQ, tmpS);
+        const parentWQ = rb.parent.getWorldQuaternion(TMP_Q1);
+        rb.quaternion.copy(parentWQ.invert().multiply(tmpQ));
+      }
+    }
+    this.root.updateMatrixWorld(true);
+
+    // 3. Relax the A-pose bind flare into Mint's sleek, straight vertical NTE hang behind her back/ribbons/skirt
+    const backLinearChains = [
+      ['Bn_l_hairBC_002', 'Bn_l_hairBC_003', 'Bn_l_hairBC_004', 'Bn_l_hairBC_005', 'Bn_l_hairBC_006', 'Bn_l_hairBC_006_end'],
+      ['Bn_l_hairBG_002', 'Bn_l_hairBG_003', 'Bn_l_hairBG_004', 'Bn_l_hairBG_005', 'Bn_l_hairBG_005_end'],
+      ['Bn_l_hairBA_002', 'Bn_l_hairBA_003', 'Bn_l_hairBA_004', 'Bn_l_hairBA_005', 'Bn_l_hairBA_006', 'Bn_l_hairBA_006_end'],
+      ['Bn_l_hairBB_002', 'Bn_l_hairBB_003', 'Bn_l_hairBB_004', 'Bn_l_hairBB_005', 'Bn_l_hairBB_005_end'],
+      ['Bn_r_hairBG_002', 'Bn_r_hairBG_003', 'Bn_r_hairBG_004', 'Bn_r_hairBG_005', 'Bn_r_hairBG_006', 'Bn_r_hairBG_006_end'],
+      ['Bn_r_hairBD_002', 'Bn_r_hairBD_003', 'Bn_r_hairBD_004', 'Bn_r_hairBD_005', 'Bn_r_hairBD_005_end'],
+      ['Bn_r_hairBA_002', 'Bn_r_hairBA_003', 'Bn_r_hairBA_004', 'Bn_r_hairBA_005', 'Bn_r_hairBA_006', 'Bn_r_hairBA_006_end'],
+    ];
+
+    for (const chainNames of backLinearChains) {
+      const bones = chainNames
+        .map((p) => findBoneByPrefix(scene, p))
+        .filter((b): b is THREE.Object3D => b !== null);
+      for (let i = 0; i < bones.length - 1; i++) {
+        this.root.updateMatrixWorld(true);
+        const p0 = bones[i].getWorldPosition(TMP_V1);
+        const p1 = bones[i + 1].getWorldPosition(TMP_V2);
+        const cur = TMP_V3.subVectors(p1, p0);
+        if (cur.lengthSq() < 1e-8) continue;
+        cur.normalize();
+        const u = i / Math.max(1, bones.length - 2);
+        const xScale = mix(0.36, 0.14, u);
+        const zScale = mix(0.44, 0.05, u);
+        const target = TMP_V4.set(
+          cur.x * xScale,
+          -Math.max(0.86, Math.abs(cur.y)),
+          Math.min(cur.z * zScale, -0.018 * (1 - u)),
+        ).normalize();
+        swingBoneWorld(bones[i], cur, target);
+      }
+    }
+    this.root.updateMatrixWorld(true);
   }
 
   private makeBindSnapshot(bone: THREE.Object3D | null): BindBoneSnapshot | null {
@@ -2218,9 +2355,21 @@ export class MintModel3D extends HumanoidModel3D {
 
   protected override onImpulse(kind: CustomModelImpulse, dir: 1 | -1): void {
     super.onImpulse(kind, dir);
+    // Keep hair impulses subtle, weighted & NTE-authentic (never blast scalp roots or throw back hair forward into torso)
+    const nteImpulseFilter = (g: string, d: number): number =>
+      g === 'hairBack'
+        ? d <= 1
+          ? 0.08
+          : clamp(0.16 + d * 0.05, 0.16, 0.36)
+        : g === 'hairFront'
+          ? d === 0
+            ? 0
+            : 0.16
+          : 1.0;
+
     switch (kind) {
       case 'pickup':
-        this.springSolver.addImpulse(0, -1.6, -0.35);
+        this.springSolver.addImpulse(0, -1.5, -0.28, nteImpulseFilter);
         this.sBreastYL.v += 4.6;
         this.sBreastYR.v += 4.2;
         this.sBreastXL.v += 1.6;
@@ -2230,7 +2379,12 @@ export class MintModel3D extends HumanoidModel3D {
         this.sTailWag.v += 2.4;
         break;
       case 'land':
-        this.springSolver.addImpulse(0, 1.9, 0.45);
+        this.springSolver.addImpulse(0, 1.7, 0.35, (g, d) =>
+          g === 'hairBack' || g === 'hairFront' ? 0 : nteImpulseFilter(g, d),
+        );
+        this.springSolver.addImpulse(0, 0.55, -0.14, (g, d) =>
+          g === 'hairBack' ? (d <= 1 ? 0.15 : 0.45) : g === 'hairFront' ? (d === 0 ? 0 : 0.22) : 0,
+        );
         this.sBreastYL.v -= 5.6;
         this.sBreastYR.v -= 5.2;
         this.sBreastXL.v += 2.0;
@@ -2243,7 +2397,7 @@ export class MintModel3D extends HumanoidModel3D {
       case 'angry':
         this.lastTypingAt = -100;
         this.lastAnyKeyAt = -100;
-        this.springSolver.addImpulse(dir * 1.8, 0.9, -0.35);
+        this.springSolver.addImpulse(dir * 1.6, 0.8, -0.28, nteImpulseFilter);
         this.sBreastYL.v += 3.8;
         this.sBreastYR.v += 3.5;
         this.sBreastXL.v += dir * 3.8;
@@ -2254,7 +2408,14 @@ export class MintModel3D extends HumanoidModel3D {
         break;
       case 'boop':
       case 'tailPoke':
-        this.springSolver.addImpulse(dir * 0.7, 1.25, -0.5);
+        this.springSolver.addImpulse(
+          dir * 0.65,
+          1.1,
+          -0.38,
+          kind === 'tailPoke'
+            ? (g) => (g === 'hairBack' || g === 'hairFront' ? 0 : 0.85)
+            : nteImpulseFilter,
+        );
         this.sBreastYL.v += 4.2;
         this.sBreastYR.v += 3.8;
         this.sBreastXL.v += 2.2;
@@ -2264,7 +2425,12 @@ export class MintModel3D extends HumanoidModel3D {
         this.sTailWag.v += 4.8;
         break;
       case 'happy':
-        this.springSolver.addImpulse(0, 1.05, 0.25);
+        this.springSolver.addImpulse(0, 1.0, 0.22, (g, d) =>
+          g === 'hairBack' || g === 'hairFront' ? 0 : nteImpulseFilter(g, d),
+        );
+        this.springSolver.addImpulse(0, 0.38, -0.10, (g, d) =>
+          g === 'hairBack' ? (d <= 1 ? 0.12 : 0.35) : g === 'hairFront' ? (d === 0 ? 0 : 0.18) : 0,
+        );
         this.sBreastYL.v += 3.4;
         this.sBreastYR.v += 3.1;
         this.sBreastXL.v += 1.4;
@@ -2275,7 +2441,7 @@ export class MintModel3D extends HumanoidModel3D {
         break;
       case 'peekEnter':
       case 'peekExit':
-        this.springSolver.addImpulse(dir * 1.4, kind === 'peekEnter' ? -0.9 : 1.1, 0);
+        this.springSolver.addImpulse(dir * 1.25, kind === 'peekEnter' ? -0.8 : 0.95, -0.10, nteImpulseFilter);
         this.sBreastYL.v += 3.0;
         this.sBreastYR.v += 2.8;
         this.sTailLift.v += kind === 'peekEnter' ? 2.4 : -2.4;
@@ -3281,6 +3447,7 @@ export class MintModel3D extends HumanoidModel3D {
         clamp(-dragVelX * 0.18 + scruffSwing * 0.25, -1.5, 1.5) * dt * 12,
         clamp(-dragVelY * 0.14, -1.2, 1.2) * dt * 12,
         0,
+        (g, d) => (g === 'hairBack' ? (d <= 1 ? 0.18 : 0.48) : g === 'hairFront' ? (d === 0 ? 0 : 0.25) : 1.0),
       );
     }
 
