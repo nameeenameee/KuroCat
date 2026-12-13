@@ -542,6 +542,8 @@ export class FurShaderSystem {
       uPlushGhost: { value: 0.55 },
       uPlushBelly: { value: 0.65 },
       uPlushShellThickness: { value: 0.044 },
+      // 1.0 in Piano Mode -> 100% solid opaque arms with zero alpha fade / X-ray over piano keys
+      uArmOpaque: { value: 0 },
     };
   }
 
@@ -576,6 +578,7 @@ export class FurShaderSystem {
       #include <skinning_pars_vertex>
       attribute vec3 rest;
       attribute float along;
+      uniform float uArmOpaque;
       #ifdef QUADRUPED
         attribute vec4 quadPart;
         varying vec4 vQuadPart;
@@ -666,7 +669,9 @@ export class FurShaderSystem {
         vNormal = normalize(normalMatrix * localNrm);
         vec4 mv = modelViewMatrix * vec4(localPos, 1.0);
         #ifdef ARM
-          ${ARM_ROOT_PUSH_GLSL}
+          if (uArmOpaque < 0.5) {
+            ${ARM_ROOT_PUSH_GLSL}
+          }
         #endif
         vViewDir = normalize(-mv.xyz);
         gl_Position = projectionMatrix * mv;
@@ -677,6 +682,7 @@ export class FurShaderSystem {
       uniform vec3 uFur, uLight, uDark, uPatchA, uPatchB, uPoint, uInner, uPawColor, uEarOuter, uEarTip, uArmColor, uTailBase, uTailTip;
       uniform float uStripes, uMuzzle, uBib, uCalico, uTuxedo, uPoints, uInnerAmt, uShade, uIsDarkFur, uEarOuterAmt, uEarTipAmt, uEarInnerStyle, uArmColorAmt, uTailBaseAmt, uTailTipAmt, uTailStripes, uTailGradient;
       uniform float uPlushAmt, uPlushSilver, uPlushGhost, uPlushBelly;
+      uniform float uArmOpaque;
       uniform int uSpotCount;
       uniform vec4 uSpotPos[${MAX_CUSTOM_SPOTS}];
       uniform vec4 uSpotCol[${MAX_CUSTOM_SPOTS}];
@@ -1084,7 +1090,7 @@ export class FurShaderSystem {
           keyLit = mix(keyLit, 0.56, 0.48);
         #endif
         #ifdef ARM
-          float armRootAlpha = smoothstep(0.02, 0.24, vAlong);
+          float armRootAlpha = mix(smoothstep(0.02, 0.24, vAlong), 1.0, uArmOpaque);
           if (armRootAlpha < 0.01) discard;
           float armRootBlend = 1.0 - smoothstep(0.04, 0.38, vAlong);
           keyLit = mix(keyLit, max(keyLit, 0.50), armRootBlend * 0.65);
@@ -1481,12 +1487,14 @@ export class FurShaderSystem {
           Math.max(0.06, sp.ry / 30),
         );
       }
+      const rawSpotCol = sp.color || '#3c3634';
+      const parsedSpot = parseRgbOrHexColor(rawSpotCol, '');
       try {
-        tmpCol.set(sp.color || '#3c3634');
+        tmpCol.set(parsedSpot.hex || rawSpotCol);
       } catch {
         tmpCol.set('#3c3634');
       }
-      colArr[i].set(tmpCol.r, tmpCol.g, tmpCol.b, sp.opacity ?? 0.85);
+      colArr[i].set(tmpCol.r, tmpCol.g, tmpCol.b, sp.opacity ?? parsedSpot.opacity ?? 0.85);
       metaArr[i].set(partCode, -(sp.rotation || 0), 0, 0);
     }
   }

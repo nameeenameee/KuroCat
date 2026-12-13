@@ -123,7 +123,7 @@ interface SmearFrame {
 export type CatHitZone = 'nose' | 'chin' | 'tail' | 'head' | 'body' | null;
 export type PeekEdge = 'none' | 'left' | 'right';
 
-type PawMode = 'idle' | 'curled' | 'poke' | 'mouse' | 'gamepad' | 'privacy' | 'groom' | 'stretch' | 'knead' | 'scruff' | 'peek' | 'treat' | 'think';
+type PawMode = 'idle' | 'curled' | 'poke' | 'mouse' | 'gamepad' | 'privacy' | 'groom' | 'stretch' | 'knead' | 'scruff' | 'peek' | 'treat' | 'think' | 'lamp_pull' | 'wave' | 'cheer';
 
 interface PawState {
   side: 'left' | 'right';
@@ -259,7 +259,7 @@ interface CatFxParticle {
 }
 
 interface IdleFidget {
-  kind: 'tilt' | 'ear' | 'slowBlink' | 'look' | 'tail' | 'doze' | 'yawn' | 'stretch' | 'groom' | 'knead';
+  kind: 'tilt' | 'ear' | 'slowBlink' | 'look' | 'tail' | 'doze' | 'yawn' | 'stretch' | 'groom' | 'knead' | 'wave' | 'cheer';
   t0: number;
   dur: number;
   side: -1 | 1;
@@ -289,12 +289,12 @@ const AMBIENT_FRAME_MS = 44;      // ~22.7 FPS (matches 33-45ms global cursor/mo
 const MAC_AMBIENT_FRAME_MS = 58;  // ~17.2 FPS (leaner macOS WebKit submission when cursor is away, #161)
 const IDLE_FRAME_MS = 66;         // ~15.2 FPS (calm awake breathing & gentle tail sway)
 const MAC_IDLE_FRAME_MS = 100;    // 10.0 FPS (leaner macOS calm awake breathing, #161)
-const DEEP_SLEEP_FRAME_MS = 100;  // ~10.0 FPS (first 30s of deep sleep loaf & slow floating Zzz)
-const DEEP_SLEEP_ECO_FRAME_MS = 250; // ~4.0 FPS (30s-5min uninterrupted deep sleep)
-const DEEP_SLEEP_HIBERNATE_FRAME_MS = 500; // ~2.0 FPS (5-10min idle; reduces WebKit GPU compositing 5x, #161)
-const DEEP_SLEEP_ECO_AFTER_MS = 30_000;
-const DEEP_SLEEP_HIBERNATE_AFTER_MS = 300_000;
-const DEEP_SLEEP_ZERO_FPS_AFTER_MS = 600_000; // >=10min uninterrupted deep sleep -> 0 FPS static sleep freeze (#161)
+const DEEP_SLEEP_FRAME_MS = 100;  // ~10.0 FPS (first 20s of deep sleep loaf & slow floating Zzz)
+const DEEP_SLEEP_ECO_FRAME_MS = 250; // ~4.0 FPS (20s-75s uninterrupted deep sleep)
+const DEEP_SLEEP_HIBERNATE_FRAME_MS = 500; // ~2.0 FPS (75s-2min idle; reduces GPU compositing 5x, #161)
+const DEEP_SLEEP_ECO_AFTER_MS = 20_000;
+const DEEP_SLEEP_HIBERNATE_AFTER_MS = 75_000;
+const DEEP_SLEEP_ZERO_FPS_AFTER_MS = 120_000; // >=2min uninterrupted deep sleep -> 0 FPS static sleep freeze before OS display-off timers (#161, #282)
 const MAC_DEEP_SLEEP_HIBERNATE_AFTER_MS = 75_000; // >=75s on macOS -> 2 FPS ramp-down (#161)
 const MAC_DEEP_SLEEP_ZERO_FPS_AFTER_MS = 120_000; // >=2min uninterrupted deep sleep on macOS -> 0 FPS freeze (#161)
 const KEYBOARD_HIT_HALF_WIDTH_RATIO = 0.54;
@@ -353,6 +353,7 @@ export class KuroCatEngine {
   public catBreed: CatBreed = 'black';
   public customSkin: ResolvedSkin | null = null;
   private crownVisible = false;
+  private crownVariant: 'gold' | 'diamond' = 'gold';
   private santaHatVisible = false;
   private santaHatPhase = 0;
   private whiteKeyboard = false;
@@ -445,7 +446,15 @@ export class KuroCatEngine {
   private peripheralMouseBadgeUrl = '';
   private foundationRgbPhase = 0;
   private foundationKnobAngle = 0;
+  private purrAllowed = true;
   private readonly nameTag2d = new CatNameTag2D();
+
+  public setPurrAllowed(allowed: boolean): void {
+    this.purrAllowed = allowed;
+    if (!allowed) {
+      catAudio.setPurrIntensity(0);
+    }
+  }
 
   private isAnimeSprite2DBreed(): boolean {
     return this.catBreed === 'dafeiyu' || Boolean(this.animeChibi?.isActive());
@@ -1564,6 +1573,91 @@ export class KuroCatEngine {
     return this.nameTag2d.hitTestLogical(pt.x, pt.y);
   }
 
+  private isNightLampSuppressed2D(): boolean {
+    return (
+      this.privacyMode ||
+      this.peekAmount > 0.14 ||
+      Boolean(this.fishing2dHook) ||
+      this.treatActive ||
+      this.gamepadActive ||
+      this.tabletActive ||
+      this.isAnimeSprite2DBreed()
+    );
+  }
+
+  public hitTestNightLampAtClientPoint(clientX: number, clientY: number): boolean {
+    if (
+      this.isNightLampSuppressed2D() ||
+      !this.nightLampDesired ||
+      !this.nightLampLitTarget ||
+      this.nightLampPresence < 0.35
+    ) {
+      return false;
+    }
+    const pt = this.clientToLogical(clientX, clientY);
+    if (!pt) return false;
+    const baseX = Math.max(40, this.mouseBaseX - 2);
+    const baseY = this.mouseBaseY + 52;
+    return pt.x >= baseX - 30 && pt.x <= baseX + 32 && pt.y >= baseY - 108 && pt.y <= baseY + 8;
+  }
+
+  public setNightLampHovered(hovered: boolean): void {
+    const next = Boolean(hovered) && this.nightLampDesired && this.nightLampLitTarget;
+    if (next && !this.nightLampHovered) {
+      this.lampChainSwingVel += 0.65;
+      this.wakeAction();
+    }
+    this.nightLampHovered = next;
+  }
+
+  public getNightLampTopClientPoint(): { x: number; y: number } | null {
+    if (
+      this.isNightLampSuppressed2D() ||
+      !this.nightLampDesired ||
+      !this.nightLampLitTarget ||
+      this.nightLampPresence < 0.35
+    ) {
+      return null;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) return null;
+    const { offsetX, offsetY, uniformScale } = this.getViewportTransform();
+    const dpr = Math.max(1, this.canvas.width / rect.width);
+    const baseX = Math.max(40, this.mouseBaseX - 2);
+    const baseY = this.mouseBaseY + 52;
+    const topX = baseX;
+    const topY = baseY - 105;
+    return {
+      x: rect.left + (offsetX + topX * uniformScale) / dpr,
+      y: rect.top + (offsetY + topY * uniformScale) / dpr,
+    };
+  }
+
+  public getNightLampScreenBounds(): { left: number; top: number; right: number; bottom: number } | null {
+    if (
+      this.isNightLampSuppressed2D() ||
+      !this.nightLampDesired ||
+      !this.nightLampLitTarget ||
+      this.nightLampPresence < 0.35
+    ) {
+      return null;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) return null;
+    const { offsetX, offsetY, uniformScale } = this.getViewportTransform();
+    const dpr = Math.max(1, this.canvas.width / rect.width);
+    const baseX = Math.max(40, this.mouseBaseX - 2);
+    const baseY = this.mouseBaseY + 52;
+    const toClientX = (lx: number) => rect.left + (offsetX + lx * uniformScale) / dpr;
+    const toClientY = (ly: number) => rect.top + (offsetY + ly * uniformScale) / dpr;
+    return {
+      left: toClientX(baseX - 30),
+      top: toClientY(baseY - 106),
+      right: toClientX(baseX + 32),
+      bottom: toClientY(baseY + 8),
+    };
+  }
+
   public callCatByName(): void {
     if (this.privacyMode) return;
     const now = performance.now();
@@ -2420,6 +2514,11 @@ export class KuroCatEngine {
   private groomSparkleSpawned = false;
   private kneadAmount = 0;
   private kneadPhase = 0;
+  private waveAmount = 0;
+  private wavePhase = 0;
+  private cheerAmount = 0;
+  private cheerPhase = 0;
+  private celebrateFxSpawned = false;
   private hadHeartyPet = false;
   private petEndedAt = -10000;
   private yawnDoneThisIdle = false;
@@ -2453,7 +2552,30 @@ export class KuroCatEngine {
   private boopSneezeFired = false;
   private boopShake = 0;
   private chinScratchEnergy = 0;
+  private companionPurrUntil = -10000;
+  public onNightLampReady?: () => void;
   private chinAmount = 0;
+  private habitChinAnticipate = false;
+  private habitTailGuard = false;
+  private chinHoverSince = -10000;
+  private tailGuardAmount = 0;
+  // Classic vintage pull-chain night lamp (2D parity with NightLamp3D)
+  private nightLampDesired = false;
+  private nightLampPresence = 0;
+  private nightLampLitTarget = false;
+  private nightLampLitAmount = 0;
+  private nightLampHovered = false;
+  private nightLampPhase = 0;
+  private lampPullMode: 'none' | 'on' | 'off' = 'none';
+  private lampPullElapsed = 0;
+  private lampPullClicked = false;
+  private lampPullDrop = 0;
+  private lampLookWeight = 0;
+  private lampPawWeight = 0;
+  private lampChainSwing = 0;
+  private lampChainSwingVel = 0;
+  private lampShadeNod = 0;
+  private lampShadeNodVel = 0;
   private nextHeartAt = 0;
   private tailRecoil = 0;
   private tailGlanceUntil = -10000;
@@ -2842,13 +2964,90 @@ export class KuroCatEngine {
     }
   }
 
-  public setCrownVisible(visible: boolean): void {
+  public setCompanionHabits(habits: { chinAnticipate: boolean; tailGuard: boolean }): void {
+    this.habitChinAnticipate = Boolean(habits.chinAnticipate);
+    this.habitTailGuard = Boolean(habits.tailGuard);
+    if (!this.habitChinAnticipate) this.chinHoverSince = -10000;
+    this.wakeAmbient();
+  }
+
+  public setNightLampActive(active: boolean, animate = true): void {
+    const next = Boolean(active);
+    if (next === this.nightLampDesired && this.lampPullMode === 'none') return;
+    this.nightLampDesired = next;
+    const canAnimate =
+      animate &&
+      !this.privacyMode &&
+      this.peekAmount < 0.14 &&
+      !this.treatActive &&
+      !this.fishing2dHook &&
+      this.scruffAmount < 0.12 &&
+      !this.gamepadActive &&
+      !this.tabletActive &&
+      !this.isAnimeSprite2DBreed();
+
+    if (next) {
+      if (canAnimate) {
+        if (this.asleep) {
+          this.asleep = false;
+          this.lastInputAt = performance.now();
+        }
+        this.idleAct = null;
+        this.lampPullMode = 'on';
+        this.lampPullElapsed = 0;
+        this.lampPullClicked = false;
+        this.lampPullDrop = 0;
+        this.nightLampLitTarget = false;
+      } else {
+        this.lampPullMode = 'none';
+        this.lampPullElapsed = 0;
+        this.lampPullClicked = true;
+        this.lampPullDrop = 0;
+        this.nightLampLitTarget = true;
+      }
+    } else if (canAnimate && this.nightLampPresence * this.nightLampLitAmount > 0.2) {
+      if (this.asleep) {
+        this.asleep = false;
+        this.lastInputAt = performance.now();
+      }
+      this.idleAct = null;
+      this.lampPullMode = 'off';
+      this.lampPullElapsed = 0;
+      this.lampPullClicked = false;
+      this.nightLampLitTarget = true;
+    } else {
+      this.lampPullMode = 'none';
+      this.lampPullElapsed = 0;
+      this.lampPullClicked = false;
+      this.lampPullDrop = 0;
+      this.nightLampLitTarget = false;
+    }
+    this.wakeAction();
+  }
+
+  private getNightLampHandle2D(): Vec2 {
+    const baseX = Math.max(40, this.mouseBaseX - 2);
+    const baseY = this.mouseBaseY + 52;
+    const scale = 0.72;
+    const anchorX = baseX + 18 * scale;
+    const anchorY = baseY - 86 * scale;
+    const chainLen = (34 + this.lampPullDrop * 20) * scale;
+    const swing = this.lampChainSwing + this.lampPullDrop * 0.14;
+    return {
+      x: anchorX + Math.sin(swing) * chainLen,
+      y: anchorY + Math.cos(swing) * chainLen + 4 * scale,
+    };
+  }
+
+  public setCrownVisible(visible: boolean, variant: 'gold' | 'diamond' = 'gold'): void {
     const next = Boolean(visible);
+    const nextVariant: 'gold' | 'diamond' = variant === 'diamond' ? 'diamond' : 'gold';
     if (next && this.santaHatVisible) {
       this.santaHatVisible = false;
     }
-    if (next !== this.crownVisible) {
+    if (next !== this.crownVisible || (next && nextVariant !== this.crownVariant)) {
       this.crownVisible = next;
+      if (next) this.crownVariant = nextVariant;
       this.wakeAction();
     }
   }
@@ -2959,6 +3158,12 @@ export class KuroCatEngine {
       (this.isAnimeSprite2DBreed()
         ? mouseAge >= 820 && mouseAge <= 980
         : mouseAge >= 2120 && mouseAge <= 2280);
+    const lampSuppressed2D = this.isNightLampSuppressed2D();
+    const lampPresentWanted2D =
+      !lampSuppressed2D &&
+      (this.nightLampDesired || (this.lampPullMode === 'off' && this.lampPullElapsed < 0.84));
+    const lampPTarget2D = lampPresentWanted2D ? 1 : 0;
+    const lampLTarget2D = lampPresentWanted2D && this.nightLampLitTarget ? 1 : 0;
     const hasActiveAction =
       now - this.lastActionAt < ACTION_RENDER_AFTER_MS ||
       pawAnimating ||
@@ -3006,6 +3211,13 @@ export class KuroCatEngine {
       Math.abs(this.headsetSpring.x - (this.headphonesOn ? 1 : 0)) > 0.01 ||
       this.thinkAmt > 0.02 ||
       this.agentThinking ||
+      this.waveAmount > 0.02 ||
+      this.cheerAmount > 0.02 ||
+      this.lampPullMode !== 'none' ||
+      Math.abs(this.nightLampPresence - lampPTarget2D) > 0.01 ||
+      Math.abs(this.nightLampLitAmount - lampLTarget2D) > 0.01 ||
+      Math.abs(this.lampChainSwing) > 0.008 ||
+      now < this.companionPurrUntil ||
       this.fxParticles.some((fx) => fx.kind !== 'z');
     if (hasActiveAction) return 'action';
 
@@ -3471,12 +3683,14 @@ export class KuroCatEngine {
 
   /** AI Companion trigger: playful single tail pat on Enter/Space. */
   public triggerTailPatDemo(): void {
+    if (this.privacyMode || this.isAnimeSprite2DBreed()) return;
     const vk = 0x0d;
     this.onKeyDown(vk, false);
     window.setTimeout(() => this.onKeyUp(vk), 170);
   }
 
   private startIdleVignette(kind: IdleFidget['kind'], dur: number, side: -1 | 1 = Math.random() < 0.5 ? -1 : 1): void {
+    if (this.privacyMode || this.isAnimeSprite2DBreed()) return;
     const now = performance.now();
     this.wakeCat(now, 'gentle');
     this.wakeAt = -10000;
@@ -3516,6 +3730,46 @@ export class KuroCatEngine {
   /** Interactive demo trigger: rhythmic alternating paw kneading ("键盘踩奶")! */
   public triggerKneadDemo(): void {
     this.startIdleVignette('knead', 4000);
+  }
+
+  /** Friendly raised-paw wave ("举爪挥挥手") for reunions & greetings! */
+  public triggerWaveDemo(): void {
+    this.wavePhase = 0;
+    this.celebrateFxSpawned = false;
+    this.startIdleVignette('wave', 2350, 1);
+  }
+
+  /** Joyful two-paw raised cheer ("双爪举高高欢呼") for records & big anniversaries! */
+  public triggerCheerDemo(): void {
+    this.cheerPhase = 0;
+    this.celebrateFxSpawned = false;
+    this.startIdleVignette('cheer', 2400, 1);
+  }
+
+  /** Affectionate feline slow-blink ("猫咪慢眨眼飞吻") with a gentle heart! */
+  public triggerSlowBlinkDemo(): void {
+    if (this.privacyMode || this.isAnimeSprite2DBreed()) return;
+    this.startIdleVignette('slowBlink', 1700, 1);
+    const now = performance.now();
+    const headPt = this.spinePoint(0.24, 0);
+    this.fxParticles.push({
+      kind: 'heart',
+      x: headPt.x + 30,
+      y: headPt.y - 18,
+      vx: 6,
+      vy: -22,
+      size: 11,
+      createdAt: now,
+      lifetime: 1050,
+    });
+  }
+
+  /** Soft companion purr arbitrated inside the 2D RAF loop so it is never silenced on the next frame. */
+  public triggerSoftPurr(durMs = 1800): void {
+    if (!this.purrAllowed || this.privacyMode || this.isAnimeSprite2DBreed()) return;
+    const now = performance.now();
+    this.companionPurrUntil = Math.max(this.companionPurrUntil, now + Math.max(400, durMs));
+    this.wakeAction(now);
   }
 
   /** Interactive demo trigger: lifted by the scruff with dangling swinging paws + bouncy landing! */
@@ -4645,14 +4899,33 @@ export class KuroCatEngine {
         ? Math.sin((boopElapsed - 0.42) * 44) * 0.20 * (1 - (boopElapsed - 0.42) / 0.42)
         : 0;
 
-    // Chin scratch energy + warm floating hearts
+    // Chin scratch energy + learned chin-anticipation hover + warm floating hearts
     this.chinScratchEnergy = Math.max(
       0,
       this.chinScratchEnergy - dt * (this.cursorOverCat ? 0.20 : 0.95),
     );
     const chinActive = isCatMode && !this.privacyMode && !this.isCross && !scruffWanted && this.chinScratchEnergy > 0.22;
-    this.chinAmount += ((chinActive ? 1 : 0) - this.chinAmount) * (1 - Math.exp(-10 * dt));
-    if (this.chinAmount < 0.004 && !chinActive) this.chinAmount = 0;
+    const hoveringChinZone =
+      this.habitChinAnticipate &&
+      isCatMode &&
+      !this.privacyMode &&
+      !this.isCross &&
+      !scruffWanted &&
+      !this.treatActive &&
+      this.cursorOverCat &&
+      this.cursorRelY >= 0.44 &&
+      this.cursorRelY <= 0.62 &&
+      this.cursorRelX >= 0.36 &&
+      this.cursorRelX <= 0.64;
+    if (hoveringChinZone) {
+      if (this.chinHoverSince < 0) this.chinHoverSince = now;
+    } else {
+      this.chinHoverSince = -10000;
+    }
+    const chinAnticipateNow = hoveringChinZone && now - this.chinHoverSince >= 320;
+    const chinTarget = chinActive ? 1 : chinAnticipateNow ? 0.56 : 0;
+    this.chinAmount += (chinTarget - this.chinAmount) * (1 - Math.exp(-(chinActive ? 10 : 6.5) * dt));
+    if (this.chinAmount < 0.004 && chinTarget === 0) this.chinAmount = 0;
     if (chinActive && this.chinAmount > 0.42 && now >= this.nextHeartAt) {
       this.nextHeartAt = now + 440 + Math.random() * 240;
       const headPt = this.spinePoint(0.24, 0);
@@ -4669,9 +4942,30 @@ export class KuroCatEngine {
       });
     }
 
-    // Tail poke recoil + suspicious side glance + synced "老吴~" angry yowl mouth envelope
-    this.tailRecoil = Math.max(0, Math.min(1.2, this.tailRecoilSpring.step(0, dt)));
-    const tailGlanceNow = isCatMode && !this.privacyMode && !this.isCross && !scruffWanted && now < this.tailGlanceUntil;
+    // Tail poke recoil + learned protective tail-guard hover + suspicious side glance + synced "老吴~" angry yowl mouth envelope
+    const hoveringTailZone =
+      this.habitTailGuard &&
+      isCatMode &&
+      !this.privacyMode &&
+      !this.isCross &&
+      !scruffWanted &&
+      !this.treatActive &&
+      this.peekAmount < 0.35 &&
+      this.cursorRelX >= 0.66 &&
+      this.cursorRelX <= 0.99 &&
+      this.cursorRelY >= 0.36 &&
+      this.cursorRelY <= 0.88 &&
+      now - this.lastCursorEyeAt < 2200;
+    this.tailGuardAmount += ((hoveringTailZone ? 1 : 0) - this.tailGuardAmount) * (1 - Math.exp(-8.5 * dt));
+    if (this.tailGuardAmount < 0.004 && !hoveringTailZone) this.tailGuardAmount = 0;
+    const rawTailRecoil = Math.max(0, Math.min(1.2, this.tailRecoilSpring.step(0, dt)));
+    this.tailRecoil = Math.max(rawTailRecoil, this.tailGuardAmount * 0.58);
+    const tailGlanceNow =
+      isCatMode &&
+      !this.privacyMode &&
+      !this.isCross &&
+      !scruffWanted &&
+      (now < this.tailGlanceUntil || this.tailGuardAmount > 0.35);
     this.tailGlanceAmount += ((tailGlanceNow ? 1 : 0) - this.tailGlanceAmount) * (1 - Math.exp(-12 * dt));
     if (this.tailGlanceAmount < 0.004 && !tailGlanceNow) this.tailGlanceAmount = 0;
     const tailYowlSample =
@@ -4728,6 +5022,95 @@ export class KuroCatEngine {
     this.breathPhase = (this.breathPhase + dt * breathFreq) % (Math.PI * 2);
     const tailDriftFreq = 0.9 + this.typingEnergy * 1.4 + (this.treatActive ? 2.1 : 0);
     this.tailDriftPhase = (this.tailDriftPhase + dt * tailDriftFreq) % (Math.PI * 2);
+
+    // Vintage 2D pull-chain bedside night lamp + paw-pull choreography
+    const lampSuppressed2D = this.isNightLampSuppressed2D();
+    this.lampLookWeight = 0;
+    this.lampPawWeight = 0;
+    let lampPullDown2D = 0;
+    const smoothstep2D = (a: number, b: number, x: number) => {
+      const u = Math.max(0, Math.min(1, (x - a) / (b - a)));
+      return u * u * (3 - 2 * u);
+    };
+    if (lampSuppressed2D) {
+      if (this.lampPullMode !== 'none') {
+        this.lampPullMode = 'none';
+        this.lampPullElapsed = 0;
+        this.lampPullDrop = 0;
+        this.nightLampLitTarget = this.nightLampDesired;
+      }
+    } else if (this.lampPullMode === 'on') {
+      this.lampPullElapsed += dt;
+      const e = this.lampPullElapsed;
+      this.lampLookWeight = smoothstep2D(0.0, 0.18, e) * (1 - smoothstep2D(1.12, 1.38, e));
+      this.lampPawWeight = smoothstep2D(0.16, 0.44, e) * (1 - smoothstep2D(0.84, 1.08, e));
+      if (e >= 0.50 && e < 0.78) {
+        lampPullDown2D = smoothstep2D(0.50, 0.75, e);
+      } else if (e >= 0.78 && e < 0.94) {
+        lampPullDown2D = 1 - smoothstep2D(0.78, 0.94, e);
+      }
+      if (!this.lampPullClicked && e >= 0.75) {
+        this.lampPullClicked = true;
+        this.nightLampLitTarget = true;
+        this.lampChainSwingVel += 2.6;
+        this.lampShadeNodVel -= 0.48;
+        catAudio.playLampPullClick(true);
+        this.onNightLampReady?.();
+      }
+      if (e >= 1.38) {
+        this.lampPullMode = 'none';
+        this.lampPullElapsed = 0;
+        lampPullDown2D = 0;
+      }
+    } else if (this.lampPullMode === 'off') {
+      if (this.isDragging || this.scruffAmount > 0.15) {
+        this.lampPullMode = 'none';
+        this.lampPullElapsed = 0;
+        this.lampPullDrop = 0;
+        this.nightLampLitTarget = false;
+      } else {
+        this.lampPullElapsed += dt;
+        const e = this.lampPullElapsed;
+        this.lampLookWeight = smoothstep2D(0.0, 0.14, e) * (1 - smoothstep2D(0.76, 1.04, e));
+        this.lampPawWeight = smoothstep2D(0.06, 0.34, e) * (1 - smoothstep2D(0.62, 0.84, e));
+        if (e >= 0.32 && e < 0.58) {
+          lampPullDown2D = smoothstep2D(0.32, 0.56, e);
+        } else if (e >= 0.58 && e < 0.72) {
+          lampPullDown2D = 1 - smoothstep2D(0.58, 0.72, e);
+        }
+        if (!this.lampPullClicked && e >= 0.56) {
+          this.lampPullClicked = true;
+          this.nightLampLitTarget = false;
+          this.lampChainSwingVel -= 2.4;
+          this.lampShadeNodVel += 0.42;
+          catAudio.playLampPullClick(false);
+        }
+        if (e >= 1.18) {
+          this.lampPullMode = 'none';
+          this.lampPullElapsed = 0;
+          lampPullDown2D = 0;
+        }
+      }
+    }
+    this.lampPullDrop = lampPullDown2D;
+    const lampPresentWanted =
+      !lampSuppressed2D &&
+      (this.nightLampDesired || (this.lampPullMode === 'off' && this.lampPullElapsed < 0.84));
+    const pTarget2D = lampPresentWanted ? 1 : 0;
+    const lTarget2D = lampPresentWanted && this.nightLampLitTarget ? 1 : 0;
+    this.nightLampPresence += (pTarget2D - this.nightLampPresence) * (1 - Math.exp(-(pTarget2D ? 9.5 : 8.5) * dt));
+    if (this.nightLampPresence < 0.004 && pTarget2D === 0) this.nightLampPresence = 0;
+    this.nightLampLitAmount += (lTarget2D - this.nightLampLitAmount) * (1 - Math.exp(-(lTarget2D ? 14.0 : 10.5) * dt));
+    if (this.nightLampLitAmount < 0.004 && lTarget2D === 0) this.nightLampLitAmount = 0;
+    const cSpring = -32.0 * this.lampChainSwing - 4.4 * this.lampChainSwingVel;
+    this.lampChainSwingVel += cSpring * dt;
+    this.lampChainSwing = Math.max(-0.35, Math.min(0.35, this.lampChainSwing + this.lampChainSwingVel * dt));
+    const sSpring = -42.0 * this.lampShadeNod - 6.2 * this.lampShadeNodVel;
+    this.lampShadeNodVel += sSpring * dt;
+    this.lampShadeNod = Math.max(-0.10, Math.min(0.10, this.lampShadeNod + this.lampShadeNodVel * dt));
+    if (this.nightLampPresence > 0.005) {
+      this.nightLampPhase = (this.nightLampPhase + dt * 1.32) % (Math.PI * 2);
+    }
 
     // Fast pointer speed over last 220ms triggers Curious (laser-pointer big round eyes!)
     // Never false-trigger Curious while grumpy (isCross), scruffed, booped or actively typing!
@@ -4898,6 +5281,8 @@ export class KuroCatEngine {
           stretch: 2700,
           groom: 3400,
           knead: 3800,
+          wave: 2350,
+          cheer: 2400,
         };
         this.dozeJoltFired = false;
         this.groomSparkleSpawned = false;
@@ -5001,9 +5386,63 @@ export class KuroCatEngine {
       }
     } else if (act && act.kind === 'knead') {
       targetKnead = smoothstep(0.0, 0.14, actU) * (1 - smoothstep(0.84, 1.0, actU));
-      this.kneadPhase += dt * 4.4;
+      this.kneadPhase = (this.kneadPhase + dt * 4.4) % (Math.PI * 2);
+    } else if (act && act.kind === 'wave') {
+      this.wavePhase = (this.wavePhase + dt * 9.2) % (Math.PI * 2);
+      if (actU >= 0.24 && !this.celebrateFxSpawned) {
+        this.celebrateFxSpawned = true;
+        const headPt = this.spinePoint(0.24, 0);
+        for (const k of [0, 1]) {
+          this.fxParticles.push({
+            kind: 'sparkle',
+            x: headPt.x + 42 + k * 14,
+            y: headPt.y - 12 - k * 12,
+            vx: 8 + k * 5,
+            vy: -20 - k * 6,
+            size: 10 - k * 2,
+            createdAt: now,
+            lifetime: 800,
+          });
+        }
+      }
+    } else if (act && act.kind === 'cheer') {
+      this.cheerPhase = (this.cheerPhase + dt * 8.4) % (Math.PI * 2);
+      if (actU >= 0.18 && !this.celebrateFxSpawned) {
+        this.celebrateFxSpawned = true;
+        const headPt = this.spinePoint(0.24, 0);
+        for (const s of [-1, 1] as const) {
+          this.fxParticles.push({
+            kind: 'sparkle',
+            x: headPt.x + s * 38,
+            y: headPt.y - 26,
+            vx: s * 12,
+            vy: -26,
+            size: 11,
+            createdAt: now,
+            lifetime: 900,
+          });
+        }
+        this.fxParticles.push({
+          kind: 'heart',
+          x: headPt.x,
+          y: headPt.y - 34,
+          vx: 0,
+          vy: -24,
+          size: 12,
+          createdAt: now,
+          lifetime: 1050,
+        });
+      }
     }
 
+    const targetWave2D =
+      act && act.kind === 'wave'
+        ? smoothstep(0.0, 0.16, actU) * (1 - smoothstep(0.82, 1.0, actU))
+        : 0;
+    const targetCheer2D =
+      act && act.kind === 'cheer'
+        ? smoothstep(0.0, 0.14, actU) * (1 - smoothstep(0.82, 1.0, actU))
+        : 0;
     const vigLerp = 1 - Math.exp(-12 * dt);
     this.dozeLidClose += (targetDozeLid - this.dozeLidClose) * vigLerp;
     this.dozeNod += (targetDozeNod - this.dozeNod) * (1 - Math.exp(-9 * dt));
@@ -5014,6 +5453,8 @@ export class KuroCatEngine {
     this.groomEarPressLeft += (targetEarPressL - this.groomEarPressLeft) * (1 - Math.exp(-16 * dt));
     this.groomEarPressRight += (targetEarPressR - this.groomEarPressRight) * (1 - Math.exp(-16 * dt));
     this.kneadAmount += (targetKnead - this.kneadAmount) * (1 - Math.exp(-9 * dt));
+    this.waveAmount += (targetWave2D - this.waveAmount) * vigLerp;
+    this.cheerAmount += (targetCheer2D - this.cheerAmount) * vigLerp;
 
     // 2) Staggered 240Hz spring posture (body & hunch follow a beat behind head & eyes!)
     const peekCalm = 1 - peekClamped;
@@ -5157,8 +5598,15 @@ export class KuroCatEngine {
 
     this.petEnergy = Math.max(0, this.petEnergy - dt * (this.cursorOverCat ? 0.22 : 1.15));
     this.lastDt = dt;
+    const lampCozySquint2D =
+      this.lampPullMode === 'on' && this.lampPullElapsed >= 0.78 && this.lampPullElapsed <= 1.28;
     const wantSquint =
-      (this.petEnergy > 0.3 || this.chinAmount > 0.25 || this.kneadAmount > 0.3) &&
+      (this.petEnergy > 0.3 ||
+        this.chinAmount > 0.25 ||
+        this.kneadAmount > 0.3 ||
+        this.waveAmount > 0.25 ||
+        this.cheerAmount > 0.25 ||
+        lampCozySquint2D) &&
       !this.isCross &&
       !scruffWanted &&
       !boopActive &&
@@ -5168,7 +5616,13 @@ export class KuroCatEngine {
     this.squintAmount += (wantSquint - this.squintAmount) * (1 - Math.exp(-12 * dt));
     const wantPrivacy = this.privacyMode ? 1 : 0;
     this.privacyClose += (wantPrivacy - this.privacyClose) * (1 - Math.exp(-14 * dt));
-    if (!this.isAnimeSprite2DBreed() && !this.privacyMode && !scruffWanted && !dizzyActive) {
+    if (
+      this.purrAllowed &&
+      !this.isAnimeSprite2DBreed() &&
+      !this.privacyMode &&
+      !scruffWanted &&
+      !dizzyActive
+    ) {
       if (this.treatPhase === 'licking') {
         catAudio.setPurrIntensity(0.76, 'normal');
       } else if (this.chinAmount > 0.25) {
@@ -5177,6 +5631,8 @@ export class KuroCatEngine {
         catAudio.setPurrIntensity(this.squintAmount, 'normal');
       } else if (this.kneadAmount > 0.25) {
         catAudio.setPurrIntensity(this.kneadAmount * 0.72, 'knead');
+      } else if (now < this.companionPurrUntil) {
+        catAudio.setPurrIntensity(0.42, 'chin');
       } else {
         catAudio.setPurrIntensity(0);
       }
@@ -5520,14 +5976,16 @@ export class KuroCatEngine {
       ? 0
       : this.treatActive && this.treatPhase !== 'idle'
         ? treatFace
-        : gx * (5.2 + curiousClamped * 3.8) * (1 - this.crossAmount * 0.75) * (1 - this.tailGlanceAmount * 0.7) * (1 - this.thinkAmt * 0.75) +
-          huffFace +
-          lookFace +
-          tailGlanceFace +
-          thinkFace +
-          this.spineLean * 8.0 +
-          this.typingSway * 8.5 +
-          pureTypingGlance * 1.5;
+        : this.lampLookWeight > 0.05
+          ? -9.2 * this.lampLookWeight
+          : gx * (5.2 + curiousClamped * 3.8) * (1 - this.crossAmount * 0.75) * (1 - this.tailGlanceAmount * 0.7) * (1 - this.thinkAmt * 0.75) +
+            huffFace +
+            lookFace +
+            tailGlanceFace +
+            thinkFace +
+            this.spineLean * 8.0 +
+            this.typingSway * 8.5 +
+            pureTypingGlance * 1.5;
     this.faceTurnX = this.faceTurnSpring.step(targetFaceTurn, dt);
 
     for (const anim of this.keyAnims.values()) {
@@ -5758,6 +6216,21 @@ export class KuroCatEngine {
         x: this.catCenterX + sideSign * (24 + reach * 34),
         y: this.catBaseY + reach * (kbTopY - this.catBaseY + 12),
       };
+    } else if (paw.side === 'right' && this.waveAmount > 0.08 && !heldKey && paw.mode !== 'mouse') {
+      paw.mode = 'wave';
+      const headPt = this.spinePoint(0.24, 0);
+      paw.target = {
+        x: headPt.x + 48 + Math.sin(this.wavePhase) * 14,
+        y: headPt.y + 4 + Math.cos(this.wavePhase) * 6,
+      };
+    } else if (this.cheerAmount > 0.08 && !heldKey && paw.mode !== 'mouse') {
+      paw.mode = 'cheer';
+      const headPt = this.spinePoint(0.24, 0);
+      const hop = Math.abs(Math.sin(this.cheerPhase + (paw.side === 'left' ? 0 : 0.45)));
+      paw.target = {
+        x: headPt.x + sideSign * 52 + Math.sin(this.cheerPhase) * 6,
+        y: headPt.y + 8 - hop * 15,
+      };
     } else if (this.kneadAmount > 0.10 && !heldKey && paw.mode !== 'mouse') {
       paw.mode = 'knead';
       const phase = this.kneadPhase + (paw.side === 'left' ? 0 : Math.PI);
@@ -5772,6 +6245,19 @@ export class KuroCatEngine {
         paw.impactSquash = Math.max(paw.impactSquash, press * 0.55);
       }
     } else if (
+      paw.side === 'left' &&
+      this.lampPawWeight > 0.05 &&
+      !heldKey &&
+      !this.isAnimeSprite2DBreed()
+    ) {
+      paw.mode = 'lamp_pull';
+      const handle = this.getNightLampHandle2D();
+      const approachOff = (1 - this.lampPawWeight) * 16;
+      paw.target = {
+        x: handle.x + 4 + approachOff,
+        y: handle.y - 2 + (1 - this.lampPawWeight) * 8,
+      };
+    } else if (
       paw.mode === 'privacy' ||
       paw.mode === 'scruff' ||
       paw.mode === 'peek' ||
@@ -5780,7 +6266,10 @@ export class KuroCatEngine {
       paw.mode === 'stretch' ||
       paw.mode === 'knead' ||
       paw.mode === 'treat' ||
-      paw.mode === 'think'
+      paw.mode === 'think' ||
+      paw.mode === 'lamp_pull' ||
+      paw.mode === 'wave' ||
+      paw.mode === 'cheer'
     ) {
       paw.mode = heldKey ? 'poke' : 'idle';
     }
@@ -5821,7 +6310,10 @@ export class KuroCatEngine {
       paw.mode !== 'stretch' &&
       paw.mode !== 'knead' &&
       paw.mode !== 'treat' &&
-      paw.mode !== 'think'
+      paw.mode !== 'think' &&
+      paw.mode !== 'lamp_pull' &&
+      paw.mode !== 'wave' &&
+      paw.mode !== 'cheer'
     ) {
       if (heldKey) {
         // Keep paw pressed down onto the held keycap until keyUp (Fixes #3)
@@ -6015,7 +6507,7 @@ export class KuroCatEngine {
       anime.renderBody(ctx, now, layout, peekP);
       if (this.crownVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
         const anchor = anime.getDesktopCrownAnchor(now, layout);
-        drawGoldenCrown2D(ctx, anchor.x, anchor.y - 8, anchor.tilt, this.elapsed * 2.2, 0.92);
+        drawGoldenCrown2D(ctx, anchor.x, anchor.y - 8, anchor.tilt, this.elapsed * 2.2, 0.92, this.crownVariant);
       } else if (this.santaHatVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
         const anchor = anime.getDesktopCrownAnchor(now, layout);
         drawSantaHat2D(ctx, anchor.x, anchor.y - 14, anchor.tilt, this.santaHatPhase, 0.94);
@@ -6181,7 +6673,7 @@ export class KuroCatEngine {
       this.plazaSprite2d.renderBody(ctx, spriteState);
       if (this.crownVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
         const anchor = this.plazaSprite2d.getCrownAnchor();
-        drawGoldenCrown2D(ctx, anchor.x, anchor.y - 6, anchor.tilt, this.elapsed * 2.2, 0.9);
+        drawGoldenCrown2D(ctx, anchor.x, anchor.y - 6, anchor.tilt, this.elapsed * 2.2, 0.9, this.crownVariant);
       } else if (this.santaHatVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
         const anchor = this.plazaSprite2d.getCrownAnchor();
         drawSantaHat2D(ctx, anchor.x, anchor.y - 12, anchor.tilt, this.santaHatPhase, 0.92);
@@ -6319,6 +6811,11 @@ export class KuroCatEngine {
       ctx.restore();
     }
 
+    // Layer 2.5: Vintage pleated-silk pull-chain bedside night lamp beside the cat (2D parity)
+    if (this.nightLampPresence > 0.008 && peekP < 0.25 && !fishing2dScene) {
+      this.drawNightLamp2D(ctx, peekP);
+    }
+
     // Layer 3: Exact measured spine-deformable cat silhouette (ears, cheeks, neck, pear belly, grounded hind feet, eyes & tiny whiskers)
     this.drawCatBody(ctx, breath, purrShift);
 
@@ -6380,7 +6877,7 @@ export class KuroCatEngine {
         const hcy = headCenter.y;
         const cx = hcx - crownRelY * Math.sin(this.headTilt);
         const cy = hcy + crownRelY * Math.cos(this.headTilt);
-        drawGoldenCrown2D(ctx, cx, cy - 10, this.headTilt, this.elapsed * 2.2, 0.95);
+        drawGoldenCrown2D(ctx, cx, cy - 10, this.headTilt, this.elapsed * 2.2, 0.95, this.crownVariant);
       } else if (this.santaHatVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
         const headCenter = this.spinePoint(0.24, breath);
         const crownRelY = this.spinePoint(0.11, breath).y - headCenter.y;
@@ -7481,6 +7978,208 @@ export class KuroCatEngine {
     for (let i = steps; i >= 0; i--) ctx.lineTo(botPts[i].x, botPts[i].y);
     ctx.closePath();
     ctx.fill();
+    ctx.restore();
+  }
+
+  private drawNightLamp2D(ctx: CanvasRenderingContext2D, peekP: number): void {
+    const pres = this.nightLampPresence * Math.max(0, 1 - peekP * 4.5);
+    if (pres <= 0.005) return;
+    const breathe = 0.96 + 0.04 * Math.sin(this.nightLampPhase);
+    const glow = Math.min(1.05, pres * this.nightLampLitAmount * breathe);
+
+    const baseX = Math.max(40, this.mouseBaseX - 2);
+    const baseY = this.mouseBaseY + 52;
+    const popScale = (0.86 + 0.14 * pres) * 0.72;
+    const popRise = (1 - pres) * 5;
+
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, pres * 1.15);
+    ctx.translate(baseX, baseY + popRise);
+    ctx.scale(popScale, popScale);
+
+    // 1) Warm radial ambient halo & soft desk light pool (when lit)
+    if (glow > 0.01) {
+      const poolGrad = ctx.createRadialGradient(26, 2, 4, 26, 2, 112);
+      poolGrad.addColorStop(0, `rgba(255, 204, 118, ${(0.28 * glow).toFixed(3)})`);
+      poolGrad.addColorStop(0.45, `rgba(255, 174, 78, ${(0.12 * glow).toFixed(3)})`);
+      poolGrad.addColorStop(1, 'rgba(255, 150, 56, 0)');
+      ctx.save();
+      ctx.scale(1.18, 0.42);
+      ctx.fillStyle = poolGrad;
+      ctx.beginPath();
+      ctx.arc(22, 4, 108, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      const haloGrad = ctx.createRadialGradient(0, -108, 6, 0, -108, 92);
+      haloGrad.addColorStop(0, `rgba(255, 232, 176, ${(0.42 * glow).toFixed(3)})`);
+      haloGrad.addColorStop(0.48, `rgba(255, 188, 94, ${(0.18 * glow).toFixed(3)})`);
+      haloGrad.addColorStop(1, 'rgba(255, 150, 52, 0)');
+      ctx.fillStyle = haloGrad;
+      ctx.beginPath();
+      ctx.arc(0, -108, 92, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 2) Subtle contact shadow under pedestal base
+    const shGrad = ctx.createRadialGradient(0, 2, 2, 0, 2, 30);
+    shGrad.addColorStop(0, 'rgba(10, 8, 6, 0.42)');
+    shGrad.addColorStop(1, 'rgba(10, 8, 6, 0)');
+    ctx.save();
+    ctx.scale(1.0, 0.36);
+    ctx.fillStyle = shGrad;
+    ctx.beginPath();
+    ctx.arc(0, 4, 30, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 3) Stepped dark walnut pedestal base + antique-brass trim ring
+    const baseGrad = ctx.createLinearGradient(-22, 0, 22, 0);
+    baseGrad.addColorStop(0, '#2b1d15');
+    baseGrad.addColorStop(0.38, '#553a28');
+    baseGrad.addColorStop(1, '#221610');
+    ctx.fillStyle = baseGrad;
+    ctx.beginPath();
+    ctx.moveTo(-24, 0);
+    ctx.quadraticCurveTo(-24, -6, -18, -8);
+    ctx.lineTo(-14, -15);
+    ctx.lineTo(14, -15);
+    ctx.lineTo(18, -8);
+    ctx.quadraticCurveTo(24, -6, 24, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    // Brass collar band on stepped base
+    ctx.strokeStyle = glow > 0.1 ? '#ecc26c' : '#b8904a';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(-17, -8.5);
+    ctx.lineTo(17, -8.5);
+    ctx.stroke();
+
+    // 4) Classic turned antique-brass baluster column
+    const brassGrad = ctx.createLinearGradient(-9, 0, 9, 0);
+    brassGrad.addColorStop(0, '#6e4e20');
+    brassGrad.addColorStop(0.35, glow > 0.1 ? '#f4cf7a' : '#d2a858');
+    brassGrad.addColorStop(0.75, '#9d7434');
+    brassGrad.addColorStop(1, '#583e18');
+    ctx.fillStyle = brassGrad;
+    ctx.beginPath();
+    ctx.moveTo(-7, -15);
+    ctx.bezierCurveTo(-4, -24, -10, -34, -9, -46);
+    ctx.bezierCurveTo(-8, -56, -4, -60, -3.5, -86);
+    ctx.lineTo(3.5, -86);
+    ctx.bezierCurveTo(4, -60, 8, -56, 9, -46);
+    ctx.bezierCurveTo(10, -34, 4, -24, 7, -15);
+    ctx.closePath();
+    ctx.fill();
+
+    // Decorative waist bead ring
+    ctx.fillStyle = glow > 0.1 ? '#f6d482' : '#c99f50';
+    ctx.beginPath();
+    ctx.ellipse(0, -58, 6.2, 2.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 5) Vintage beaded brass pull-chain + turned acorn finial (cat-facing right side!)
+    const chainLen = 34 + this.lampPullDrop * 20;
+    const swing = this.lampChainSwing + this.lampPullDrop * 0.14;
+    ctx.save();
+    ctx.translate(20, -86);
+    ctx.rotate(-swing);
+    ctx.strokeStyle = glow > 0.1 ? '#f2cc74' : '#be964c';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, chainLen);
+    ctx.stroke();
+    ctx.fillStyle = glow > 0.1 ? '#fae096' : '#cfa65a';
+    for (let i = 1; i <= 5; i++) {
+      ctx.beginPath();
+      ctx.arc(0, (chainLen * i) / 6, 1.55, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Turned brass acorn pull finial
+    ctx.beginPath();
+    ctx.ellipse(0, chainLen + 5, 3.6, 5.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 6) Classic Pleated Silk Empire Lampshade + top brass spire finial
+    ctx.save();
+    ctx.translate(0, -86);
+    ctx.rotate(this.lampShadeNod + this.lampPullDrop * 0.045);
+
+    // Subtle downward light cone when lit
+    if (glow > 0.01) {
+      const coneGrad = ctx.createLinearGradient(0, 0, 0, 82);
+      coneGrad.addColorStop(0, `rgba(255, 214, 130, ${(0.24 * glow).toFixed(3)})`);
+      coneGrad.addColorStop(0.65, `rgba(255, 186, 88, ${(0.08 * glow).toFixed(3)})`);
+      coneGrad.addColorStop(1, 'rgba(255, 170, 68, 0)');
+      ctx.fillStyle = coneGrad;
+      ctx.beginPath();
+      ctx.moveTo(-32, 0);
+      ctx.lineTo(32, 0);
+      ctx.lineTo(58, 82);
+      ctx.lineTo(-58, 82);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Pleated empire lampshade body
+    const shadeGrad = ctx.createLinearGradient(0, -48, 0, 2);
+    if (glow > 0.05) {
+      shadeGrad.addColorStop(0, `rgb(${Math.round(188 + 50 * glow)}, ${Math.round(150 + 38 * glow)}, ${Math.round(115 - 20 * glow)})`);
+      shadeGrad.addColorStop(0.55, `rgb(${Math.round(210 + 45 * glow)}, ${Math.round(185 + 52 * glow)}, ${Math.round(148 + 18 * glow)})`);
+      shadeGrad.addColorStop(1, `rgb(${Math.round(205 + 50 * glow)}, ${Math.round(182 + 46 * glow)}, ${Math.round(140 + 20 * glow)})`);
+    } else {
+      shadeGrad.addColorStop(0, '#afa391');
+      shadeGrad.addColorStop(0.55, '#ccc1ae');
+      shadeGrad.addColorStop(1, '#beb29e');
+    }
+    ctx.fillStyle = shadeGrad;
+    ctx.beginPath();
+    ctx.moveTo(-17, -46);
+    ctx.lineTo(17, -46);
+    ctx.quadraticCurveTo(28, -22, 34, 0);
+    ctx.quadraticCurveTo(0, 4, -34, 0);
+    ctx.quadraticCurveTo(-28, -22, -17, -46);
+    ctx.closePath();
+    ctx.fill();
+
+    // Vertical silk pleat lines
+    ctx.strokeStyle = glow > 0.1 ? 'rgba(182, 108, 34, 0.24)' : 'rgba(92, 80, 66, 0.22)';
+    ctx.lineWidth = 1.1;
+    for (let i = -3; i <= 3; i++) {
+      const f = i / 4;
+      ctx.beginPath();
+      ctx.moveTo(f * 16, -45);
+      ctx.lineTo(f * 32, 1);
+      ctx.stroke();
+    }
+
+    // Antique brass top & bottom filigree rims + turned crown spire finial
+    ctx.strokeStyle = glow > 0.1 ? '#f3cb74' : '#b88f46';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(-34, 0);
+    ctx.quadraticCurveTo(0, 4, 34, 0);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(-17, -46);
+    ctx.lineTo(17, -46);
+    ctx.stroke();
+
+    ctx.fillStyle = glow > 0.1 ? '#f4ce78' : '#c0964a';
+    ctx.beginPath();
+    ctx.moveTo(-4, -46);
+    ctx.lineTo(4, -46);
+    ctx.lineTo(2.4, -54);
+    ctx.lineTo(0, -60);
+    ctx.lineTo(-2.4, -54);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
     ctx.restore();
   }
 

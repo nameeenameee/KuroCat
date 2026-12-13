@@ -273,7 +273,7 @@ function flattenJson(obj, prefix = '') {
   return out;
 }
 
-test('9-locale parity: all locales/*.json have complete non-empty knitting, wardrobe/plaza, and naiwa keys', () => {
+test('10-locale parity: all locales/*.json have complete non-empty knitting, wardrobe/plaza, and naiwa keys', () => {
   const expectedLocales = [
     'zh-CN',
     'zh-TW',
@@ -284,6 +284,7 @@ test('9-locale parity: all locales/*.json have complete non-empty knitting, ward
     'pt-BR',
     'ru-RU',
     'de-DE',
+    'ar-EG',
   ];
   const localesDir = path.join(repoRoot, 'locales');
   const flatByLocale = {};
@@ -318,7 +319,7 @@ test('9-locale parity: all locales/*.json have complete non-empty knitting, ward
     'fishing.toast_naiwa_auto_crown',
   ];
 
-  const nonCjkLocales = new Set(['en-US', 'ko-KR', 'es-ES', 'pt-BR', 'ru-RU', 'de-DE']);
+  const nonCjkLocales = new Set(['en-US', 'ko-KR', 'es-ES', 'pt-BR', 'ru-RU', 'de-DE', 'ar-EG']);
 
   for (const loc of expectedLocales) {
     const catalog = flatByLocale[loc];

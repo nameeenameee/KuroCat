@@ -11,6 +11,8 @@ pub mod bubble_headroom;
 pub mod cats;
 #[path = "../../src-tauri/src/companion_hooks.rs"]
 mod companion_hooks;
+#[path = "../../src-tauri/src/companion_memory.rs"]
+pub mod companion_memory;
 #[path = "../../src-tauri/src/config.rs"]
 pub mod config;
 #[path = "../../src-tauri/src/game_detect.rs"]
@@ -36,6 +38,10 @@ mod mac_modifier_mapping;
 pub mod mcp;
 #[path = "../../src-tauri/src/obs.rs"]
 pub mod obs;
+#[path = "../../src-tauri/src/piano_history.rs"]
+pub mod piano_history;
+#[path = "../../src-tauri/src/piano_scores.rs"]
+pub mod piano_scores;
 #[path = "../../src-tauri/src/privacy.rs"]
 pub mod privacy;
 #[allow(dead_code)]
@@ -127,6 +133,8 @@ pub fn release_single_instance_lock() {
 struct LinuxWebkitEnvPlan {
     force_shm: bool,
     disable_dmabuf: bool,
+    disable_compositing: bool,
+    software_render: bool,
     disable_nv_explicit_sync: bool,
     prefer_x11: bool,
 }
@@ -138,22 +146,30 @@ fn select_linux_webkit_env(
     has_explicit_webkit_override: bool,
     has_nv_explicit_sync_override: bool,
     nvidia_driver: bool,
-    kylin_or_software_gl: bool,
+    domestic_os_or_gpu: bool,
+    software_or_vm_gl: bool,
     has_wayland_display: bool,
     has_x11_display: bool,
     has_gdk_backend_override: bool,
     has_kurocat_wayland_override: bool,
 ) -> LinuxWebkitEnvPlan {
-    let needs_shm_fallback = nvidia_driver || kylin_or_software_gl;
+    let needs_shm_fallback = nvidia_driver || domestic_os_or_gpu || software_or_vm_gl;
     let supports_force_shm = webkit_ver.map_or(true, |(maj, min, _)| (maj, min) >= (2, 44));
+    // WebKitGTK 2.28-2.40 (shipped on KylinOS V10 SP1 / UOS 20) predates DMABUF renderer env vars
+    // and can leave transparent RGBA windows blank/invisible on domestic GPUs (e.g. Kirin 9000C
+    // Maleoon) unless accelerated compositing is disabled before GTK/WebKit initializes.
+    let is_legacy_webkit = webkit_ver.map_or(true, |(maj, min, _)| (maj, min) < (2, 42));
 
-    let (force_shm, disable_dmabuf) = if has_explicit_webkit_override || !needs_shm_fallback {
-        (false, false)
-    } else if supports_force_shm {
-        (true, false)
-    } else {
-        (false, true)
-    };
+    let (force_shm, disable_dmabuf, disable_compositing, software_render) =
+        if has_explicit_webkit_override || !needs_shm_fallback {
+            (false, false, false, false)
+        } else if domestic_os_or_gpu && is_legacy_webkit {
+            (false, true, true, true)
+        } else if supports_force_shm {
+            (true, false, false, false)
+        } else {
+            (false, true, false, false)
+        };
 
     let disable_nv_explicit_sync = nvidia_driver && !has_nv_explicit_sync_override;
     let prefer_x11 = has_wayland_display
@@ -164,6 +180,8 @@ fn select_linux_webkit_env(
     LinuxWebkitEnvPlan {
         force_shm,
         disable_dmabuf,
+        disable_compositing,
+        software_render,
         disable_nv_explicit_sync,
         prefer_x11,
     }
@@ -247,34 +265,63 @@ fn is_known_domestic_gpu_driver(driver: &str) -> bool {
         "mtgpu",
         "arise",
         "zx",
+        "hvgr",
+        "maleoon",
+        "kirin",
+        "hisi",
+        "mali",
+        "bifrost",
+        "valhall",
+        "pvr",
     ]
     .iter()
     .any(|d| lower == *d || lower.starts_with(d))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_known_domestic_soc_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["kirin", "hisilicon", "9000c", "9006c", "pangu", "maleoon"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 #[cfg(target_os = "linux")]
-fn probe_linux_kylin_or_software_gl() -> bool {
+fn probe_linux_domestic_and_software_gl() -> (bool, bool) {
     use std::path::Path;
+    let mut domestic_os_or_gpu = false;
+
     if Path::new("/etc/kylin-release").exists() || Path::new("/etc/uos-release").exists() {
-        return true;
+        domestic_os_or_gpu = true;
     }
-    if let Ok(os_release) = std::fs::read_to_string("/etc/os-release") {
-        if is_domestic_linux_os_release(&os_release) {
-            return true;
+    if !domestic_os_or_gpu {
+        if let Ok(os_release) = std::fs::read_to_string("/etc/os-release") {
+            if is_domestic_linux_os_release(&os_release) {
+                domestic_os_or_gpu = true;
+            }
         }
     }
-    if std::env::var("LIBGL_ALWAYS_SOFTWARE")
-        .map(|v| !v.is_empty() && v != "0")
-        .unwrap_or(false)
-    {
-        return true;
+    if !domestic_os_or_gpu {
+        for soc_path in [
+            "/proc/cpuinfo",
+            "/sys/firmware/devicetree/base/compatible",
+            "/sys/firmware/devicetree/base/model",
+        ] {
+            if let Ok(bytes) = std::fs::read(soc_path) {
+                let text = String::from_utf8_lossy(&bytes);
+                if is_known_domestic_soc_text(&text) {
+                    domestic_os_or_gpu = true;
+                    break;
+                }
+            }
+        }
     }
+
     const HW_MESA_DRIVERS: &[&str] = &[
         "amdgpu", "asahi", "etnaviv", "i915", "lima", "msm", "nouveau", "panfrost", "panthor",
         "radeon", "v3d", "xe",
     ];
     let mut has_hw_mesa = false;
-    let mut has_domestic_gpu = false;
     if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -287,7 +334,7 @@ fn probe_linux_kylin_or_software_gl() -> bool {
                 .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
             {
                 if is_known_domestic_gpu_driver(&drv) {
-                    has_domestic_gpu = true;
+                    domestic_os_or_gpu = true;
                 }
                 if HW_MESA_DRIVERS.iter().any(|&hw| hw == drv) {
                     has_hw_mesa = true;
@@ -296,15 +343,22 @@ fn probe_linux_kylin_or_software_gl() -> bool {
         }
     }
 
-    if has_domestic_gpu {
-        return true;
+    if std::env::var("LIBGL_ALWAYS_SOFTWARE")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+    {
+        return (domestic_os_or_gpu, true);
+    }
+
+    if domestic_os_or_gpu {
+        return (true, false);
     }
     if has_hw_mesa {
-        return false;
+        return (false, false);
     }
 
     if Path::new("/dev/dxg").exists() {
-        return true;
+        return (false, true);
     }
     let has_dri_node = std::fs::read_dir("/dev/dri")
         .ok()
@@ -317,7 +371,7 @@ fn probe_linux_kylin_or_software_gl() -> bool {
         })
         .unwrap_or(false);
     if !has_dri_node {
-        return true;
+        return (false, true);
     }
 
     for dmi_path in [
@@ -330,11 +384,11 @@ fn probe_linux_kylin_or_software_gl() -> bool {
                 .iter()
                 .any(|vm| lower.contains(vm))
             {
-                return true;
+                return (false, true);
             }
         }
     }
-    false
+    (false, false)
 }
 
 #[cfg(target_os = "linux")]
@@ -345,13 +399,14 @@ fn configure_kylin_display_env() {
         "WEBKIT_DMABUF_RENDERER_FORCE_SHM",
         "WEBKIT_FORCE_DMABUF_RENDERER",
         "WEBKIT_DISABLE_COMPOSITING_MODE",
+        "KUROCAT_SOFTWARE_RENDER",
     ]
     .iter()
     .any(|k| std::env::var_os(k).is_some());
 
     let has_nv_explicit_sync_override = std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_some();
     let nvidia_driver = probe_linux_nvidia_driver();
-    let kylin_or_software_gl = probe_linux_kylin_or_software_gl();
+    let (domestic_os_or_gpu, software_or_vm_gl) = probe_linux_domestic_and_software_gl();
     let has_wayland_display = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let has_x11_display = std::env::var("DISPLAY")
         .map(|v| !v.is_empty())
@@ -364,7 +419,8 @@ fn configure_kylin_display_env() {
         has_explicit_webkit_override,
         has_nv_explicit_sync_override,
         nvidia_driver,
-        kylin_or_software_gl,
+        domestic_os_or_gpu,
+        software_or_vm_gl,
         has_wayland_display,
         has_x11_display,
         has_gdk_backend_override,
@@ -377,6 +433,12 @@ fn configure_kylin_display_env() {
     if plan.disable_dmabuf {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
+    if plan.disable_compositing {
+        std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+    }
+    if plan.software_render {
+        std::env::set_var("KUROCAT_SOFTWARE_RENDER", "1");
+    }
     if plan.disable_nv_explicit_sync {
         std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
     }
@@ -385,12 +447,15 @@ fn configure_kylin_display_env() {
     }
 
     eprintln!(
-        "[kurocat-kylin] linux display: webkit={:?} nvidia={} kylin_or_vm={} force_shm={} disable_dmabuf={} nv_no_sync={} prefer_x11={}",
+        "[kurocat-kylin] linux display: webkit={:?} nvidia={} domestic={} sw_or_vm={} force_shm={} disable_dmabuf={} disable_compositing={} sw_render={} nv_no_sync={} prefer_x11={}",
         webkit_ver,
         nvidia_driver,
-        kylin_or_software_gl,
+        domestic_os_or_gpu,
+        software_or_vm_gl,
         plan.force_shm,
         plan.disable_dmabuf,
+        plan.disable_compositing,
+        plan.software_render,
         plan.disable_nv_explicit_sync,
         plan.prefer_x11
     );
@@ -459,13 +524,14 @@ mod tests {
 
     #[test]
     fn webkit_env_plan_handles_old_and_new_webkit_and_nvidia() {
-        // Kylin V10 SP1 (WebKitGTK 2.28.1) -> WEBKIT_DISABLE_DMABUF_RENDERER=1
+        // Kylin V10 SP1 / Kirin 9000C (WebKitGTK 2.28-2.38) -> disable compositing + software render
         let kylin_old = select_linux_webkit_env(
             Some((2, 28, 1)),
             false,
             false,
             false,
             true,
+            false,
             false,
             true,
             false,
@@ -476,6 +542,33 @@ mod tests {
             LinuxWebkitEnvPlan {
                 force_shm: false,
                 disable_dmabuf: true,
+                disable_compositing: true,
+                software_render: true,
+                disable_nv_explicit_sync: false,
+                prefer_x11: false,
+            }
+        );
+
+        // Generic Debian 10 / Ubuntu 20.04 container with software GL (llvmpipe) -> disable_dmabuf only
+        let generic_sw = select_linux_webkit_env(
+            Some((2, 38, 6)),
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            generic_sw,
+            LinuxWebkitEnvPlan {
+                force_shm: false,
+                disable_dmabuf: true,
+                disable_compositing: false,
+                software_render: false,
                 disable_nv_explicit_sync: false,
                 prefer_x11: false,
             }
@@ -488,6 +581,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             true,
             true,
             false,
@@ -498,6 +592,8 @@ mod tests {
             LinuxWebkitEnvPlan {
                 force_shm: true,
                 disable_dmabuf: false,
+                disable_compositing: false,
+                software_render: false,
                 disable_nv_explicit_sync: true,
                 prefer_x11: true,
             }
@@ -506,6 +602,7 @@ mod tests {
         // Healthy Mesa GPU -> native DMA-BUF
         let mesa = select_linux_webkit_env(
             Some((2, 44, 0)),
+            false,
             false,
             false,
             false,
@@ -520,6 +617,8 @@ mod tests {
             LinuxWebkitEnvPlan {
                 force_shm: false,
                 disable_dmabuf: false,
+                disable_compositing: false,
+                software_render: false,
                 disable_nv_explicit_sync: false,
                 prefer_x11: false,
             }
@@ -527,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn domestic_os_and_gpu_detection_covers_uos20_and_loongson() {
+    fn domestic_os_and_gpu_detection_covers_uos20_kylin_9000c_and_loongson() {
         assert!(is_domestic_linux_os_release(
             "PRETTY_NAME=\"UnionTech OS Desktop 20 Pro\"\nID=uos\nVERSION_ID=\"20\"\n"
         ));
@@ -545,7 +644,14 @@ mod tests {
         assert!(is_known_domestic_gpu_driver("gsgpu"));
         assert!(is_known_domestic_gpu_driver("mwv206"));
         assert!(is_known_domestic_gpu_driver("jm9100"));
+        assert!(is_known_domestic_gpu_driver("hvgr"));
+        assert!(is_known_domestic_gpu_driver("maleoon"));
+        assert!(is_known_domestic_gpu_driver("kirin-drm"));
         assert!(!is_known_domestic_gpu_driver("amdgpu"));
         assert!(!is_known_domestic_gpu_driver("i915"));
+
+        assert!(is_known_domestic_soc_text("Hardware : HUAWEI Kirin 9000C"));
+        assert!(is_known_domestic_soc_text("hisilicon,hi36a0"));
+        assert!(!is_known_domestic_soc_text("Intel(R) Core(TM) i7"));
     }
 }

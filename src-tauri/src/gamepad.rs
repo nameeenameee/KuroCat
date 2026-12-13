@@ -2509,13 +2509,15 @@ mod win_impl {
         let mut last_valve_scan = Instant::now() - Duration::from_secs(10);
 
         loop {
-            if paused_guard.load(Ordering::Relaxed) {
+            if paused_guard.load(Ordering::Relaxed)
+                || crate::input_hook::is_windows_display_sleeping()
+            {
                 if last_emitted.active {
                     last_emitted = GamepadSnapshot::default();
                     GAMEPAD_ACTIVE.store(false, Ordering::Relaxed);
                     let _ = app.emit("kuro-gamepad", last_emitted);
                 }
-                std::thread::sleep(Duration::from_millis(600));
+                std::thread::sleep(Duration::from_millis(1000));
                 continue;
             }
 
@@ -2528,7 +2530,14 @@ mod win_impl {
                 }
             };
 
-            let disconnected_scan_interval = if crate::game_detect::is_heavy_gpu_app_active() {
+            let deep_idle = !device_arrived
+                && active_slot.is_none()
+                && crate::input_hook::windows_idle_ms().unwrap_or(0) >= 30_000;
+            let disconnected_scan_interval = if deep_idle {
+                // While the user is deeply idle with no gamepad attached, back off XInput probing
+                // to 30s — plugging in any controller still wakes us immediately via RIDEV_DEVNOTIFY (#282).
+                Duration::from_secs(30)
+            } else if crate::game_detect::is_heavy_gpu_app_active() {
                 Duration::from_millis(6000)
             } else {
                 Duration::from_millis(4500)
@@ -2539,8 +2548,8 @@ mod win_impl {
 
             if let Some(xinput_fn) = xinput_get_state {
                 // When no XInput controller is attached, only probe all 4 slots every 4.5s
-                // (6s when a heavy CAD/3D/game app is in the foreground), or immediately on
-                // HID device arrival — avoiding periodic XInput USB/driver polling spikes.
+                // (6s when a heavy CAD/3D/game app is in the foreground, 30s in deep OS idle),
+                // or immediately on HID device arrival — avoiding periodic XInput USB/driver polling spikes.
                 let should_scan_all = match active_slot {
                     None => device_arrived || last_scan.elapsed() >= disconnected_scan_interval,
                     Some(_) => device_arrived || last_scan.elapsed() >= Duration::from_millis(2000),
@@ -2598,7 +2607,9 @@ mod win_impl {
                 last_xinput_input_at = Some(now);
             }
 
-            if device_arrived || last_valve_scan.elapsed() >= disconnected_scan_interval {
+            if device_arrived
+                || (!deep_idle && last_valve_scan.elapsed() >= disconnected_scan_interval)
+            {
                 last_valve_scan = Instant::now();
                 let hwnd_val = raw_hwnd.load(Ordering::Acquire);
                 if hwnd_val != 0 {

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { catAudio } from './audio';
 import type {
   Character3DAccessoryFit,
+  Character3DCafeState,
   Character3DFishingState,
   Character3DFrameState,
 } from './customCharacterTypes';
@@ -53,6 +54,8 @@ type StanceArmContourData = {
 
 export interface NaiwaDeskDevHost {
   desk: KeyboardAndMouse3D;
+  homePos: THREE.Vector3;
+  rootScale: number;
   getPawKeyIds: () => { left: string | null; right: string | null };
   onLoaded?: () => void;
   warmupGpu?: (
@@ -274,6 +277,52 @@ class DeskDigits {
       const base = (isInner ? 0.22 : 0.30) - pat * 0.26;
       const distal = (isInner ? 0.18 : 0.24) - pat * 0.20;
       this.bend(toe, base, distal, dt, isInner ? -0.18 : 0);
+    }
+    this.initialized = true;
+  }
+
+  /** Snug 3-toe barista handle grip (gooseneck pour-over kettle / milk frothing pitcher / portafilter). */
+  gripCafeHandle(dt: number): void {
+    this.key = '';
+    this.active = null;
+    for (const toe of this.toes) {
+      const isInner = toe.name === 'Inner';
+      this.bend(toe, isInner ? 0.62 : 0.78, isInner ? 0.48 : 0.64, dt, isInner ? -0.46 : 0);
+    }
+    this.initialized = true;
+  }
+
+  /** Relaxed 3-toe palm rest on the warm oak café counter. */
+  restOnCounter(dt: number): void {
+    this.key = '';
+    this.active = null;
+    for (const toe of this.toes) {
+      const curl = toe.name === 'Middle' ? 0.11 : 0.07;
+      this.bend(toe, curl, 0.42 * curl, dt);
+    }
+    this.initialized = true;
+  }
+
+  /** Crisp middle-toe tap onto the brass café service bell plunger! */
+  tapCafeBell(dt: number, press = 0): void {
+    this.key = '';
+    this.active = this.toes[1];
+    for (const toe of this.toes) {
+      const isMid = toe.name === 'Middle';
+      const base = isMid ? 0.24 + press * 0.22 : -0.14;
+      const distal = isMid ? 0.14 + press * 0.14 : -0.06;
+      this.bend(toe, base, distal, dt, toe.name === 'Inner' ? -0.14 : 0);
+    }
+    this.initialized = true;
+  }
+
+  /** Warm cupped 3-toe embrace cradling a hot ceramic coffee mug with both hands! */
+  cradleCafeMug(dt: number): void {
+    this.key = '';
+    this.active = null;
+    for (const toe of this.toes) {
+      const isInner = toe.name === 'Inner';
+      this.bend(toe, isInner ? 0.34 : 0.42, isInner ? 0.22 : 0.28, dt, isInner ? -0.26 : 0);
     }
     this.initialized = true;
   }
@@ -646,7 +695,7 @@ class DeskArm {
       .applyQuaternion(this.orientation);
     this.wrist.copy(goal).sub(this.offset);
 
-    if (firstFrame || laugh > 0.05 || peekAmt > 0.02) {
+    if (firstFrame || laugh > 0.05 || snapTrack) {
       this.crossingDesk = false;
       this.transferForward = 0;
     } else if (this.side < 0 && this.wasOnKeyboard !== onKeyboard) {
@@ -665,6 +714,7 @@ class DeskArm {
     this.gripping = grip && (firstFrame || this.spring.x.distanceToSquared(this.wrist) < 0.018 ** 2);
     this.gripPosition.copy(goal);
 
+    const striking = touch === 'finger' && this.digits?.active && laugh < 0.001;
     if (firstFrame) {
       this.spring.x.copy(this.wrist);
       this.spring.v.set(0, 0, 0);
@@ -683,11 +733,12 @@ class DeskArm {
       }
     } else {
       const distance = this.spring.x.distanceTo(this.wrist) / Math.max(0.05, this.scale.x);
-      this.spring.hz = THREE.MathUtils.lerp(8.5, 3.0, THREE.MathUtils.smoothstep(distance, 0.035, 0.44));
+      const farHz = striking ? 5.5 : this.crossingDesk ? 4.3 : 3.0;
+      this.spring.hz = THREE.MathUtils.lerp(striking ? 11 : 8.5, farHz, THREE.MathUtils.smoothstep(distance, 0.035, 0.44));
       this.posedWrist.copy(this.spring.x);
       this.spring.step(this.wrist, dt);
       const movement = this.offset.subVectors(this.spring.x, this.posedWrist);
-      const stride = Math.max(0.0001, (this.crossingDesk ? 1.55 : 2.55) * this.scale.x * dt);
+      const stride = Math.max(0.0001, (striking ? 3.35 : this.crossingDesk ? 2.25 : 2.55) * this.scale.x * dt);
       if (movement.lengthSq() > stride * stride) {
         movement.setLength(stride);
         this.spring.x.copy(this.posedWrist).add(movement);
@@ -701,7 +752,7 @@ class DeskArm {
       const remaining = this.spring.x.distanceTo(this.wrist);
       const travelled = this.spring.x.distanceTo(this.transferStart);
       const t = travelled / Math.max(0.0001, travelled + remaining);
-      this.transferForward = 0.065 * this.scale.z * Math.sin(Math.PI * t) ** 2;
+      this.transferForward = 0.058 * this.scale.z * Math.sin(Math.PI * t) ** 2;
       if (remaining < 0.002 * this.scale.x) {
         this.crossingDesk = false;
         this.transferForward = 0;
@@ -713,16 +764,19 @@ class DeskArm {
       this.lift = 0;
     } else {
       const speed = Math.hypot(this.spring.v.x, this.spring.v.z);
-      const arc = THREE.MathUtils.smoothstep(speed, 0.06, 2.65);
+      const arc = THREE.MathUtils.smoothstep(speed, 0.12, 2.95);
       this.lift = THREE.MathUtils.damp(this.lift, arc, arc > this.lift ? 22 : 37, dt);
-      this.posedWrist.y += this.lift * 0.052 * (1 - laugh);
-      if (touch === 'finger' && this.digits?.active && laugh < 0.001) {
+      // The striking digit already has a lift of its own. Let it settle on
+      // the cap before the forearm has finished its lateral follow-through.
+      const lift = this.lift * (1 - laugh) * (striking ? 0.62 : 1);
+      this.posedWrist.y += lift * 0.052;
+      if (striking) {
         const lateral = Math.hypot(this.posedWrist.x - this.wrist.x, this.posedWrist.z - this.wrist.z);
         const support = 1 - THREE.MathUtils.smoothstep(lateral, 0.105, 0.17);
         this.posedWrist.y += support * Math.max(0, this.wrist.y - this.posedWrist.y);
       }
       this.posedWrist.y += departure;
-      this.posedWrist.z += this.lift * 0.029 * (1 - laugh) + this.transferForward;
+      this.posedWrist.z += lift * 0.029 + this.transferForward;
     }
 
     host.worldToLocal(this.wrist.copy(this.posedWrist));
@@ -795,9 +849,12 @@ class DeskArm {
 
     const across = THREE.MathUtils.smoothstep(inward, 0.05, 0.31);
     const nearCenter = THREE.MathUtils.smoothstep(inward, 0.16, 0.32) * behindBellyFront;
-    const restSwivel = this.side < 0 ? 56 : 55;
+    // Keep the mouse elbow outside the wrist, then let it settle down as
+    // the torso scoots over. Let the other elbow open gradually on a reach.
+    const mouseSwivel = 54 + 16 * THREE.MathUtils.smoothstep(-inward, 0.025, 0.16);
+    const restSwivel = fastTrack ? (this.side < 0 ? 56 : 55) : (this.side < 0 ? mouseSwivel : 62);
     const inboardKey = THREE.MathUtils.smoothstep(inward, 0.055, 0.18) * this.keyboardWeight;
-    const reachSwivel = Math.max(83, 36 + 20 * across + 33 * nearCenter);
+    const reachSwivel = 65 + 16 * across + 8 * nearCenter;
     const deskSwivel = THREE.MathUtils.lerp(restSwivel, reachSwivel, inboardKey);
     const swivel = THREE.MathUtils.degToRad(
       THREE.MathUtils.lerp(THREE.MathUtils.lerp(deskSwivel, 48 + 20 * across, laugh), 44, cradle),
@@ -993,7 +1050,13 @@ vec3 lidShift = vec3(0.);
 if (dot(eyeOffset,eyeOffset)<.0081 && naiwaEyeNormalsReady>.5) {
   vec2 eye = vec2(dot(eyeOffset,eyeRight),-dot(eyeOffset,eyeUp))/.165 + .5;
   vec4 dome = texture2D(naiwaEyeNormals,vec2((eye.x+step(0.,vNaiwaBind.x))*.5,eye.y));
-  objectNormal = normalize(mix(objectNormal,normalize(dome.rgb*2.-1.),.84*dome.a));
+  vec3 domeN = dome.rgb*2.-1.;
+  float domeLen = length(domeN);
+  if (domeLen > 1e-4 && dome.a > 1e-4) {
+    vec3 mixedN = mix(objectNormal, domeN / domeLen, .84 * dome.a);
+    float mixedLen = length(mixedN);
+    if (mixedLen > 1e-4) objectNormal = mixedN / mixedLen;
+  }
 }
 if (dot(eyeOffset,eyeOffset)<.009 && naiwaBlink>.001) {
   vec3 forward = cross(eyeRight,eyeUp);
@@ -1294,22 +1357,24 @@ function createNaiwaFaceFromDev(
 // ---------------------------------------------------------------------------
 const STANCE_DQ_FUNCTIONS = `
 uniform float stanceVolume;
+uniform float deskVolume;
+attribute vec3 armProfile;
 #ifdef USE_SKINNING
 vec4 stanceQuaternion(mat3 m) {
   float trace = m[0].x + m[1].y + m[2].z;
   if (trace > 0.) {
-    float s = sqrt(1. + trace) * 2.;
+    float s = max(1e-4, sqrt(max(1e-6, 1. + trace)) * 2.);
     return vec4(m[1].z-m[2].y, m[2].x-m[0].z, m[0].y-m[1].x, s*s*.25) / s;
   }
   if (m[0].x > m[1].y && m[0].x > m[2].z) {
-    float s = sqrt(1.+m[0].x-m[1].y-m[2].z)*2.;
+    float s = max(1e-4, sqrt(max(1e-6, 1.+m[0].x-m[1].y-m[2].z)) * 2.);
     return vec4(s*s*.25, m[1].x+m[0].y, m[2].x+m[0].z, m[1].z-m[2].y) / s;
   }
   if (m[1].y > m[2].z) {
-    float s = sqrt(1.+m[1].y-m[0].x-m[2].z)*2.;
+    float s = max(1e-4, sqrt(max(1e-6, 1.+m[1].y-m[0].x-m[2].z)) * 2.);
     return vec4(m[1].x+m[0].y, s*s*.25, m[2].y+m[1].z, m[2].x-m[0].z) / s;
   }
-  float s = sqrt(1.+m[2].z-m[0].x-m[1].y)*2.;
+  float s = max(1e-4, sqrt(max(1e-6, 1.+m[2].z-m[0].x-m[1].y)) * 2.);
   return vec4(m[2].x+m[0].z, m[2].y+m[1].z, s*s*.25, m[0].y-m[1].x) / s;
 }
 vec4 stanceProduct(vec4 a, vec4 b) {
@@ -1321,7 +1386,11 @@ vec3 stanceTurn(vec4 q, vec3 v) {
 void stanceAdd(mat4 m, float w, inout vec4 realQ, inout vec4 dualQ, inout float size) {
   if (w <= 0.) return;
   float sc = length(m[0].xyz);
-  vec4 q = normalize(stanceQuaternion(mat3(m) / sc));
+  if (sc <= 1e-5) return;
+  vec4 qRaw = stanceQuaternion(mat3(m) / sc);
+  float qLen = length(qRaw);
+  if (qLen <= 1e-5) return;
+  vec4 q = qRaw / qLen;
   size += w * sc;
   if (dot(realQ, q) < 0.) q = -q;
   realQ += w*q;
@@ -1332,34 +1401,77 @@ void stanceAdd(mat4 m, float w, inout vec4 realQ, inout vec4 dualQ, inout float 
 
 const STANCE_DQ_BLEND = `
 #ifdef USE_SKINNING
-if (stanceVolume > 0. && skinWeight.x < .99999) {
+float volume = max(stanceVolume, deskVolume * armProfile.x);
+if (volume > 0. && skinWeight.x < .99999) {
   vec4 qr=vec4(0.), qd=vec4(0.);
   float size=0.;
   stanceAdd(boneMatX,skinWeight.x,qr,qd,size);
   stanceAdd(boneMatY,skinWeight.y,qr,qd,size);
   stanceAdd(boneMatZ,skinWeight.z,qr,qd,size);
   stanceAdd(boneMatW,skinWeight.w,qr,qd,size);
-  float magnitude=max(.000001,length(qr));
-  qr /= magnitude;
-  vec3 shift=2.*stanceProduct(qd/magnitude,vec4(-qr.xyz,qr.w)).xyz;
-  mat4 rigid=mat4(vec4(stanceTurn(qr,vec3(size,0.,0.)),0.),
-                  vec4(stanceTurn(qr,vec3(0.,size,0.)),0.),
-                  vec4(stanceTurn(qr,vec3(0.,0.,size)),0.),vec4(shift,1.));
-  boneMatX += stanceVolume*(rigid-boneMatX);
-  boneMatY += stanceVolume*(rigid-boneMatY);
-  boneMatZ += stanceVolume*(rigid-boneMatZ);
-  boneMatW += stanceVolume*(rigid-boneMatW);
+  float magnitude=length(qr);
+  if (magnitude > 1e-5 && size > 1e-5) {
+    qr /= magnitude;
+    vec3 shift=2.*stanceProduct(qd/magnitude,vec4(-qr.xyz,qr.w)).xyz;
+    mat4 rigid=mat4(vec4(stanceTurn(qr,vec3(size,0.,0.)),0.),
+                    vec4(stanceTurn(qr,vec3(0.,size,0.)),0.),
+                    vec4(stanceTurn(qr,vec3(0.,0.,size)),0.),vec4(shift,1.));
+    boneMatX += volume*(rigid-boneMatX);
+    boneMatY += volume*(rigid-boneMatY);
+    boneMatZ += volume*(rigid-boneMatZ);
+    boneMatW += volume*(rigid-boneMatW);
+  }
 }
 #endif
 `;
 
-function setupStanceVolumeFromDev(scene: THREE.Object3D): { value: number } {
+// Derive the elbow and wrist bands from the actual skin, independent of vertex
+// order. Fade out before the armpit and palm so neither belly nor pads move.
+function installArmProfile(mesh: THREE.SkinnedMesh): void {
+  const joints = mesh.geometry.getAttribute('skinIndex');
+  const weights = mesh.geometry.getAttribute('skinWeight');
+  // Pack volume preservation, radius and material blending into one attribute.
+  const profile = new Uint8Array(weights.count * 3);
+  const regions = mesh.skeleton.bones.map(({ name }) =>
+    name.endsWith('UpperArm') ? 1 : name.endsWith('LowerArm') ? 2 : name.endsWith('Hand') ? 3 : 0,
+  );
+  const smooth = THREE.MathUtils.smoothstep;
+  for (let i = 0; i < weights.count; i++) {
+    let upper = 0, lower = 0, hand = 0;
+    for (let j = 0; j < 4; j++) {
+      const region = regions[joints.getComponent(i, j)];
+      const weight = weights.getComponent(i, j);
+      if (region === 1) upper += weight;
+      if (region === 2) lower += weight;
+      if (region === 3) hand += weight;
+    }
+    const arm = smooth(upper + lower + hand, 0.8, 0.99);
+    profile[3 * i] = Math.round(255 * 0.45 * arm * smooth(lower, 0.015, 0.25));
+    profile[3 * i + 1] = Math.round(255 * smooth(upper + lower, 0.08, 0.96) * (0.62 + 0.38 * lower));
+    profile[3 * i + 2] = Math.round(255 * smooth(upper + lower, 0.06, 0.80));
+  }
+  mesh.geometry.setAttribute('armProfile', new THREE.BufferAttribute(profile, 3, true));
+
+  // Stance arms and legs rewrite the same four weights. Independently
+  // quantizing each blend back to UNORM8 makes the sum drift by 1/255
+  // across neighbouring vertices, which shows up as spikes under DQ.
+  if (weights.normalized) {
+    const editable = new THREE.BufferAttribute(new Float32Array(weights.count * 4), 4);
+    for (let i = 0; i < weights.count; i++) {
+      editable.setXYZW(i, weights.getX(i), weights.getY(i), weights.getZ(i), weights.getW(i));
+    }
+    mesh.geometry.setAttribute('skinWeight', editable);
+  }
+}
+
+function setupStanceVolumeFromDev(scene: THREE.Object3D, deskVolume: { value: number }): { value: number } {
   const uniform = { value: 0 };
   const materials = new Set<THREE.Material>();
   const fistPaint = new Set<THREE.Material>();
   scene.traverse((node) => {
     const mesh = node as THREE.SkinnedMesh;
     if (mesh.isSkinnedMesh) {
+      installArmProfile(mesh);
       for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
         materials.add(m);
         if (mesh.geometry.getAttribute('_naiwa_fist_color')) fistPaint.add(m);
@@ -1372,8 +1484,10 @@ function setupStanceVolumeFromDev(scene: THREE.Object3D): { value: number } {
     m.onBeforeCompile = (s, renderer) => {
       previous(s, renderer);
       s.uniforms.stanceVolume = uniform;
+      s.uniforms.deskVolume = deskVolume;
       s.vertexShader = s.vertexShader
         .replace('#include <common>', '#include <common>\n' + STANCE_DQ_FUNCTIONS)
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed += normal * (0.009 * deskVolume * armProfile.y);')
         .replace('#include <skinbase_vertex>', '#include <skinbase_vertex>\n' + STANCE_DQ_BLEND);
       if (fistPaint.has(m)) {
         s.vertexShader = s.vertexShader
@@ -1481,7 +1595,7 @@ function installStanceArmContourFromDev(
     });
   });
   return (palm: number) => {
-    const open = THREE.MathUtils.smootherstep(palm, 0.035, 1);
+    const open = 0.64 * THREE.MathUtils.smootherstep(palm, 0.035, 1);
     const fist = THREE.MathUtils.smootherstep(palm, 0, 0.96);
     for (const channel of channels) {
       channel.weights[channel.open] = open;
@@ -1544,7 +1658,7 @@ function installStanceWristPaintFromDev(
       shader.uniforms.stanceWristAmount = amount;
       shader.uniforms.stanceWristMap = wristMap;
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nattribute vec4 _naiwa_wrist_tint; uniform float stanceWristAmount;')
+        .replace('#include <common>', '#include <common>\nattribute vec3 _naiwa_wrist_tint; uniform float stanceWristAmount;')
         .replace('#include <color_vertex>', '#include <color_vertex>\nvColor.rgb += _naiwa_wrist_tint.rgb * stanceWristAmount;');
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <common>', '#include <common>\nuniform sampler2D stanceWristMap; uniform float stanceWristAmount;')
@@ -1627,29 +1741,6 @@ function installLaughArmColorFromDev(scene: THREE.Object3D): { value: number } {
   scene.traverse((node) => {
     const mesh = node as THREE.SkinnedMesh;
     if (!mesh.isSkinnedMesh || !mesh.geometry.hasAttribute('color')) return;
-    let upperA = -1;
-    let upperB = -1;
-    mesh.skeleton.bones.forEach((bone, index) => {
-      if (bone.name === 'leftUpperArm') upperA = index;
-      else if (bone.name === 'rightUpperArm') upperB = index;
-    });
-    if (upperA < 0 && upperB < 0) return;
-    const joints = mesh.geometry.getAttribute('skinIndex');
-    const weights = mesh.geometry.getAttribute('skinWeight');
-    const influence = new Float32Array(weights.count);
-    for (let i = 0; i < weights.count; i++) {
-      let weight = 0;
-      const j0 = joints.getX(i);
-      const j1 = joints.getY(i);
-      const j2 = joints.getZ(i);
-      const j3 = joints.getW(i);
-      if (j0 === upperA || j0 === upperB) weight += weights.getX(i);
-      if (j1 === upperA || j1 === upperB) weight += weights.getY(i);
-      if (j2 === upperA || j2 === upperB) weight += weights.getZ(i);
-      if (j3 === upperA || j3 === upperB) weight += weights.getW(i);
-      influence[i] = weight > 0.06 ? THREE.MathUtils.smoothstep(weight, 0.06, 0.80) : 0;
-    }
-    mesh.geometry.setAttribute('upperArmMask', new THREE.BufferAttribute(influence, 1));
     const material = mesh.material as THREE.MeshStandardMaterial;
     const previous = material.onBeforeCompile.bind(material);
     const cacheKey = material.customProgramCacheKey();
@@ -1657,8 +1748,8 @@ function installLaughArmColorFromDev(scene: THREE.Object3D): { value: number } {
       previous(shader, renderer);
       shader.uniforms.laughArmLift = amount;
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nattribute float upperArmMask;\nvarying float vUpperArm;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvUpperArm = upperArmMask;');
+        .replace('#include <common>', '#include <common>\nvarying float vUpperArm;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvUpperArm = armProfile.z;');
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <common>', '#include <common>\nuniform float laughArmLift;\nvarying float vUpperArm;')
         .replace(
@@ -2332,6 +2423,7 @@ export class NaiwaDeskGlbDevOverlay {
   private stanceArms: ReturnType<typeof createStanceArmsFromDev> | null = null;
   private stanceLegs: ReturnType<typeof createStanceLegsFromDev> | null = null;
   private stanceVolume: { value: number } | null = null;
+  private readonly deskVolume = { value: 1 };
   private setStanceArmContour: ((palm: number) => void) | null = null;
   private shapeLaughElbow: ((weight: number) => void) | undefined;
   private laughArmColor: { value: number } | null = null;
@@ -2357,15 +2449,16 @@ export class NaiwaDeskGlbDevOverlay {
   private readonly baseHostX = 0.0;
   private readonly baseHostZ = -0.06;
 
-  // Exact 5189 calibrated desk placement (recomputed automatically on layout changes!)
+  // Recalibrate when switching layouts or flipping the letter rows.
   private calibratedLayout: KeyboardLayoutId | null = null;
+  private calibratedFacingCat = true;
   private readonly deskScale = 0.54;
   private deskY = 0.56;
   private boardOffsetX = 0;
   private boardOffsetZ = 0;
   private mouseOffsetX = 0;
   private mouseOffsetZ = 0;
-  private boardHomeId = 'a';
+  private singleHandHome = 'a';
 
   // Strictly phase-accumulated rhythmic clocks (NEVER elapsed * dynamicFreq!)
   private breathPhase = 0;
@@ -2397,6 +2490,7 @@ export class NaiwaDeskGlbDevOverlay {
   private pendingPalmStanceAfterLaugh = false;
   private palmStanceActive = false;
   private palmStanceTime = 0;
+  private stanceRelease = 0;
   private palmStanceLastNowMs = 0;
   private readonly devPreviewAction: 'laugh' | 'stance' | 'combo' | null = null;
   private devComboTriggered = false;
@@ -2421,6 +2515,18 @@ export class NaiwaDeskGlbDevOverlay {
   private fishingPitchSm = 0;
   private fishingYawSm = 0;
   private fishingRollSm = 0;
+
+  // Dedicated 3D Cat Café barista mode state (standing behind wooden oak counter with tailored frog apron!)
+  private inCafeMode = false;
+  private cafeBlinkNextAt = 2.4;
+  private cafeBlinkTimer = -1;
+  private cafeSmileSm = 0;
+  private cafeJawSm = 0;
+  private cafePitchSm = 0;
+  private cafeYawSm = 0;
+  private cafeRollSm = 0;
+  private cafeApronGroup: THREE.Group | null = null;
+  private readonly cafeApronGeos: THREE.BufferGeometry[] = [];
 
   // Screen-edge peek ("扒拉边") state: symmetric border grip + typing pat + cute click giggle
   private lastPeekAmt = 0;
@@ -2557,13 +2663,20 @@ export class NaiwaDeskGlbDevOverlay {
     if (!visible) {
       this.cancelActionCombo();
       this.peekGiggleUntilMs = -10000;
-      if (this.inFishingMode) {
+      if (this.inFishingMode || this.inCafeMode) {
         this.inFishingMode = false;
+        this.inCafeMode = false;
         this.fishingCatchSmile = 0;
         this.fishingCatchJaw = 0;
         this.fishingPitchSm = 0;
         this.fishingYawSm = 0;
         this.fishingRollSm = 0;
+        this.cafeSmileSm = 0;
+        this.cafeJawSm = 0;
+        this.cafePitchSm = 0;
+        this.cafeYawSm = 0;
+        this.cafeRollSm = 0;
+        if (this.cafeApronGroup) this.cafeApronGroup.visible = false;
         if (this.footShadow) this.footShadow.visible = true;
         this.modelHost.scale.setScalar(this.hostScale);
         this.modelHost.position.set(this.baseHostX, this.baseHostY, this.baseHostZ);
@@ -2585,7 +2698,8 @@ export class NaiwaDeskGlbDevOverlay {
       this.bobSpring.kick(-0.32);
       return;
     }
-    // Typing immediately ends laugh / 上掌下拳 combo and restores the keyboard & mouse!
+    // On interruption, start reaching for the new key under the visible
+    // stance. Further taps must not restart the release.
     if (
       performance.now() < this.laughUntilMs ||
       this.pendingPalmStanceAfterLaugh ||
@@ -2593,11 +2707,7 @@ export class NaiwaDeskGlbDevOverlay {
     ) {
       this.pendingPalmStanceAfterLaugh = false;
       this.stopLaugh();
-      if (this.palmStanceActive) {
-        this.endPalmStance();
-        this.laughAmt = 0;
-        this.laughHandTravel = 0;
-      }
+      if (this.palmStanceActive && !this.stanceRelease) this.stanceRelease = 1;
     }
     this.bobSpring.kick(-0.56);
     if (side < 0) {
@@ -2614,7 +2724,7 @@ export class NaiwaDeskGlbDevOverlay {
   }
 
   public onTapZone(_zone: 'nose' | 'chin' | 'tail' | 'head' | 'body'): void {
-    if (this.inFishingMode || this.lastPrivacyAmt > 0.08) return;
+    if (this.inFishingMode || this.inCafeMode || this.lastPrivacyAmt > 0.08) return;
     // While edge-peeking, clicking Naiwa plays the exact same 1.8s laugh voice + smile eyes + laughing teeth as standing!
     if (this.lastPeekAmt > 0.2) {
       const nowMs = performance.now();
@@ -2705,6 +2815,7 @@ export class NaiwaDeskGlbDevOverlay {
   private endPalmStance(): void {
     const wasActive = this.palmStanceActive;
     this.palmStanceActive = false;
+    this.stanceRelease = 0;
     this.palmStanceTime = 0;
     if (!wasActive) return;
     this.stanceArms?.reset();
@@ -2854,7 +2965,7 @@ export class NaiwaDeskGlbDevOverlay {
           eyeDepth?.dispose();
           domeNormals?.dispose();
         }
-        this.stanceVolume = setupStanceVolumeFromDev(rig.scene);
+        this.stanceVolume = setupStanceVolumeFromDev(rig.scene, this.deskVolume);
         this.wristPaint = installStanceWristPaintFromDev(rig.scene, this.stanceVolume);
         this.laughArmColor = installLaughArmColorFromDev(rig.scene);
 
@@ -2914,29 +3025,23 @@ export class NaiwaDeskGlbDevOverlay {
     })();
   }
 
-  /**
-   * Exact 5189 `applyPoseLayout('full')` calibration in KuroCat world space:
-   * aligns keyboard & mouse directly to Naiwa's authored fingertip & palm contacts
-   * at waist height so BOTH yellow legs & BOTH webbed frog feet stand 100% visible below!
-   */
+  /** Align the home row and mouse with the rig's fingertip and palm contacts. */
   private calibrateDeskPlacement(): void {
     if (!this.rig || !this.mouseArm || !this.keyboardArm) return;
     const desk = this.host.desk;
     const layoutId = desk.getLayoutId();
     this.calibratedLayout = layoutId;
+    this.calibratedFacingCat = desk.getOrientation() === 'cat';
     this.refreshMouseSwitches();
-    this.boardHomeId = desk.resolveKey(0x41)?.spec.id ?? desk.resolveKey(0x46)?.spec.id ?? 'a';
+    this.singleHandHome = this.calibratedFacingCat ? 'a' : 'l';
 
-    // Ensure modelHost world matrix reflects standing base position before sampling rest contacts
-    this.modelHost.scale.setScalar(this.hostScale);
-    this.modelHost.position.set(this.baseHostX, this.baseHostY, this.baseHostZ);
-    this.group.parent?.updateMatrixWorld(true);
-    this.modelHost.updateMatrixWorld(true);
-
-    const worldScale = this.modelHost.getWorldScale(this.tmpLocal).x;
-    const hostOrigin = this.modelHost.localToWorld(this.tmpOrigin.set(0, 0, 0)).clone();
-    const fingerWorld = this.modelHost.localToWorld(this.keyboardArm.contacts.finger.rest.clone());
-    const heelWorld = this.modelHost.localToWorld(this.mouseArm.contacts.palm.rest.clone());
+    // Calibrate in the neutral standing frame. At first load the adapter root
+    // has not been posed yet. Later it may already be leaning over the mouse.
+    const worldScale = this.hostScale * this.host.rootScale;
+    const hostOrigin = this.tmpOrigin.set(this.baseHostX, this.baseHostY, this.baseHostZ)
+      .multiplyScalar(this.host.rootScale).add(this.host.homePos);
+    const fingerWorld = this.keyboardArm.contacts.finger.rest.clone().multiplyScalar(worldScale).add(hostOrigin);
+    const heelWorld = this.mouseArm.contacts.palm.rest.clone().multiplyScalar(worldScale).add(hostOrigin);
 
     // Sample unshifted desk at DESK_SCALE
     const savedMousePos = desk.mouseGroup.position.clone();
@@ -2945,12 +3050,12 @@ export class NaiwaDeskGlbDevOverlay {
     desk.boardGroup.position.set(0.24, 0.015, 1.08);
     desk.deskGroup.updateMatrixWorld(true);
 
-    const keyC = desk.keyTopWorld('c', new THREE.Vector3());
     const keyF = desk.keyTopWorld('f', new THREE.Vector3());
     const keyJ = desk.keyTopWorld('j', new THREE.Vector3());
     const homeCenterX = (keyF.x + keyJ.x) * 0.5;
-    this.boardOffsetX = (hostOrigin.x + 0.024 * worldScale - homeCenterX) / this.deskScale;
-    this.boardOffsetZ = (fingerWorld.z - keyC.z + worldScale * 0.207) / this.deskScale;
+    const homeCenterZ = (keyF.z + keyJ.z) * 0.5;
+    this.boardOffsetX = (hostOrigin.x + 0.010 * worldScale - homeCenterX) / this.deskScale;
+    this.boardOffsetZ = (fingerWorld.z - homeCenterZ + worldScale * 0.283) / this.deskScale;
 
     const mouseW = desk.mouseTopWorld(new THREE.Vector3());
     this.mouseOffsetX = (heelWorld.x - mouseW.x) / this.deskScale;
@@ -2970,7 +3075,7 @@ export class NaiwaDeskGlbDevOverlay {
     const edge = desk.boardGroup.localToWorld(new THREE.Vector3(-width / 2, 0, 0));
     const separation = Math.max(0, desk.mouseTopWorld(new THREE.Vector3()).x + 0.10 - edge.x);
     this.mouseOffsetX -= separation / this.deskScale;
-    this.deskY = fingerWorld.y - keyC.y;
+    this.deskY = fingerWorld.y - keyF.y + 0.023 * worldScale;
 
     // Restore mouse position before per-frame syncDeskTransform applies final offset
     desk.mouseGroup.position.copy(savedMousePos);
@@ -2980,12 +3085,20 @@ export class NaiwaDeskGlbDevOverlay {
 
   /** Called right after `desk.update(...)` inside `KuroCatEngine3D` every frame when Naiwa is active. */
   public syncDeskTransform(deskHopY: number, peek: number): boolean {
-    if (this.disposed || !this.visible || this.inFishingMode || !this.rig || !this.mouseArm || !this.keyboardArm) {
+    if (
+      this.disposed ||
+      !this.visible ||
+      this.inFishingMode ||
+      this.inCafeMode ||
+      !this.rig ||
+      !this.mouseArm ||
+      !this.keyboardArm
+    ) {
       return false;
     }
     const desk = this.host.desk;
     const layoutId = desk.getLayoutId();
-    if (this.calibratedLayout !== layoutId) {
+    if (this.calibratedLayout !== layoutId || this.calibratedFacingCat !== (desk.getOrientation() === 'cat')) {
       this.calibrateDeskPlacement();
     }
 
@@ -3019,6 +3132,7 @@ export class NaiwaDeskGlbDevOverlay {
    */
   public updateFishingPose(fishing: Character3DFishingState): void {
     if (this.disposed) return;
+    this.deskVolume.value = 0;
     if (!fishing.active) {
       if (this.inFishingMode) {
         this.inFishingMode = false;
@@ -3060,6 +3174,10 @@ export class NaiwaDeskGlbDevOverlay {
     }
 
     if (!this.inFishingMode) {
+      if (this.inCafeMode) {
+        this.inCafeMode = false;
+        if (this.cafeApronGroup) this.cafeApronGroup.visible = false;
+      }
       this.inFishingMode = true;
       this.prevFishingPhase = fishing.phase;
       this.cancelActionCombo();
@@ -3275,6 +3393,434 @@ export class NaiwaDeskGlbDevOverlay {
     this.keyboardArm.pose(fishing.rightHandWorld, 'palm', 0.24, -0.18, -0.52, 0, dt, 0, false, true);
   }
 
+  private ensureCafeApron(
+    rig: GlbHumanoidRig,
+    apronMat?: THREE.Material,
+    strapMat?: THREE.Material,
+  ): void {
+    if (this.cafeApronGroup || !apronMat || !strapMat || !rig.bones.chest) return;
+
+    const torsoBones = [rig.bones.hips, rig.bones.spine, rig.bones.chest].filter(
+      (b): b is THREE.Bone => Boolean(b),
+    );
+    const saved = torsoBones.map((b) => ({
+      bone: b,
+      pos: b.position.clone(),
+      quat: b.quaternion.clone(),
+    }));
+    const savedHostPos = this.modelHost.position.clone();
+    const savedHostScale = this.modelHost.scale.clone();
+    const savedHostQuat = this.modelHost.quaternion.clone();
+
+    for (const b of torsoBones) {
+      const rest = rig.restPoses.get(b);
+      if (rest) {
+        b.position.copy(rest.restPos);
+        b.quaternion.copy(rest.restQuat);
+      }
+    }
+    this.modelHost.scale.setScalar(1);
+    this.modelHost.position.set(0, 0, 0);
+    this.modelHost.quaternion.identity();
+    this.modelHost.updateMatrixWorld(true);
+
+    const gridCols = 29;
+    const gridRows = 33;
+    const minX = -0.38;
+    const maxX = 0.38;
+    const minY = 0.64;
+    const maxY = 1.56;
+    const rawZ = new Float32Array(gridCols * gridRows);
+    rawZ.fill(-Infinity);
+
+    const intoHost = this.modelHost.matrixWorld.clone().invert();
+    const meshToHost = new THREE.Matrix4();
+    const pt = new THREE.Vector3();
+
+    try {
+      rig.scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        const pos = mesh.geometry?.attributes?.position;
+        if (!mesh.isMesh || !pos) return;
+        meshToHost.multiplyMatrices(intoHost, mesh.matrixWorld);
+        for (let i = 0; i < pos.count; i++) {
+          pt.fromBufferAttribute(pos, i).applyMatrix4(meshToHost);
+          if (pt.z < 0.02 || pt.y < minY || pt.y > maxY || pt.x < minX || pt.x > maxX) continue;
+          const gx = Math.min(gridCols - 1, Math.max(0, Math.round(((pt.x - minX) / (maxX - minX)) * (gridCols - 1))));
+          const gy = Math.min(gridRows - 1, Math.max(0, Math.round(((pt.y - minY) / (maxY - minY)) * (gridRows - 1))));
+          const idx = gy * gridCols + gx;
+          if (pt.z > rawZ[idx]) rawZ[idx] = pt.z;
+        }
+      });
+
+      // Fill sparse cells & take a 3x3 protective envelope so the apron never clips Naiwa's round belly!
+      const envZ = new Float32Array(gridCols * gridRows);
+      for (let gy = 0; gy < gridRows; gy++) {
+        const yNorm = gy / (gridRows - 1);
+        const fallbackCenterZ = 0.34 + Math.sin(yNorm * Math.PI) * 0.13;
+        for (let gx = 0; gx < gridCols; gx++) {
+          const xVal = minX + (gx / (gridCols - 1)) * (maxX - minX);
+          let best = -Infinity;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = Math.min(gridRows - 1, Math.max(0, gy + dy));
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = Math.min(gridCols - 1, Math.max(0, gx + dx));
+              const v = rawZ[ny * gridCols + nx];
+              if (v > best) best = v;
+            }
+          }
+          if (!Number.isFinite(best) || best < 0.05) {
+            best = Math.max(0.16, fallbackCenterZ * Math.sqrt(Math.max(0.1, 1 - (xVal / 0.44) ** 2)));
+          }
+          envZ[gy * gridCols + gx] = best;
+        }
+      }
+
+      const sampleFrontZ = (x: number, y: number): number => {
+        const fx = clamp(((x - minX) / (maxX - minX)) * (gridCols - 1), 0, gridCols - 1.0001);
+        const fy = clamp(((y - minY) / (maxY - minY)) * (gridRows - 1), 0, gridRows - 1.0001);
+        const x0 = Math.floor(fx);
+        const y0 = Math.floor(fy);
+        const tx = fx - x0;
+        const ty = fy - y0;
+        const z00 = envZ[y0 * gridCols + x0];
+        const z10 = envZ[y0 * gridCols + (x0 + 1)];
+        const z01 = envZ[(y0 + 1) * gridCols + x0];
+        const z11 = envZ[(y0 + 1) * gridCols + (x0 + 1)];
+        return mix(mix(z00, z10, tx), mix(z01, z11, tx), ty);
+      };
+
+      const hostToChest = rig.bones.chest.matrixWorld.clone().invert().multiply(this.modelHost.matrixWorld);
+      const makePatchGeo = (
+        segU: number,
+        segV: number,
+        evalHostPt: (u: number, v: number, out: THREE.Vector3) => void,
+      ): THREE.BufferGeometry => {
+        const cols = segU + 1;
+        const rows = segV + 1;
+        const positions = new Float32Array(cols * rows * 3);
+        const uvs = new Float32Array(cols * rows * 2);
+        const indices: number[] = [];
+        const tmp = new THREE.Vector3();
+
+        for (let j = 0; j < rows; j++) {
+          const v = j / segV;
+          for (let i = 0; i < cols; i++) {
+            const u = i / segU;
+            const idx = j * cols + i;
+            evalHostPt(u, v, tmp);
+            tmp.applyMatrix4(hostToChest);
+            positions[idx * 3] = tmp.x;
+            positions[idx * 3 + 1] = tmp.y;
+            positions[idx * 3 + 2] = tmp.z;
+            uvs[idx * 2] = u;
+            uvs[idx * 2 + 1] = v;
+          }
+        }
+        for (let j = 0; j < segV; j++) {
+          for (let i = 0; i < segU; i++) {
+            const a = j * cols + i;
+            const b = a + 1;
+            const c = a + cols;
+            const d = c + 1;
+            indices.push(a, b, d, a, d, c);
+          }
+        }
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+        geo.setIndex(indices);
+        geo.computeVertexNormals();
+        this.cafeApronGeos.push(geo);
+        return geo;
+      };
+
+      const apronGroup = new THREE.Group();
+      apronGroup.name = 'NaiwaCafeBaristaApron';
+
+      // 1) Tailored round-belly barista bib apron (extends cleanly below counter top y=0.47!)
+      const bibGeo = makePatchGeo(18, 14, (u, v, out) => {
+        const y = mix(0.68, 1.37, v);
+        const halfW = mix(0.285, 0.175, THREE.MathUtils.smoothstep(v, 0.0, 1.0));
+        const x = mix(-halfW, halfW, u);
+        const z = sampleFrontZ(x, y) + 0.018 + (1 - v) * 0.020;
+        out.set(x, y, z);
+      });
+      const bibMesh = new THREE.Mesh(bibGeo, apronMat);
+      bibMesh.frustumCulled = false;
+      apronGroup.add(bibMesh);
+
+      // 2) Twin warm-tan canvas shoulder straps arcing neatly up to Naiwa's neck/shoulders
+      for (const s of [-1, 1] as const) {
+        const strapGeo = makePatchGeo(2, 8, (u, v, out) => {
+          const y = mix(1.35, 1.50, v);
+          const cx = s * mix(0.135, 0.205, THREE.MathUtils.smoothstep(v, 0.0, 1.0));
+          const x = cx + (u - 0.5) * 0.044;
+          const z = sampleFrontZ(x, y) + 0.015;
+          out.set(x, y, z);
+        });
+        const strapMesh = new THREE.Mesh(strapGeo, strapMat);
+        strapMesh.frustumCulled = false;
+        apronGroup.add(strapMesh);
+      }
+
+      rig.bones.chest.add(apronGroup);
+      this.cafeApronGroup = apronGroup;
+    } finally {
+      for (const s of saved) {
+        s.bone.position.copy(s.pos);
+        s.bone.quaternion.copy(s.quat);
+      }
+      this.modelHost.position.copy(savedHostPos);
+      this.modelHost.scale.copy(savedHostScale);
+      this.modelHost.quaternion.copy(savedHostQuat);
+      this.modelHost.updateMatrixWorld(true);
+    }
+  }
+
+  /**
+   * Full expressive 3D Cat Café Barista driver for Naiwa:
+   * - Stands comfortably behind the warm wooden café counter wearing a vertex-fitted barista apron & coffee beret.
+   * - 6-phase choreography with 3-toe finger articulations: espresso grinding/tamping, gooseneck kettle pouring,
+   *   figure-8 milk pitcher frothing, brass service bell tap & proud smile, cozy waiting, and two-handed mug sipping!
+   */
+  public updateCafePose(cafe: Character3DCafeState): void {
+    if (this.disposed) return;
+    this.deskVolume.value = 0;
+    if (!cafe.active) {
+      if (this.inCafeMode) {
+        this.inCafeMode = false;
+        this.stopLaugh();
+        this.cafeSmileSm = 0;
+        this.cafeJawSm = 0;
+        this.cafePitchSm = 0;
+        this.cafeYawSm = 0;
+        this.cafeRollSm = 0;
+        if (this.cafeApronGroup) this.cafeApronGroup.visible = false;
+        if (this.footShadow) this.footShadow.visible = true;
+        this.modelHost.scale.setScalar(this.hostScale);
+        this.modelHost.position.set(this.baseHostX, this.baseHostY, this.baseHostZ);
+        this.modelHost.updateMatrixWorld(true);
+        this.calibratedLayout = null;
+        this.mouseArm?.restart();
+        this.keyboardArm?.restart();
+      }
+      return;
+    }
+    if (!this.visible) return;
+
+    if (!this.rig || !this.mouseArm || !this.keyboardArm) {
+      if (!this.loading && !this.failed) this.startLoading();
+      return;
+    }
+
+    const dt = clamp(cafe.dt || 1 / 60, 0.001, 0.05);
+    this.lastElapsed = cafe.elapsed;
+    this.lastPrivacyAmt = clamp(cafe.privacyAmt, 0, 1);
+    const rig = this.rig;
+
+    if (
+      (cafe.privacyAmt > 0.1 || catAudio.getExternalSfxVolume() <= 0.001) &&
+      this.laughAudio &&
+      !this.laughAudio.paused
+    ) {
+      this.laughAudio.pause();
+      this.laughAudio.currentTime = 0;
+    }
+
+    if (!this.inCafeMode) {
+      if (this.inFishingMode) this.inFishingMode = false;
+      this.inCafeMode = true;
+      this.cancelActionCombo();
+      this.cafeBlinkNextAt = cafe.elapsed + 2.2;
+      this.cafeBlinkTimer = -1;
+      this.cafeSmileSm = 0;
+      this.cafeJawSm = 0;
+      this.mouseArm.restart();
+      this.keyboardArm.restart();
+    }
+
+    this.ensureCafeApron(rig, cafe.apronMaterial, cafe.strapMaterial);
+    if (this.cafeApronGroup) {
+      this.cafeApronGroup.visible = true;
+    }
+    if (this.footShadow) this.footShadow.visible = false;
+
+    // Strictly incremental phase accumulators (NEVER elapsed * dynamicFreq!)
+    const breathFreq = cafe.phase === 'serving' || cafe.phase === 'sipping' ? 2.8 : 1.85;
+    this.breathPhase = (this.breathPhase + dt * breathFreq) % TWO_PI;
+    this.swayPhase = (this.swayPhase + dt * 1.15) % TWO_PI;
+    const breath = Math.sin(this.breathPhase);
+
+    // Calibrated standing barista height & depth behind the y=0.47 wooden counter
+    const cafeScale = 1.24;
+    this.modelHost.scale.setScalar(cafeScale);
+    this.modelHost.position.set(0.0, -0.34 + breath * 0.004, 0.0);
+    this.modelHost.updateMatrixWorld(true);
+
+    // Natural blinking during focused brewing phases
+    if (
+      cafe.privacyAmt < 0.1 &&
+      !cafe.isHappy &&
+      cafe.elapsed >= this.cafeBlinkNextAt &&
+      this.cafeBlinkTimer < 0
+    ) {
+      this.cafeBlinkTimer = 0;
+      this.cafeBlinkNextAt = cafe.elapsed + 3.2 + Math.random() * 3.0;
+    }
+    let blinkAmt = 0;
+    if (this.cafeBlinkTimer >= 0) {
+      this.cafeBlinkTimer += dt;
+      const p = this.cafeBlinkTimer / 0.16;
+      if (p >= 1) {
+        this.cafeBlinkTimer = -1;
+      } else {
+        blinkAmt = Math.sin(p * Math.PI);
+      }
+    }
+
+    const privacy = cafe.privacyAmt > 0.08;
+    const goalPitch = privacy ? 0.15 : cafe.leanZ * 1.45 + cafe.headPitch * 0.36;
+    const goalYaw = privacy ? 0 : cafe.leanX * 0.55 + cafe.headYaw * 0.45;
+    const goalRoll = privacy ? 0 : cafe.headRoll * 0.75 + Math.sin(this.swayPhase) * 0.018;
+    const goalSmile = privacy ? 0 : cafe.isHappy ? 1.0 : 0;
+    const goalJaw = privacy ? 0 : cafe.phase === 'sipping' ? cafe.sipPulse * 0.28 : 0;
+
+    this.cafePitchSm += (goalPitch - this.cafePitchSm) * approach(11, dt);
+    this.cafeYawSm += (goalYaw - this.cafeYawSm) * approach(10, dt);
+    this.cafeRollSm += (goalRoll - this.cafeRollSm) * approach(11, dt);
+    this.cafeSmileSm += (goalSmile - this.cafeSmileSm) * approach(14, dt);
+    this.cafeJawSm += (goalJaw - this.cafeJawSm) * approach(16, dt);
+
+    if (this.cafeApronGroup) {
+      // Counter-pitch lower bib around chest pivot (y=1.24) so it tracks the spine-weighted lower belly on forward leans!
+      this.cafeApronGroup.rotation.x = -Math.max(0, this.cafePitchSm) * 0.44;
+    }
+
+    // Track active coffee equipment / mug / served cups with Naiwa's paired eye projection shader
+    this.modelHost.worldToLocal(this.tmpLocal.copy(cafe.lookTargetWorld));
+    const desiredEyeX = cafe.isHappy && cafe.phase === 'sipping' ? 0 : clamp(this.tmpLocal.x * 0.85, -0.85, 0.85);
+    const desiredEyeY =
+      cafe.isHappy && cafe.phase === 'sipping' ? -0.15 : clamp((this.tmpLocal.y - 1.66) * 0.48, -0.82, 0.42);
+    this.smEyeX += (desiredEyeX - this.smEyeX) * approach(18, dt);
+    this.smEyeY += (desiredEyeY - this.smEyeY) * approach(18, dt);
+
+    resetBoneToRest(rig, rig.bones.hips);
+    resetBoneToRest(rig, rig.bones.spine);
+    resetBoneToRest(rig, rig.bones.chest);
+    resetBoneToRest(rig, rig.bones.neck);
+    resetBoneToRest(rig, rig.bones.head);
+
+    this.rotator.apply(
+      rig,
+      this.modelHost,
+      rig.bones.spine,
+      this.cafePitchSm * 0.48,
+      this.cafeYawSm * 0.42,
+      this.cafeRollSm * 0.40,
+    );
+    this.rotator.apply(
+      rig,
+      this.modelHost,
+      rig.bones.chest,
+      this.cafePitchSm * 0.52,
+      this.cafeYawSm * 0.50,
+      this.cafeRollSm * 0.50,
+    );
+    this.rotator.apply(
+      rig,
+      this.modelHost,
+      rig.bones.neck,
+      -this.smEyeY * 0.13 + cafe.headPitch * 0.20,
+      this.smEyeX * 0.18 + cafe.headYaw * 0.30,
+      this.cafeRollSm * 0.32,
+    );
+    this.rotator.apply(
+      rig,
+      this.modelHost,
+      rig.bones.head,
+      -this.smEyeY * 0.20 + cafe.headPitch * 0.28 + cafe.privacyAmt * 0.16,
+      this.smEyeX * 0.24 + cafe.headYaw * 0.36,
+      this.cafeRollSm * 0.46,
+    );
+
+    const smileLid = this.cafeSmileSm > 0.93 ? 1.0 : this.cafeSmileSm;
+    const lidClose = clamp(
+      Math.max(blinkAmt, cafe.privacyAmt * 0.99, smileLid),
+      0,
+      1,
+    );
+    const focus = clamp(1 - Math.max(this.cafeSmileSm * 0.92, cafe.privacyAmt), 0, 1);
+    this.face?.update(
+      this.smEyeX * focus,
+      this.smEyeY * focus,
+      lidClose,
+      clamp(this.cafeJawSm * (1 - cafe.privacyAmt), 0, 1),
+      0,
+      focus,
+      this.cafeSmileSm * (1 - cafe.privacyAmt),
+    );
+
+    this.modelHost.updateWorldMatrix(true, true);
+    this.shapeLaughElbow?.(0);
+    if (this.laughArmColor) this.laughArmColor.value = 0;
+    if (this.mouseArm.digits) this.mouseArm.digits.cradle = 0;
+    if (this.keyboardArm.digits) this.keyboardArm.digits.cradle = 0;
+
+    if (privacy) {
+      for (const arm of [this.mouseArm, this.keyboardArm]) {
+        const s = arm.side;
+        this.tmpTarget.set(s * 0.32, 0.53, 0.52);
+        arm.digits?.restOnCounter(dt);
+        arm.pose(this.tmpTarget, 'palm', -0.26, -s * 0.16, -s * 0.10, 0, dt, 0, false, true);
+      }
+      return;
+    }
+
+    if (cafe.phase === 'grinding') {
+      // Viewer-left hand grips & tamps portafilter; viewer-right hand steadies on oak counter
+      this.mouseArm.digits?.gripCafeHandle(dt);
+      this.mouseArm.pose(cafe.leftHandWorld, 'palm', 0.12, 0.18, 0.42, 0, dt, 0, false, true);
+      this.keyboardArm.digits?.restOnCounter(dt);
+      this.keyboardArm.pose(cafe.rightHandWorld, 'palm', -0.28, -0.18, -0.10, 0, dt, 0, false, true);
+    } else if (cafe.phase === 'pouring') {
+      // Viewer-left hand rests on counter; viewer-right hand holds & tilts copper gooseneck kettle handle!
+      this.mouseArm.digits?.restOnCounter(dt);
+      this.mouseArm.pose(cafe.leftHandWorld, 'palm', -0.28, 0.18, 0.10, 0, dt, 0, false, true);
+      this.keyboardArm.digits?.gripCafeHandle(dt);
+      this.keyboardArm.pose(cafe.rightHandWorld, 'palm', 0.22, -0.20, -0.56, 0, dt, 0, false, true);
+    } else if (cafe.phase === 'frothing') {
+      // Viewer-left hand grips steel milk pitcher handle pouring microfoam latte art; viewer-right steadies!
+      this.mouseArm.digits?.gripCafeHandle(dt);
+      this.mouseArm.pose(cafe.leftHandWorld, 'palm', 0.22, 0.20, 0.56, 0, dt, 0, false, true);
+      this.keyboardArm.digits?.restOnCounter(dt);
+      this.keyboardArm.pose(cafe.rightHandWorld, 'palm', -0.28, -0.18, -0.10, 0, dt, 0, false, true);
+    } else if (cafe.phase === 'serving') {
+      // Viewer-right hand crisp-taps the brass service bell plunger then guides cup toward right tray!
+      this.mouseArm.digits?.restOnCounter(dt);
+      this.mouseArm.pose(cafe.leftHandWorld, 'palm', -0.24, 0.16, 0.12, 0, dt, 0, false, true);
+      if (cafe.bellTapAmt > 0.05) {
+        this.keyboardArm.digits?.tapCafeBell(dt, cafe.bellTapAmt);
+        this.keyboardArm.pose(cafe.rightHandWorld, 'finger', -0.18, -0.22, -0.12, 0, dt, 0, false, true);
+      } else {
+        this.keyboardArm.digits?.restOnCounter(dt);
+        this.keyboardArm.pose(cafe.rightHandWorld, 'palm', -0.20, -0.24, -0.18, 0, dt, 0, false, true);
+      }
+    } else if (cafe.phase === 'sipping') {
+      // Both cupped caramel 3-toe hands warmly cradle the steaming mug right in front of Naiwa!
+      this.mouseArm.digits?.cradleCafeMug(dt);
+      this.mouseArm.pose(cafe.leftHandWorld, 'palm', 0.34, 0.24, 0.64, 0.25, dt, 0, false, true);
+      this.keyboardArm.digits?.cradleCafeMug(dt);
+      this.keyboardArm.pose(cafe.rightHandWorld, 'palm', 0.34, -0.24, -0.64, 0.25, dt, 0, false, true);
+    } else {
+      // Cozy waiting behind the full 3-cup bar
+      this.mouseArm.digits?.restOnCounter(dt);
+      this.mouseArm.pose(cafe.leftHandWorld, 'palm', -0.28, 0.16, 0.10, 0, dt, 0, false, true);
+      this.keyboardArm.digits?.restOnCounter(dt);
+      this.keyboardArm.pose(cafe.rightHandWorld, 'palm', -0.28, -0.16, -0.10, 0, dt, 0, false, true);
+    }
+  }
+
   private playFishingCatchLaugh(): void {
     const vol = catAudio.getExternalSfxVolume();
     if (vol <= 0.001) return;
@@ -3294,9 +3840,11 @@ export class NaiwaDeskGlbDevOverlay {
       if (!this.loading && !this.failed) this.startLoading();
       return false;
     }
-    if (this.inFishingMode) {
+    if (this.inFishingMode || this.inCafeMode) {
       this.inFishingMode = false;
+      this.inCafeMode = false;
       this.calibratedLayout = null;
+      if (this.cafeApronGroup) this.cafeApronGroup.visible = false;
       if (this.footShadow) this.footShadow.visible = true;
     }
 
@@ -3373,23 +3921,28 @@ export class NaiwaDeskGlbDevOverlay {
       if (this.palmStanceActive) {
         const stanceDt = clamp((nowMs - this.palmStanceLastNowMs) * 0.001, 0, 0.06);
         this.palmStanceLastNowMs = nowMs;
-        this.palmStanceTime += stanceDt;
-        if (this.palmStanceTime >= PALM_STANCE_DURATION) {
-          this.endPalmStance();
+        if (this.stanceRelease > 0) {
+          this.stanceRelease = Math.max(0, this.stanceRelease - dt / 0.26);
+          if (!this.stanceRelease) this.endPalmStance();
+        } else {
+          this.palmStanceTime += stanceDt;
+          if (this.palmStanceTime >= PALM_STANCE_DURATION) this.endPalmStance();
         }
       }
     }
 
     // Exact 5189 polish-v2 stance envelope & morph weights
     const smooth = THREE.MathUtils.smoothstep;
-    const tStance = this.palmStanceActive ? this.palmStanceTime : 0;
-    const stance = this.palmStanceActive ? smooth(tStance, 0.14, 0.82) * (1 - smooth(tStance, 3.90, 4.72)) : 0;
-    const step = this.palmStanceActive ? smooth(tStance, 0.26, 0.70) * (1 - smooth(tStance, 4.02, 4.65)) : 0;
-    const palm = this.palmStanceActive ? smooth(tStance, 0.13, 0.69) * (1 - smooth(tStance, 3.90, 4.65)) : 0;
+    const tStance = this.palmStanceTime;
+    const hold = this.stanceRelease > 0 ? smooth(this.stanceRelease, 0, 1) : 1;
+    const stance = hold * smooth(tStance, 0.14, 0.82) * (1 - smooth(tStance, 3.90, 4.72));
+    const step = hold * smooth(tStance, 0.26, 0.70) * (1 - smooth(tStance, 4.02, 4.65));
+    const raised = smooth(tStance, 0.13, 0.69) * (1 - smooth(tStance, 3.90, 4.65));
+    const palm = hold * raised;
     if (this.stanceVolume) this.stanceVolume.value = Math.max(stance, palm);
     this.setStanceArmContour?.(palm);
     const gather = this.palmStanceActive
-      ? 0.42 * smooth(tStance, 0.04, 0.16) * (1 - smooth(palm, 0.01, 0.22)) * (1 - smooth(tStance, 3.90, 4.65))
+      ? 0.42 * hold * smooth(tStance, 0.04, 0.16) * (1 - smooth(raised, 0.01, 0.22)) * (1 - smooth(tStance, 3.90, 4.65))
       : 0;
     for (const shape of this.stanceArmShapes) {
       shape.weights[shape.palm] = palm;
@@ -3445,7 +3998,7 @@ export class NaiwaDeskGlbDevOverlay {
     const hideDeskForAction =
       laughingNow ||
       this.pendingPalmStanceAfterLaugh ||
-      this.palmStanceActive ||
+      (this.palmStanceActive && !this.stanceRelease) ||
       this.laughAmt > 0.02 ||
       this.laughHandTravel > 0.02;
     const knitHideDesk =
@@ -3502,6 +4055,7 @@ export class NaiwaDeskGlbDevOverlay {
 
     // Gaze & eyes: rotate screen cursor vector into Naiwa's head frame when tilted sideways in Edge-Peek!
     const knitAmt = !hideDeskForAction && peek < 0.15 && state.privacyAmt <= 0.08 ? clamp(state.knitAmt, 0, 1) : 0;
+    this.deskVolume.value = 1 - Math.max(centerMix, palm, knitAmt, peek);
     const knitGlance = clamp(state.knitGlanceAmt, 0, 1);
     const knitFocus = knitAmt * (1 - knitGlance);
     const rawLookX = this.palmStanceActive ? 0 : clamp(state.lookX, -1, 1);
@@ -3543,28 +4097,26 @@ export class NaiwaDeskGlbDevOverlay {
     if (pawKeys.left) this.leftLastKeyId = pawKeys.left;
     if (pawKeys.right) this.rightLastKeyId = pawKeys.right;
 
-    // 5189 forward reach lean for far keyboard rows (+ wide board '6' bonus; disabled in Edge-Peek)
+    // Let the hands lead. Carry the shoulders forward for the far rows,
+    // then settle back more slowly so alternating rows don't pump the head.
     let goalLean = 0;
     if (!hideDeskForAction && peek < 0.15) {
-      for (const [isL, keyId] of [
-        [true, state.leftPawMode === 'key' ? pawKeys.left : null],
-        [false, state.rightPawMode === 'key' ? pawKeys.right : null],
-      ] as const) {
+      for (const keyId of [
+        state.leftPawMode === 'key' ? pawKeys.left : null,
+        state.rightPawMode === 'key' ? pawKeys.right : null,
+      ]) {
         if (!keyId) continue;
         this.host.desk.keyTopWorld(keyId, this.tmpKey);
         this.modelHost.worldToLocal(this.tmpLocal.copy(this.tmpKey));
-        goalLean = Math.max(
-          goalLean,
-          0.24 * THREE.MathUtils.smoothstep(this.tmpLocal.z, 0.47, 0.69) +
-            0.30 * THREE.MathUtils.smoothstep(this.tmpLocal.z, 0.66, 0.87),
-        );
-        const layout = this.host.desk.getLayoutId();
-        if (isL && (layout === '98' || layout === '108') && keyId === '6') {
-          goalLean += 0.10;
-        }
+        const depth = this.tmpLocal.z;
+        // The innermost function keys need extra reach on deep layouts.
+        const extra = smooth(depth, 0.80, 0.86) * (1 - smooth(Math.abs(this.tmpLocal.x), 0.06, 0.24));
+        goalLean = Math.max(goalLean, 0.20 * smooth(depth, 0.47, 0.69) +
+          0.29 * smooth(depth, 0.66, 0.87) + 0.06 * extra);
       }
     }
-    this.reachLean += (goalLean - this.reachLean) * approach(18, dt);
+    const leanRate = hideDeskForAction ? 18 : goalLean > this.reachLean ? 12 : 7;
+    this.reachLean = THREE.MathUtils.damp(this.reachLean, goalLean, leanRate, dt);
 
     const peekGiggleNow = peek > 0.2 && nowMs < this.peekGiggleUntilMs;
     const peekGiggleElapsed = peekGiggleNow ? Math.max(0, (nowMs - this.peekGiggleStartMs) * 0.001) : 0;
@@ -3584,7 +4136,7 @@ export class NaiwaDeskGlbDevOverlay {
     const laughPitch = this.laughAmt * (0.055 + 0.44 * laughWave + 0.20 * (this.laughJaw - this.laughPulse));
     const laughRoll = this.laughAmt * Math.sin(this.laughPhase) * 0.048;
     const sleepBow = state.sleepAmt * 0.22 * (1 - centerMix) * (1 - peek);
-    const forwardLean = this.reachLean + sleepBow + knitPitch * 0.72 + breath * 0.005 * (1 - stance) - bob * 0.016 * (1 - stance);
+    const forwardLean = sleepBow + knitPitch * 0.72 + (this.reachLean + breath * 0.005 - bob * 0.016) * (1 - stance);
     const targetTurn = this.bothHandsOnKeys && !hideDeskForAction && peek < 0.15 && knitAmt < 0.05 ? 0.025 * (1 - this.laughAmt) : 0;
     this.typingTurn = THREE.MathUtils.damp(this.typingTurn, targetTurn, 11, dt);
 
@@ -3608,7 +4160,7 @@ export class NaiwaDeskGlbDevOverlay {
       rig,
       this.modelHost,
       rig.bones.neck,
-      -this.smLookY * 0.12 + laughPitch * 0.24 - peek * 0.03 + knitFocus * 0.08,
+      -this.smLookY * 0.12 - this.reachLean * 0.32 + laughPitch * 0.24 - peek * 0.03 + knitFocus * 0.08,
       this.smLookX * 0.16 - palm * 0.075,
       this.smLeanX * 0.08 + peekGiggleWiggle * 0.3 + knitRoll * 0.35,
     );
@@ -3665,17 +4217,20 @@ export class NaiwaDeskGlbDevOverlay {
     const tapStart = isLeftViewer ? this.leftTapStart : this.rightTapStart;
     const landedAt = isLeftViewer ? this.leftLandedAt : this.rightLandedAt;
     const privacyActive = state.privacyAmt > 0.08;
-    const typing = !privacyActive && !this.palmStanceActive && peekAmt < 0.15 && mode === 'key' && Boolean(keyId);
+    const holdingStance = this.palmStanceActive && !this.stanceRelease;
+    const typing = !privacyActive && !holdingStance && peekAmt < 0.15 && mode === 'key' && Boolean(keyId);
+    const gamepad = mode === 'gamepad' && !holdingStance;
     const mousing =
       isLeftViewer &&
       peekAmt < 0.15 &&
-      (this.palmStanceActive || (!privacyActive && mode === 'mouse') || (!this.bothHandsOnKeys && mode !== 'key'));
+      (holdingStance || (!privacyActive && mode === 'mouse') ||
+        (!this.bothHandsOnKeys && (mode === 'rest' || mode === 'privacy')));
     const digits = controller.digits;
     const desk = this.host.desk;
 
     const restKey = this.bothHandsOnKeys
-      ? desk.resolveKey(isLeftViewer ? 0x4a : 0x46)?.spec.id ?? this.boardHomeId
-      : this.boardHomeId;
+      ? (isLeftViewer === this.calibratedFacingCat ? 'j' : 'f')
+      : this.singleHandHome;
     const activeKey = typing && keyId ? keyId : restKey;
 
     let pitch = mousing ? 0 : typing ? -0.255 : -0.398;
@@ -3796,9 +4351,11 @@ export class NaiwaDeskGlbDevOverlay {
           this.tmpTarget.y -= 0.005;
         }
       }
-    } else if (mode === 'gamepad') {
+    } else if (gamepad) {
       this.tmpTarget.copy(isLeftViewer ? state.leftPawWorld : state.rightPawWorld);
-      pitch = -0.1;
+      pitch = -0.16;
+      yaw = -side * 0.31;
+      roll = -side * 0.08;
     } else {
       if (activeKey && desk.getKeyById(activeKey)) {
         desk.keyTopWorld(activeKey, this.tmpTarget);
@@ -3817,7 +4374,10 @@ export class NaiwaDeskGlbDevOverlay {
 
       if (typing && activeKey) {
         const age = Math.max(0, state.elapsed - tapStart);
-        const up = Math.sin(Math.PI * THREE.MathUtils.smoothstep(age + 0.010, 0, 0.135));
+        // Smaller, quicker lifts for a burst. Keep the same full press at the bottom.
+        const burst = THREE.MathUtils.smoothstep(state.typingEnergy, 0.45, 1);
+        const phase = THREE.MathUtils.smoothstep(age + 0.010, 0, 0.135 - 0.042 * burst);
+        const up = (1 - 0.36 * burst) * Math.sin(Math.PI * phase);
         const tapHeld = isDown || landedAt < 0 || state.elapsed < landedAt + 0.030;
         const released = tapHeld ? 0 : THREE.MathUtils.smoothstep(state.elapsed - (landedAt + 0.030), 0, 0.075);
         this.tmpTarget.y += 0.001 + 0.068 * up + 0.021 * released;
@@ -3870,10 +4430,10 @@ export class NaiwaDeskGlbDevOverlay {
       typing && !laughingNow
         ? handProgress * (1 - THREE.MathUtils.smoothstep(state.elapsed - tapStart, 0, 0.26))
         : handProgress;
-    const stanceEmbrace = this.palmStanceActive
+    const stanceEmbrace = holdingStance
       ? 1 - THREE.MathUtils.smoothstep(this.palmStanceTime, 3.9, 4.65)
       : 0;
-    const embrace = this.palmStanceActive ? stanceEmbrace : laughEmbrace;
+    const embrace = holdingStance ? stanceEmbrace : laughEmbrace;
     // Fade tangential cradle smoothly over 0.16s at the start of 上掌下拳 so hands never snap
     const cradle = this.palmStanceActive
       ? laughEmbrace * (1 - THREE.MathUtils.smoothstep(this.palmStanceTime, 0, 0.16))
@@ -3886,7 +4446,7 @@ export class NaiwaDeskGlbDevOverlay {
       }
     }
 
-    if (this.palmStanceActive && embrace > 0.001) {
+    if (holdingStance && embrace > 0.001) {
       controller.bellySurface(this.tmpBelly);
       this.tmpBelly.x += side * 0.022;
       this.tmpBelly.z += 0.046;
@@ -3908,7 +4468,8 @@ export class NaiwaDeskGlbDevOverlay {
     }
 
     if (digits) digits.cradle = cradle;
-    if (this.palmStanceActive && embrace > 0.5) digits?.relax(embrace, dt);
+    if (holdingStance && embrace > 0.5) digits?.relax(embrace, dt);
+    else if (gamepad) digits?.relax(0.85, dt);
     else if (!mousing && !typing) digits?.restOnKey(dt);
     else if (mousing) digits?.mouse(digitButton, dt, useGrip);
 
@@ -3921,17 +4482,19 @@ export class NaiwaDeskGlbDevOverlay {
         (1 - embrace)
       : 0;
 
+    // Clear the back row as the fist opens on the way down from a stance.
+    const returnLift = this.stanceRelease > 0 ? Math.sin(Math.PI * palmAmount) * 0.14 * worldScale : 0;
     controller.pose(
       this.tmpTarget,
-      this.palmStanceActive && embrace > 0.5 ? 'palm' : useGrip ? 'grip' : mousing && !digitButton ? 'palm' : 'finger',
+      holdingStance && embrace > 0.5 ? 'palm' : useGrip ? 'grip' : mousing && !digitButton ? 'palm' : 'finger',
       pitch,
       yaw,
       roll,
       embrace,
       dt,
-      departure,
-      !mousing,
-      false,
+      departure + returnLift,
+      !mousing && !gamepad,
+      gamepad && !laughingNow && embrace < 0.001,
       cradle,
     );
 
@@ -4118,6 +4681,14 @@ export class NaiwaDeskGlbDevOverlay {
     this.laughArmColor = null;
     this.stanceArmShapes = [];
     this.mouseSwitches = null;
+    if (this.cafeApronGroup) {
+      this.cafeApronGroup.removeFromParent();
+      this.cafeApronGroup = null;
+    }
+    for (const g of this.cafeApronGeos) {
+      g.dispose();
+    }
+    this.cafeApronGeos.length = 0;
     if (this.accessoryFit) {
       // Detach accessory mounts before disposing GLB hierarchy so external AccessoryStage3D groups stay intact
       this.accessoryFit.headTopMount.removeFromParent();

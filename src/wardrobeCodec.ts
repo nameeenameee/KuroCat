@@ -12,6 +12,7 @@ import type {
   Glb3DSpec,
   PlazaAdoptPackage,
   PlazaCharacterKind,
+  PlazaCharacterType,
   Procedural3DSpec,
   Sprite2DSpec,
 } from './wardrobeTypes';
@@ -319,6 +320,16 @@ export function normalizeAdoptPackage(raw: unknown, plazaBaseUrl = DEFAULT_PLAZA
           ? 'glb_3d'
           : 'parametric_cat';
 
+  const rawCharType = String(obj.characterType || '').trim().toLowerCase();
+  const characterType: PlazaCharacterType | undefined =
+    rawCharType === 'cat' ||
+    rawCharType === 'animal' ||
+    rawCharType === 'anime' ||
+    rawCharType === 'mascot' ||
+    rawCharType === 'meme'
+      ? rawCharType
+      : undefined;
+
   const hasParts2D = Boolean(customParts2D && Object.keys(customParts2D).length > 0);
   const hasParts3D = Boolean(customParts3D && Object.keys(customParts3D).length > 0);
   const codeMode: CatDimension | null = shortCode.startsWith('KC2D-')
@@ -365,6 +376,7 @@ export function normalizeAdoptPackage(raw: unknown, plazaBaseUrl = DEFAULT_PLAZA
     schemaVersion: 1,
     kind: 'kurocat_skin_package',
     characterKind,
+    ...(characterType ? { characterType } : {}),
     shortCode,
     id,
     title,

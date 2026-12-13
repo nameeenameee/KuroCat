@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "KuroCat",
-  "version": "5.2.3-custom.1",
+  "version": "5.2.4",
   "identifier": "com.kurocat.pet",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -16,7 +16,7 @@
       {
         "label": "main",
         "title": "KuroCat",
-        "width": 480,
+        "width": 420,
         "height": 440,
         "resizable": false,
         "decorations": false,

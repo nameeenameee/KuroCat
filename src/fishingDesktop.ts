@@ -27,6 +27,7 @@ function traceRoundRectPath(
   ctx.closePath();
 }
 import {
+  ALL_FISHING_CATCH_IDS,
   CASUAL_BITE_WAIT_MIN_S,
   CROWN_BONUS_CASTS,
   FISHING_STORAGE_KEY,
@@ -54,6 +55,10 @@ import {
   type FishingTreatFlavor,
   type FishingVisualBounds,
 } from './fishingTypes';
+import {
+  AQUARIUM_SPECIES_MAP,
+  isLiveAquariumSpeciesId,
+} from './aquariumTypes';
 import {
   createCatchModelsBundle,
   drawCatchMiniIcon,
@@ -182,13 +187,13 @@ const FISH_CATALOG: readonly FishSpec[] = [
     nameKey: 'fishing.catch_drumstick_name',
     shortNameKey: 'fishing.catch_drumstick_short',
     emoji: '🍗',
-    chance: 0.5,
-    luckyChance: 0.36,
-    chanceLabel: '50%',
+    chance: 0.238,
+    luckyChance: 0.155,
+    chanceLabel: '',
     rarity: 'common',
     rarityKey: 'fishing.rarity_common',
     behavior: 'smooth',
-    difficulty: 26,
+    difficulty: 24,
     minCm: 14,
     maxCm: 22,
     treatIngredient: 'chicken',
@@ -196,17 +201,35 @@ const FISH_CATALOG: readonly FishSpec[] = [
     descKey: 'fishing.catch_drumstick_desc',
   },
   {
+    id: 'puffer',
+    nameKey: 'fishing.catch_puffer_name',
+    shortNameKey: 'fishing.catch_puffer_short',
+    emoji: '🐡',
+    chance: 0.18,
+    luckyChance: 0.15,
+    chanceLabel: '',
+    rarity: 'common',
+    rarityKey: 'fishing.rarity_common',
+    behavior: 'smooth',
+    difficulty: 28,
+    minCm: 14,
+    maxCm: 24,
+    treatIngredient: 'chicken',
+    calloutKey: 'fishing.catch_puffer_callout',
+    descKey: 'fishing.catch_puffer_desc',
+  },
+  {
     id: 'salmon',
     nameKey: 'fishing.catch_salmon_name',
     shortNameKey: 'fishing.catch_salmon_short',
     emoji: '🍣',
-    chance: 0.35,
-    luckyChance: 0.42,
-    chanceLabel: '35%',
-    rarity: 'uncommon',
-    rarityKey: 'fishing.rarity_uncommon',
+    chance: 0.18,
+    luckyChance: 0.17,
+    chanceLabel: '',
+    rarity: 'common',
+    rarityKey: 'fishing.rarity_common',
     behavior: 'mixed',
-    difficulty: 44,
+    difficulty: 36,
     minCm: 32,
     maxCm: 68,
     treatIngredient: 'salmon',
@@ -214,22 +237,94 @@ const FISH_CATALOG: readonly FishSpec[] = [
     descKey: 'fishing.catch_salmon_desc',
   },
   {
+    id: 'turtle',
+    nameKey: 'fishing.catch_turtle_name',
+    shortNameKey: 'fishing.catch_turtle_short',
+    emoji: '🐢',
+    chance: 0.11,
+    luckyChance: 0.12,
+    chanceLabel: '',
+    rarity: 'uncommon',
+    rarityKey: 'fishing.rarity_uncommon',
+    behavior: 'smooth',
+    difficulty: 38,
+    minCm: 18,
+    maxCm: 34,
+    treatIngredient: 'chicken',
+    calloutKey: 'fishing.catch_turtle_callout',
+    descKey: 'fishing.catch_turtle_desc',
+  },
+  {
+    id: 'koi',
+    nameKey: 'fishing.catch_koi_name',
+    shortNameKey: 'fishing.catch_koi_short',
+    emoji: '🎏',
+    chance: 0.10,
+    luckyChance: 0.12,
+    chanceLabel: '',
+    rarity: 'uncommon',
+    rarityKey: 'fishing.rarity_uncommon',
+    behavior: 'mixed',
+    difficulty: 42,
+    minCm: 22,
+    maxCm: 48,
+    treatIngredient: 'salmon',
+    calloutKey: 'fishing.catch_koi_callout',
+    descKey: 'fishing.catch_koi_desc',
+  },
+  {
+    id: 'octopus',
+    nameKey: 'fishing.catch_octopus_name',
+    shortNameKey: 'fishing.catch_octopus_short',
+    emoji: '🐙',
+    chance: 0.07,
+    luckyChance: 0.08,
+    chanceLabel: '',
+    rarity: 'uncommon',
+    rarityKey: 'fishing.rarity_uncommon',
+    behavior: 'mixed',
+    difficulty: 46,
+    minCm: 14,
+    maxCm: 28,
+    treatIngredient: 'salmon',
+    calloutKey: 'fishing.catch_octopus_callout',
+    descKey: 'fishing.catch_octopus_desc',
+  },
+  {
     id: 'lobster',
     nameKey: 'fishing.catch_lobster_name',
     shortNameKey: 'fishing.catch_lobster_short',
     emoji: '🦞',
-    chance: 0.14,
-    luckyChance: 0.2,
-    chanceLabel: '14%',
+    chance: 0.05,
+    luckyChance: 0.06,
+    chanceLabel: '',
     rarity: 'epic',
     rarityKey: 'fishing.rarity_epic',
     behavior: 'dart',
-    difficulty: 62,
+    difficulty: 58,
     minCm: 24,
     maxCm: 46,
     treatIngredient: 'lobster',
     calloutKey: 'fishing.catch_lobster_callout',
     descKey: 'fishing.catch_lobster_desc',
+  },
+  {
+    id: 'crab',
+    nameKey: 'fishing.catch_crab_name',
+    shortNameKey: 'fishing.catch_crab_short',
+    emoji: '🦀',
+    chance: 0.03,
+    luckyChance: 0.05,
+    chanceLabel: '',
+    rarity: 'epic',
+    rarityKey: 'fishing.rarity_epic',
+    behavior: 'mixed',
+    difficulty: 56,
+    minCm: 16,
+    maxCm: 28,
+    treatIngredient: 'lobster',
+    calloutKey: 'fishing.catch_crab_callout',
+    descKey: 'fishing.catch_crab_desc',
   },
   {
     id: 'crown',
@@ -248,6 +343,114 @@ const FISH_CATALOG: readonly FishSpec[] = [
     treatIngredient: null,
     calloutKey: 'fishing.catch_crown_callout',
     descKey: 'fishing.catch_crown_desc',
+  },
+  {
+    id: 'diamond_crown',
+    nameKey: 'fishing.catch_diamond_crown_name',
+    shortNameKey: 'fishing.catch_diamond_crown_short',
+    emoji: '💎',
+    chance: 0.002,
+    luckyChance: 0.005,
+    chanceLabel: '',
+    rarity: 'legendary',
+    rarityKey: 'fishing.rarity_legendary',
+    behavior: 'legend',
+    difficulty: 72,
+    minCm: 16,
+    maxCm: 19,
+    treatIngredient: null,
+    calloutKey: 'fishing.catch_diamond_crown_callout',
+    descKey: 'fishing.catch_diamond_crown_desc',
+  },
+  {
+    id: 'arowana',
+    nameKey: 'fishing.catch_arowana_name',
+    shortNameKey: 'fishing.catch_arowana_short',
+    emoji: '🐉',
+    chance: 0.01,
+    luckyChance: 0.02,
+    chanceLabel: '',
+    rarity: 'legendary',
+    rarityKey: 'fishing.rarity_legendary',
+    behavior: 'dart',
+    difficulty: 66,
+    minCm: 58,
+    maxCm: 108,
+    treatIngredient: 'lobster',
+    calloutKey: 'fishing.catch_arowana_callout',
+    descKey: 'fishing.catch_arowana_desc',
+  },
+  {
+    id: 'manta',
+    nameKey: 'fishing.catch_manta_name',
+    shortNameKey: 'fishing.catch_manta_short',
+    emoji: '🌌',
+    chance: 0.008,
+    luckyChance: 0.016,
+    chanceLabel: '',
+    rarity: 'legendary',
+    rarityKey: 'fishing.rarity_legendary',
+    behavior: 'mixed',
+    difficulty: 68,
+    minCm: 110,
+    maxCm: 220,
+    treatIngredient: 'lobster',
+    calloutKey: 'fishing.catch_manta_callout',
+    descKey: 'fishing.catch_manta_desc',
+  },
+  {
+    id: 'narwhal',
+    nameKey: 'fishing.catch_narwhal_name',
+    shortNameKey: 'fishing.catch_narwhal_short',
+    emoji: '🦄',
+    chance: 0.005,
+    luckyChance: 0.012,
+    chanceLabel: '',
+    rarity: 'legendary',
+    rarityKey: 'fishing.rarity_legendary',
+    behavior: 'dart',
+    difficulty: 70,
+    minCm: 95,
+    maxCm: 175,
+    treatIngredient: 'salmon',
+    calloutKey: 'fishing.catch_narwhal_callout',
+    descKey: 'fishing.catch_narwhal_desc',
+  },
+  {
+    id: 'angler',
+    nameKey: 'fishing.catch_angler_name',
+    shortNameKey: 'fishing.catch_angler_short',
+    emoji: '🏮',
+    chance: 0.005,
+    luckyChance: 0.012,
+    chanceLabel: '',
+    rarity: 'legendary',
+    rarityKey: 'fishing.rarity_legendary',
+    behavior: 'dart',
+    difficulty: 70,
+    minCm: 24,
+    maxCm: 46,
+    treatIngredient: 'lobster',
+    calloutKey: 'fishing.catch_angler_callout',
+    descKey: 'fishing.catch_angler_desc',
+  },
+  {
+    id: 'oarfish',
+    nameKey: 'fishing.catch_oarfish_name',
+    shortNameKey: 'fishing.catch_oarfish_short',
+    emoji: '🐲',
+    chance: 0.002,
+    luckyChance: 0.01,
+    chanceLabel: '',
+    rarity: 'legendary',
+    rarityKey: 'fishing.rarity_legendary',
+    behavior: 'legend',
+    difficulty: 74,
+    minCm: 180,
+    maxCm: 360,
+    treatIngredient: 'lobster',
+    calloutKey: 'fishing.catch_oarfish_callout',
+    descKey: 'fishing.catch_oarfish_desc',
   },
 ];
 
@@ -311,8 +514,17 @@ function getTestCatchLabel(id: FishingCatchId | null): string {
       return t('fishing.test_item_lobster');
     case 'crown':
       return t('fishing.test_item_crown');
-    default:
+    case 'diamond_crown':
+      return t('fishing.test_item_diamond_crown');
+    case null:
       return t('fishing.test_random');
+    default: {
+      if (isLiveAquariumSpeciesId(id)) {
+        const sp = AQUARIUM_SPECIES_MAP[id];
+        return `${sp.emoji} ${sp.shortZh}`;
+      }
+      return t('fishing.test_random');
+    }
   }
 }
 
@@ -621,7 +833,7 @@ class FishingAudio {
         osc.start(t + 0.03 + i * 0.055);
         osc.stop(t + 0.26 + i * 0.055);
       });
-    } else if (id === 'salmon') {
+    } else if (id === 'salmon' || id === 'puffer' || id === 'turtle' || id === 'koi' || id === 'octopus') {
       [0, 0.11, 0.23].forEach((off, idx) => {
         const src = c.createBufferSource();
         src.buffer = this.getNoiseBuffer(c);
@@ -649,7 +861,7 @@ class FishingAudio {
         osc.start(t + off);
         osc.stop(t + off + 0.11);
       });
-    } else if (id === 'lobster') {
+    } else if (id === 'lobster' || id === 'crab') {
       [0, 0.105].forEach((off, idx) => {
         const osc = c.createOscillator();
         const g = c.createGain();
@@ -943,6 +1155,7 @@ class FishingWorld3D {
   private corkMat!: THREE.MeshStandardMaterial;
   private reelLightMat!: THREE.MeshStandardMaterial;
   private reelDarkMat!: THREE.MeshStandardMaterial;
+  private reelAccentMat!: THREE.MeshStandardMaterial;
   private reelSpoolMat!: THREE.MeshStandardMaterial;
   private reelKnobMat!: THREE.MeshStandardMaterial;
   public readonly reelGroup = new THREE.Group();
@@ -950,9 +1163,11 @@ class FishingWorld3D {
   private reelCrankKnob!: THREE.Mesh;
   private rodTipGlow!: THREE.Mesh;
   private rodTipMat!: THREE.MeshBasicMaterial;
+  private diamondTipGem!: THREE.Mesh;
   private goldTipHalo!: THREE.Mesh;
+  private goldTipHaloMat!: THREE.MeshBasicMaterial;
   private bobberTopMat!: THREE.MeshStandardMaterial;
-  private goldRod = false;
+  private rodTier: 'normal' | 'gold' | 'diamond' = 'normal';
   private lineMesh!: THREE.Line;
   private lineGeo!: THREE.BufferGeometry;
   private lineMat!: THREE.LineBasicMaterial;
@@ -1044,9 +1259,11 @@ class FishingWorld3D {
     this.root.visible = false;
     this.hatGroup.visible = false;
     this.catchBundle.wearableCrown.visible = false;
+    this.catchBundle.wearableDiamondCrown.visible = false;
 
     this.headMount.add(this.hatGroup);
     this.headMount.add(this.catchBundle.wearableCrown);
+    this.headMount.add(this.catchBundle.wearableDiamondCrown);
     this.scene.add(this.root);
   }
 
@@ -1762,6 +1979,7 @@ class FishingWorld3D {
     });
     this.reelLightMat = metalLight;
     this.reelDarkMat = metalDark;
+    this.reelAccentMat = goldMat;
     this.reelSpoolMat = lineSpoolMat;
     this.reelKnobMat = knobMat;
 
@@ -1843,14 +2061,23 @@ class FishingWorld3D {
     this.rodTipGlow = new THREE.Mesh(new THREE.SphereGeometry(0.022, 8, 8), this.rodTipMat);
     this.root.add(this.rodTipGlow);
 
+    this.diamondTipGem = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.044, 0),
+      new THREE.MeshBasicMaterial({ color: '#f0f9ff' }),
+    );
+    this.diamondTipGem.scale.set(0.82, 1.35, 0.82);
+    this.diamondTipGem.visible = false;
+    this.root.add(this.diamondTipGem);
+
+    this.goldTipHaloMat = new THREE.MeshBasicMaterial({
+      color: '#fde047',
+      transparent: true,
+      opacity: 0.36,
+      depthWrite: false,
+    });
     this.goldTipHalo = new THREE.Mesh(
       new THREE.SphereGeometry(0.058, 12, 10),
-      new THREE.MeshBasicMaterial({
-        color: '#fde047',
-        transparent: true,
-        opacity: 0.36,
-        depthWrite: false,
-      }),
+      this.goldTipHaloMat,
     );
     this.goldTipHalo.visible = false;
     this.root.add(this.goldTipHalo);
@@ -1917,8 +2144,9 @@ class FishingWorld3D {
     this.hatGroup.rotation.set(-0.08, 0, -0.05);
   }
 
-  public setFallbackCrownVisible(visible: boolean): void {
-    this.catchBundle.wearableCrown.visible = visible;
+  public setFallbackCrownVisible(visible: boolean, variant: 'gold' | 'diamond' = 'gold'): void {
+    this.catchBundle.wearableCrown.visible = visible && variant === 'gold';
+    this.catchBundle.wearableDiamondCrown.visible = visible && variant === 'diamond';
   }
 
   public applyCatchAppearance(id: FishingCatchId): void {
@@ -2086,6 +2314,7 @@ class FishingWorld3D {
       this.reelCrankPivot.rotation.x = -reelSpinPhase;
       this.reelGroup.updateMatrixWorld(true);
       this.rodTipGlow.position.copy(tip);
+      this.diamondTipGem.position.copy(tip);
       this.goldTipHalo.position.copy(tip);
     } else {
       dir.subVectors(aimTarget, gripBase);
@@ -2159,12 +2388,17 @@ class FishingWorld3D {
       this.reelCrankPivot.rotation.x = -reelSpinPhase;
       this.reelGroup.updateMatrixWorld(true);
       this.rodTipGlow.position.copy(tip);
+      this.diamondTipGem.position.copy(tip);
       this.goldTipHalo.position.copy(tip);
     }
 
-    if (this.goldRod) {
-      const pulse = 1 + Math.sin(waterPhase * 3.2) * 0.18;
+    if (this.rodTier !== 'normal') {
+      const pulse = 1 + Math.sin(waterPhase * (this.rodTier === 'diamond' ? 4.0 : 3.2)) * 0.18;
       this.goldTipHalo.scale.setScalar(pulse);
+      if (this.rodTier === 'diamond') {
+        this.diamondTipGem.rotation.y = waterPhase * 2.4;
+        this.diamondTipGem.rotation.z = Math.sin(waterPhase * 1.8) * 0.22;
+      }
     }
 
     if (lineInWater) {
@@ -2181,7 +2415,15 @@ class FishingWorld3D {
 
     this.lineMat.color.set(
       lineColorOverride ??
-        (reeling ? (onFish ? '#d4f044' : '#fb7185') : this.goldRod ? '#fde68a' : '#e2f1ff'),
+        (reeling
+          ? onFish
+            ? '#d4f044'
+            : '#fb7185'
+          : this.rodTier === 'diamond'
+            ? '#bae6fd'
+            : this.rodTier === 'gold'
+              ? '#fde68a'
+              : '#e2f1ff'),
     );
     const sag = reeling
       ? Math.sin(strugglePhase * 2.4) * (0.025 + tensionShake * 0.032) * (1 - tensionShake * 0.65)
@@ -2226,10 +2468,61 @@ class FishingWorld3D {
   }
 
   public setGoldRod(enabled: boolean): void {
-    const next = Boolean(enabled);
-    if (this.goldRod === next) return;
-    this.goldRod = next;
-    if (next) {
+    this.setRodTier(enabled ? 'gold' : 'normal');
+  }
+
+  public setRodTier(tier: 'normal' | 'gold' | 'diamond'): void {
+    if (this.rodTier === tier) return;
+    this.rodTier = tier;
+    if (tier === 'diamond') {
+      // Shimmering Crystal Diamond Fishing Rod + sapphire grip + platinum-diamond reel & icy bobber
+      this.rodMat.color.set('#bae6fd');
+      this.rodMat.emissive.set('#38bdf8');
+      this.rodMat.emissiveIntensity = 0.62;
+      this.rodMat.roughness = 0.16;
+      this.rodMat.metalness = 0.42;
+
+      this.corkMat.color.set('#1d4ed8');
+      this.corkMat.emissive.set('#1e3a8a');
+      this.corkMat.emissiveIntensity = 0.30;
+      this.corkMat.roughness = 0.44;
+      this.corkMat.metalness = 0.20;
+
+      this.reelLightMat.color.set('#f8fafc');
+      this.reelLightMat.emissive.set('#7dd3fc');
+      this.reelLightMat.emissiveIntensity = 0.34;
+      this.reelLightMat.roughness = 0.15;
+      this.reelLightMat.metalness = 0.38;
+
+      this.reelDarkMat.color.set('#0369a1');
+      this.reelDarkMat.emissive.set('#0c4a6e');
+      this.reelDarkMat.emissiveIntensity = 0.24;
+      this.reelDarkMat.roughness = 0.24;
+      this.reelDarkMat.metalness = 0.42;
+
+      this.reelAccentMat.color.set('#e0f2fe');
+      this.reelAccentMat.emissive.set('#38bdf8');
+      this.reelAccentMat.emissiveIntensity = 0.52;
+      this.reelAccentMat.roughness = 0.14;
+      this.reelAccentMat.metalness = 0.45;
+
+      this.reelSpoolMat.color.set('#7dd3fc');
+      this.reelKnobMat.color.set('#c084fc');
+      this.reelKnobMat.emissive.set('#9333ea');
+      this.reelKnobMat.emissiveIntensity = 0.42;
+
+      this.rodTipMat.color.set('#ffffff');
+      this.diamondTipGem.visible = this.rodTipGlow.visible;
+      this.goldTipHaloMat.color.set('#38bdf8');
+      this.goldTipHaloMat.opacity = 0.52;
+      this.goldTipHalo.visible = this.rodTipGlow.visible;
+
+      this.bobberTopMat.color.set('#7dd3fc');
+      this.bobberTopMat.emissive.set('#0284c7');
+      this.bobberTopMat.emissiveIntensity = 0.52;
+      this.bobberTopMat.roughness = 0.16;
+      this.bobberTopMat.metalness = 0.38;
+    } else if (tier === 'gold') {
       // Radiant 24K Golden Fishing Rod + royal burgundy grip + golden reel & bobber cap
       this.rodMat.color.set('#fbbf24');
       this.rodMat.emissive.set('#b45309');
@@ -2244,12 +2537,22 @@ class FishingWorld3D {
       this.corkMat.metalness = 0.12;
 
       this.reelLightMat.color.set('#fef08a');
+      this.reelLightMat.emissive.set('#000000');
+      this.reelLightMat.emissiveIntensity = 0;
       this.reelLightMat.roughness = 0.16;
       this.reelLightMat.metalness = 0.88;
 
       this.reelDarkMat.color.set('#92400e');
+      this.reelDarkMat.emissive.set('#000000');
+      this.reelDarkMat.emissiveIntensity = 0;
       this.reelDarkMat.roughness = 0.26;
       this.reelDarkMat.metalness = 0.78;
+
+      this.reelAccentMat.color.set('#fde047');
+      this.reelAccentMat.emissive.set('#b45309');
+      this.reelAccentMat.emissiveIntensity = 0.30;
+      this.reelAccentMat.roughness = 0.20;
+      this.reelAccentMat.metalness = 0.82;
 
       this.reelSpoolMat.color.set('#fde047');
       this.reelKnobMat.color.set('#f43f5e');
@@ -2257,6 +2560,9 @@ class FishingWorld3D {
       this.reelKnobMat.emissiveIntensity = 0.32;
 
       this.rodTipMat.color.set('#fef08a');
+      this.diamondTipGem.visible = false;
+      this.goldTipHaloMat.color.set('#fde047');
+      this.goldTipHaloMat.opacity = 0.36;
       this.goldTipHalo.visible = this.rodTipGlow.visible;
 
       this.bobberTopMat.color.set('#f59e0b');
@@ -2278,12 +2584,22 @@ class FishingWorld3D {
       this.corkMat.metalness = 0;
 
       this.reelLightMat.color.set('#f1f5f9');
+      this.reelLightMat.emissive.set('#000000');
+      this.reelLightMat.emissiveIntensity = 0;
       this.reelLightMat.roughness = 0.22;
       this.reelLightMat.metalness = 0.72;
 
       this.reelDarkMat.color.set('#334155');
+      this.reelDarkMat.emissive.set('#000000');
+      this.reelDarkMat.emissiveIntensity = 0;
       this.reelDarkMat.roughness = 0.34;
       this.reelDarkMat.metalness = 0.64;
+
+      this.reelAccentMat.color.set('#fbbf24');
+      this.reelAccentMat.emissive.set('#92400e');
+      this.reelAccentMat.emissiveIntensity = 0.16;
+      this.reelAccentMat.roughness = 0.26;
+      this.reelAccentMat.metalness = 0.72;
 
       this.reelSpoolMat.color.set('#7dd3fc');
       this.reelKnobMat.color.set('#fb7185');
@@ -2291,6 +2607,7 @@ class FishingWorld3D {
       this.reelKnobMat.emissiveIntensity = 0.18;
 
       this.rodTipMat.color.set(FISHING_ROD.tip);
+      this.diamondTipGem.visible = false;
       this.goldTipHalo.visible = false;
 
       this.bobberTopMat.color.set('#ef4444');
@@ -2306,7 +2623,8 @@ class FishingWorld3D {
     this.corkHandle.visible = visible;
     this.reelGroup.visible = visible;
     this.rodTipGlow.visible = visible;
-    this.goldTipHalo.visible = visible && this.goldRod;
+    this.diamondTipGem.visible = visible && this.rodTier === 'diamond';
+    this.goldTipHalo.visible = visible && this.rodTier !== 'normal';
     this.lineMesh.visible = visible;
     this.bobberGroup.visible = visible;
   }
@@ -2443,6 +2761,7 @@ class FishingWorld3D {
     // never accumulate orphan THREE.Group children on the main pet scene graph!
     this.headMount.remove(this.hatGroup);
     this.headMount.remove(this.catchBundle.wearableCrown);
+    this.headMount.remove(this.catchBundle.wearableDiamondCrown);
     this.scene.remove(this.root);
     this.catchBundle.dispose();
     disposeGroupMeshes(this.root);
@@ -2542,6 +2861,30 @@ function ensureFishingOverlayStyles(): void {
 }
 .kc-fish-mode-btn:hover:not(.active) {
   color: #e2e8f0;
+}
+.kc-fish-aquarium-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  background: rgba(56, 189, 248, 0.14);
+  color: #bae6fd;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 4px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.kc-fish-aquarium-btn.active {
+  background: rgba(56, 189, 248, 0.28);
+  border-color: rgba(125, 211, 252, 0.65);
+  color: #f0f9ff;
+}
+.kc-fish-aquarium-btn:hover {
+  background: rgba(56, 189, 248, 0.34);
+  color: #ffffff;
 }
 .kc-fish-exit-btn {
   appearance: none;
@@ -2830,11 +3173,16 @@ export class DesktopFishingController {
   private wearCrown: boolean;
   private goldRodUnlocked: boolean;
   private useGoldRod: boolean;
+  private diamondCrownUnlocked: boolean;
+  private wearDiamondCrown: boolean;
+  private diamondRodUnlocked: boolean;
+  private useDiamondRod: boolean;
   private dexCounts: Record<FishingCatchId, number>;
   private crownChoiceLabelEl: HTMLSpanElement | null = null;
   private crownChoiceWearBtnEl: HTMLButtonElement | null = null;
   private crownChoiceSkipBtnEl: HTMLButtonElement | null = null;
   private crownChoiceFirstGoldRod = false;
+  private crownChoiceVariant: 'gold' | 'diamond' = 'gold';
 
   // Live fishing FSM state
   private phase: FishingPhase = 'idle';
@@ -2973,6 +3321,7 @@ export class DesktopFishingController {
   private topLuckyTagEl: HTMLSpanElement | null = null;
   private topModeBarBtn: HTMLButtonElement | null = null;
   private topModeWheelBtn: HTMLButtonElement | null = null;
+  private topAquariumBtnEl: HTMLButtonElement | null = null;
   private topExitBtn: HTMLButtonElement | null = null;
   private topTestBiteBtnEl: HTMLButtonElement | null = null;
   private listenersBound = false;
@@ -3023,6 +3372,10 @@ export class DesktopFishingController {
     this.wearCrown = clean.wearCrown;
     this.goldRodUnlocked = clean.goldRodUnlocked;
     this.useGoldRod = clean.useGoldRod;
+    this.diamondCrownUnlocked = clean.diamondCrownUnlocked;
+    this.wearDiamondCrown = clean.wearDiamondCrown;
+    this.diamondRodUnlocked = clean.diamondRodUnlocked;
+    this.useDiamondRod = clean.useDiamondRod;
     this.dexCounts = { ...clean.dexCounts };
 
     this.sfx = new FishingAudio({
@@ -3031,7 +3384,7 @@ export class DesktopFishingController {
     });
     this.world3d = new FishingWorld3D(this.intern.scene, this.intern.headMount);
     this.world3d.applySceneTheme(this.sceneId);
-    this.world3d.setGoldRod(this.goldRodUnlocked && this.useGoldRod);
+    this.world3d.setRodTier(this.getActiveRodTier());
 
     ensureFishingOverlayStyles();
     this.mountTopBarUI();
@@ -3060,10 +3413,9 @@ export class DesktopFishingController {
     if (this.testPickerMenuEl) {
       this.testPickerMenuEl.querySelectorAll<HTMLButtonElement>('.kc-fish-test-item').forEach((btn) => {
         const rawId = btn.dataset.catchId || '';
-        const id: FishingCatchId | null =
-          rawId === 'drumstick' || rawId === 'salmon' || rawId === 'lobster' || rawId === 'crown'
-            ? rawId
-            : null;
+        const id: FishingCatchId | null = ALL_FISHING_CATCH_IDS.includes(rawId as FishingCatchId)
+          ? (rawId as FishingCatchId)
+          : null;
         btn.textContent = getTestCatchLabel(id);
       });
     }
@@ -3072,9 +3424,11 @@ export class DesktopFishingController {
     }
     if (this.crownChoiceLabelEl) {
       this.crownChoiceLabelEl.textContent = this.crownChoicePending
-        ? this.crownChoiceFirstGoldRod
-          ? t('fishing.crown_choice_first', { casts: CROWN_BONUS_CASTS })
-          : t('fishing.crown_choice_repeat', { casts: CROWN_BONUS_CASTS })
+        ? this.crownChoiceVariant === 'diamond'
+          ? t('fishing.diamond_crown_choice_first', { casts: CROWN_BONUS_CASTS })
+          : this.crownChoiceFirstGoldRod
+            ? t('fishing.crown_choice_first', { casts: CROWN_BONUS_CASTS })
+            : t('fishing.crown_choice_repeat', { casts: CROWN_BONUS_CASTS })
         : t('fishing.crown_choice_title');
     }
     if (this.crownChoiceWearBtnEl) {
@@ -3135,9 +3489,13 @@ export class DesktopFishingController {
       ingredients: { ...this.ingredients },
       treatBag: { ...this.treatBag },
       crownUnlocked: this.crownUnlocked,
-      wearCrown: this.crownUnlocked && this.wearCrown,
+      wearCrown: this.crownUnlocked && this.wearCrown && !(this.diamondCrownUnlocked && this.wearDiamondCrown),
       goldRodUnlocked: this.goldRodUnlocked,
-      useGoldRod: this.goldRodUnlocked && this.useGoldRod,
+      useGoldRod: this.isGoldRodActive(),
+      diamondCrownUnlocked: this.diamondCrownUnlocked,
+      wearDiamondCrown: this.diamondCrownUnlocked && this.wearDiamondCrown,
+      diamondRodUnlocked: this.diamondRodUnlocked,
+      useDiamondRod: this.isDiamondRodActive(),
       dexCounts: { ...this.dexCounts },
     };
   }
@@ -3347,7 +3705,11 @@ export class DesktopFishingController {
     this.wearCrown = clean.wearCrown;
     this.goldRodUnlocked = clean.goldRodUnlocked;
     this.useGoldRod = clean.useGoldRod;
-    this.world3d.setGoldRod(this.goldRodUnlocked && this.useGoldRod);
+    this.diamondCrownUnlocked = clean.diamondCrownUnlocked;
+    this.wearDiamondCrown = clean.wearDiamondCrown;
+    this.diamondRodUnlocked = clean.diamondRodUnlocked;
+    this.useDiamondRod = clean.useDiamondRod;
+    this.world3d.setRodTier(this.getActiveRodTier());
     this.dexCounts = { ...clean.dexCounts };
 
     if (this.active) {
@@ -3387,16 +3749,27 @@ export class DesktopFishingController {
     this.typingCountEnabled = nextTyping;
     if (this.active) {
       if (this.phase === 'waiting') {
-        const luckyMul = this.luckyCastsLeft > 0 ? 0.8 : 1.0;
+        const luckyMul =
+          (this.luckyCastsLeft > 0 ? 0.8 : 1.0) * (this.isDiamondRodActive() ? 0.92 : 1.0);
         if (next === 'focus') {
-          const focusTarget = rollFishingWaitDuration('focus', this.luckyCastsLeft);
+          const focusTarget = rollFishingWaitDuration(
+            'focus',
+            this.luckyCastsLeft,
+            Math.random,
+            this.isDiamondRodActive(),
+          );
           if (this.waitDuration > focusTarget) {
             this.waitDuration = Math.max(this.phaseTime + 0.5, focusTarget);
           }
         } else if (this.waitDuration < CASUAL_BITE_WAIT_MIN_S * luckyMul) {
           this.waitDuration = Math.max(
             this.waitDuration,
-            rollFishingWaitDuration('casual', this.luckyCastsLeft),
+            rollFishingWaitDuration(
+              'casual',
+              this.luckyCastsLeft,
+              Math.random,
+              this.isDiamondRodActive(),
+            ),
           );
         }
       } else if (
@@ -3525,6 +3898,10 @@ export class DesktopFishingController {
     const next = Boolean(wear);
     if (this.wearCrown === next && !this.crownChoicePending) return;
     this.wearCrown = next;
+    if (next && this.wearDiamondCrown) {
+      this.wearDiamondCrown = false;
+      this.callbacks.onWearDiamondCrownChange?.(false);
+    }
     this.crownChoicePending = false;
     this.syncHeadAccessories();
     this.syncCrownChoiceUI();
@@ -3555,17 +3932,75 @@ export class DesktopFishingController {
     this.emitSnapshot();
   }
 
+  public setWearDiamondCrown(wear: boolean): void {
+    if (!this.diamondCrownUnlocked) return;
+    const next = Boolean(wear);
+    if (this.wearDiamondCrown === next && !this.crownChoicePending) return;
+    this.wearDiamondCrown = next;
+    if (next && this.wearCrown) {
+      this.wearCrown = false;
+      this.callbacks.onWearCrownChange(false);
+    }
+    this.crownChoicePending = false;
+    this.syncHeadAccessories();
+    this.syncCrownChoiceUI();
+    if (this.active) {
+      if (next) {
+        this.world3d.spawnCelebration3D(
+          this.headTopWorld.clone().add(new THREE.Vector3(0, -0.05, 0.2)),
+          true,
+        );
+        this.sfx.playCatchSfx('diamond_crown');
+        if (!isNonCatBreedId(this.intern.currentSkin?.id)) {
+          this.scheduleTimer(() => this.sfx.playMeow(), 260);
+        }
+        this.addFloatLabel(
+          this.headTopWorld.clone().add(new THREE.Vector3(0, 0.12, 0)),
+          t('fishing.toast_diamond_crown_worn'),
+          '#7dd3fc',
+        );
+      } else {
+        this.addFloatLabel(
+          this.headTopWorld.clone().add(new THREE.Vector3(0, 0.12, 0)),
+          t('fishing.toast_crown_removed'),
+          '#cbd5e1',
+        );
+      }
+    }
+    this.callbacks.onWearDiamondCrownChange?.(next);
+    this.emitSnapshot();
+  }
+
   public setUseGoldRod(use: boolean): void {
     if (!this.goldRodUnlocked) return;
     const next = Boolean(use);
-    if (this.useGoldRod === next) return;
+    if (this.useGoldRod === next && !(next && this.useDiamondRod)) return;
     this.useGoldRod = next;
-    this.world3d.setGoldRod(next);
+    if (next) this.useDiamondRod = false;
+    this.world3d.setRodTier(this.getActiveRodTier());
     if (this.active) {
       this.addFloatLabel(
         this.headTopWorld.clone().add(new THREE.Vector3(0, 0.12, 0)),
         next ? t('fishing.toast_gold_rod_on') : t('fishing.toast_gold_rod_off'),
         next ? '#ffd43b' : '#cbd5e1',
+      );
+      this.intern.wakeRendering?.();
+    }
+    this.emitSnapshot();
+  }
+
+  public setUseDiamondRod(use: boolean): void {
+    if (!this.diamondRodUnlocked) return;
+    const next = Boolean(use);
+    if (this.useDiamondRod === next && !(next && this.useGoldRod)) return;
+    this.useDiamondRod = next;
+    if (next) this.useGoldRod = false;
+    this.world3d.setRodTier(this.getActiveRodTier());
+    if (this.active) {
+      this.addFloatLabel(
+        this.headTopWorld.clone().add(new THREE.Vector3(0, 0.12, 0)),
+        next ? t('fishing.toast_diamond_rod_on') : t('fishing.toast_diamond_rod_off'),
+        next ? '#7dd3fc' : '#cbd5e1',
       );
       this.intern.wakeRendering?.();
     }
@@ -3579,7 +4014,8 @@ export class DesktopFishingController {
       this.castPower = forcedId ? 0.96 : 0.72;
     }
     this.currentFish = this.pickFish();
-    const isOnePercent = this.currentFish.id === 'crown';
+    const isDiamondCrown = this.currentFish.id === 'diamond_crown';
+    const isOnePercent = this.currentFish.id === 'crown' || isDiamondCrown;
     this.castConsumedOnLine = false;
     this.phase = 'bite';
     this.phaseTime = 0;
@@ -3587,9 +4023,17 @@ export class DesktopFishingController {
     this.world3d.fishGroup.visible = false;
     const bp = this.computeBobberTarget(this.tmpTargetBob);
     this.world3d.spawnWaterRipple(bp.x, bp.z, isOnePercent ? 1.4 : 1.2);
-    this.world3d.spawnSplash3D(bp, isOnePercent ? 22 : 14, isOnePercent ? '#fde047' : '#e0f7ff');
+    this.world3d.spawnSplash3D(
+      bp,
+      isOnePercent ? 22 : 14,
+      isDiamondCrown ? '#7dd3fc' : isOnePercent ? '#fde047' : '#e0f7ff',
+    );
     if (isOnePercent) {
-      this.addFloatLabel(this.headTopWorld, t('fishing.toast_crown_bite'), '#ffd43b');
+      this.addFloatLabel(
+        this.headTopWorld,
+        isDiamondCrown ? t('fishing.toast_diamond_crown_bite') : t('fishing.toast_crown_bite'),
+        isDiamondCrown ? '#7dd3fc' : '#ffd43b',
+      );
     }
     this.sfx.playBite(isOnePercent);
   }
@@ -3628,6 +4072,17 @@ export class DesktopFishingController {
         break;
       case 'toggle-gold-rod':
         this.setUseGoldRod(typeof cmd.use === 'boolean' ? cmd.use : !this.useGoldRod);
+        break;
+      case 'toggle-diamond-crown':
+        this.setWearDiamondCrown(
+          typeof cmd.wear === 'boolean' ? cmd.wear : !this.wearDiamondCrown,
+        );
+        break;
+      case 'toggle-diamond-rod':
+        this.setUseDiamondRod(typeof cmd.use === 'boolean' ? cmd.use : !this.useDiamondRod);
+        break;
+      case 'toggle-aquarium':
+        this.callbacks.onToggleAquariumRequested?.();
         break;
       case 'summon-test':
         if (!this.active) this.start();
@@ -4083,7 +4538,7 @@ export class DesktopFishingController {
         halfSpanX = 0.17;
         pawYOff = -0.025;
         pawZOff = 0.02;
-      } else if (catchId === 'crown') {
+      } else if (catchId === 'crown' || catchId === 'diamond_crown') {
         halfSpanX = 0.24;
         pawYOff = -0.055;
         pawZOff = 0.02;
@@ -4205,7 +4660,7 @@ export class DesktopFishingController {
         );
       } else {
         const gentleSpin =
-          this.lastResult.fish.id === 'crown'
+          this.lastResult.fish.id === 'crown' || this.lastResult.fish.id === 'diamond_crown'
             ? this.catchShowcasePhase
             : Math.sin(this.phaseTime * 1.9) * 0.42;
         this.world3d.fishGroup.rotation.set(
@@ -4255,11 +4710,16 @@ export class DesktopFishingController {
 
   private syncHeadAccessories(): void {
     const isNonCat = isNonCatBreedId(this.intern.currentSkin?.id);
-    const showCrown = !isNonCat && this.crownUnlocked && this.wearCrown;
+    const showDiamondCrown = !isNonCat && this.diamondCrownUnlocked && this.wearDiamondCrown;
+    const showGoldCrown = !isNonCat && !showDiamondCrown && this.crownUnlocked && this.wearCrown;
+    const showCrown = showDiamondCrown || showGoldCrown;
     const hasCustomHat = !isNonCat && Boolean(this.callbacks.hasCustomHeadAccessory?.());
     this.world3d.hatGroup.visible = this.active && !isNonCat && !showCrown && !hasCustomHat;
     // Avoid Z-fighting if KuroCatEngine3D itself renders the permanent crown on headMount
-    this.world3d.setFallbackCrownVisible(this.active && showCrown && !this.engineManagesCrown());
+    this.world3d.setFallbackCrownVisible(
+      this.active && showCrown && !this.engineManagesCrown(),
+      showDiamondCrown ? 'diamond' : 'gold',
+    );
   }
 
   private scheduleTimer(fn: () => void, delayMs: number): void {
@@ -4317,7 +4777,8 @@ export class DesktopFishingController {
       const locked = FISH_CATALOG.find((x) => x.id === this.testTargetFishId);
       if (locked) return locked;
     }
-    const lucky = this.luckyCastsLeft > 0;
+    const lucky =
+      this.luckyCastsLeft > 0 || (this.isDiamondRodActive() && Math.random() < 0.28);
     let r = Math.random();
     for (let i = 0; i < FISH_CATALOG.length; i++) {
       r -= lucky ? FISH_CATALOG[i].luckyChance : FISH_CATALOG[i].chance;
@@ -4327,7 +4788,12 @@ export class DesktopFishingController {
   }
 
   private rollWaitDuration(): number {
-    return rollFishingWaitDuration(this.ruleMode, this.luckyCastsLeft);
+    return rollFishingWaitDuration(
+      this.ruleMode,
+      this.luckyCastsLeft,
+      Math.random,
+      this.isDiamondRodActive(),
+    );
   }
 
   private showNoCastsNotice(): void {
@@ -4388,18 +4854,30 @@ export class DesktopFishingController {
     this.sfx.playPlop();
   }
 
+  private isDiamondRodActive(): boolean {
+    return this.diamondRodUnlocked && this.useDiamondRod;
+  }
+
   private isGoldRodActive(): boolean {
-    return this.goldRodUnlocked && this.useGoldRod;
+    return !this.isDiamondRodActive() && this.goldRodUnlocked && this.useGoldRod;
+  }
+
+  private getActiveRodTier(): 'normal' | 'gold' | 'diamond' {
+    if (this.isDiamondRodActive()) return 'diamond';
+    if (this.isGoldRodActive()) return 'gold';
+    return 'normal';
   }
 
   private getActiveBarHeight(): number {
-    return this.isGoldRodActive() ? FISHING_ROD.goldBarHeight : FISHING_ROD.barHeight;
+    return this.isDiamondRodActive() || this.isGoldRodActive()
+      ? FISHING_ROD.goldBarHeight
+      : FISHING_ROD.barHeight;
   }
 
   private startPlayerReeling(): void {
     this.dismissResultCard();
     const fish = this.currentFish || this.pickFish();
-    const isCrown = fish.id === 'crown';
+    const isCrown = fish.id === 'crown' || fish.id === 'diamond_crown';
     const barH = this.getActiveBarHeight();
     this.currentFish = fish;
     this.phase = 'reeling';
@@ -4463,7 +4941,7 @@ export class DesktopFishingController {
     this.phase = 'auto_reeling';
     this.phaseTime = 0;
     const bp = this.computeBobberTarget(this.tmpTargetBob);
-    const isCrown = this.currentFish.id === 'crown';
+    const isCrown = this.currentFish.id === 'crown' || this.currentFish.id === 'diamond_crown';
     const isNaiwa = this.intern.currentSkin?.id === 'naiwa';
     this.world3d.spawnSplash3D(bp, isCrown ? 18 : 10);
     const autoText = isNaiwa
@@ -4474,7 +4952,7 @@ export class DesktopFishingController {
     this.addFloatLabel(
       this.headTopWorld,
       autoText,
-      isCrown ? '#ffd43b' : '#67e8f9',
+      this.currentFish.id === 'diamond_crown' ? '#7dd3fc' : isCrown ? '#ffd43b' : '#67e8f9',
     );
     if (!isNonCatBreedId(this.intern.currentSkin?.id)) {
       this.sfx.playMeow();
@@ -4595,7 +5073,7 @@ export class DesktopFishingController {
       }
     }
 
-    const isCrown = fish.id === 'crown';
+    const isCrown = fish.id === 'crown' || fish.id === 'diamond_crown';
     const accel = (2.1 + diff * 3.8) * (isCrown ? 0.94 : 1.0);
     const maxSpd = (0.30 + diff * 0.54) * (isCrown ? 0.98 : 1.0);
     const err = this.fishTarget - this.fishPos;
@@ -4617,7 +5095,7 @@ export class DesktopFishingController {
   private updateWheelReeling(dt: number): void {
     const fish = this.currentFish;
     const diff = fish.difficulty / 100;
-    const isCrown = fish.id === 'crown';
+    const isCrown = fish.id === 'crown' || fish.id === 'diamond_crown';
 
     this.wheelScrollCooldown = Math.max(0, this.wheelScrollCooldown - dt);
     this.wheelStateTimer -= dt;
@@ -4726,7 +5204,7 @@ export class DesktopFishingController {
     this.onFish = overlap;
     this.perfectGrace = Math.max(0, this.perfectGrace - dt);
 
-    const isCrown = this.currentFish.id === 'crown';
+    const isCrown = this.currentFish.id === 'crown' || this.currentFish.id === 'diamond_crown';
     const diffNorm = this.currentFish.difficulty / 100;
     const diffFactor = 1 - diffNorm * 0.22;
     if (overlap) {
@@ -4779,7 +5257,9 @@ export class DesktopFishingController {
 
   private finishCatch(byCatAuto: boolean): void {
     const fish = this.currentFish;
-    const isCrown = fish.id === 'crown';
+    const isGoldCrown = fish.id === 'crown';
+    const isDiamondCrown = fish.id === 'diamond_crown';
+    const isCrown = isGoldCrown || isDiamondCrown;
     const cm = Math.round(fish.minCm + (fish.maxCm - fish.minCm) * (0.25 + Math.random() * 0.75));
     let qTier = 0;
     if (!byCatAuto) {
@@ -4788,6 +5268,10 @@ export class DesktopFishingController {
       if (this.isPerfect) qTier = Math.min(3, qTier + 1);
     } else {
       qTier = Math.random() < 0.25 ? 1 : 0;
+    }
+    // Diamond Rod gentle luck bonus: +12% chance to shimmer up 1 quality star (zero extra difficulty)
+    if (this.isDiamondRodActive() && qTier < 3 && Math.random() < 0.12) {
+      qTier += 1;
     }
     const quality = QUALITY_META[qTier];
     const isNew = this.dexCounts[fish.id] === 0;
@@ -4806,30 +5290,68 @@ export class DesktopFishingController {
       this.fishingCasts += treasure.bonusCasts;
     }
 
+    const isLiveAquatic = isLiveAquariumSpeciesId(fish.id);
+    const deferLiveFishToAquarium = isLiveAquatic && Boolean(this.callbacks.onLiveFishCaught);
+
     let ingredientFlavor: FishingTreatFlavor | null = null;
     let ingredientCount = 0;
-    if (fish.treatIngredient) {
+    if (fish.treatIngredient && !deferLiveFishToAquarium) {
       ingredientFlavor = fish.treatIngredient;
       ingredientCount = qTier === 3 ? 2 : 1;
-      // Directly auto-craft caught fish into ready-to-feed cat treats
+      // Directly auto-craft non-aquarium catches (e.g. drumstick) into ready-to-feed cat treats
       this.treatBag[ingredientFlavor] += ingredientCount;
     }
 
-    const firstGoldRod = isCrown && !this.goldRodUnlocked;
-    if (isCrown) {
+    const firstCrownUnlock = isGoldCrown && !this.crownUnlocked;
+    const firstGoldRod = isGoldCrown && !this.goldRodUnlocked;
+    const firstDiamondUnlock = isDiamondCrown && !this.diamondCrownUnlocked;
+    const firstDiamondRod = isDiamondCrown && !this.diamondRodUnlocked;
+    if (isGoldCrown) {
       this.crownUnlocked = true;
       this.goldRodUnlocked = true;
-      this.useGoldRod = true;
-      this.fishingCasts += CROWN_BONUS_CASTS;
-      this.crownChoiceFirstGoldRod = firstGoldRod;
-      this.world3d.setGoldRod(true);
-      if (this.crownChoiceLabelEl) {
-        this.crownChoiceLabelEl.textContent = firstGoldRod
-          ? t('fishing.crown_choice_first', { casts: CROWN_BONUS_CASTS })
-          : t('fishing.crown_choice_repeat', { casts: CROWN_BONUS_CASTS });
+      if (!this.isDiamondRodActive()) {
+        this.useGoldRod = true;
       }
-      this.crownChoicePending = true;
-      this.lastDockKey = '';
+      this.fishingCasts += CROWN_BONUS_CASTS;
+      this.world3d.setRodTier(this.getActiveRodTier());
+      // Only prompt "Wear crown?" on FIRST unlock — never nag on repeat crown catches!
+      if (firstCrownUnlock) {
+        this.crownChoiceVariant = 'gold';
+        this.crownChoiceFirstGoldRod = firstGoldRod;
+        if (this.crownChoiceLabelEl) {
+          this.crownChoiceLabelEl.textContent = t('fishing.crown_choice_first', {
+            casts: CROWN_BONUS_CASTS,
+          });
+        }
+        this.crownChoicePending = true;
+        this.lastDockKey = '';
+      } else {
+        this.crownChoicePending = false;
+      }
+      this.syncCrownChoiceUI();
+    } else if (isDiamondCrown) {
+      this.diamondCrownUnlocked = true;
+      this.diamondRodUnlocked = true;
+      if (firstDiamondRod) {
+        this.useDiamondRod = true;
+        this.useGoldRod = false;
+      }
+      this.fishingCasts += CROWN_BONUS_CASTS;
+      this.world3d.setRodTier(this.getActiveRodTier());
+      // Only prompt "Wear diamond crown?" on FIRST unlock!
+      if (firstDiamondUnlock) {
+        this.crownChoiceVariant = 'diamond';
+        this.crownChoiceFirstGoldRod = true;
+        if (this.crownChoiceLabelEl) {
+          this.crownChoiceLabelEl.textContent = t('fishing.diamond_crown_choice_first', {
+            casts: CROWN_BONUS_CASTS,
+          });
+        }
+        this.crownChoicePending = true;
+        this.lastDockKey = '';
+      } else {
+        this.crownChoicePending = false;
+      }
       this.syncCrownChoiceUI();
     }
 
@@ -4854,7 +5376,7 @@ export class DesktopFishingController {
     this.phase = 'caught';
     this.phaseTime = 0;
     this.labels.length = 0;
-    if (isCrown) {
+    if (isGoldCrown) {
       this.addFloatLabel(
         this.headTopWorld.clone().add(new THREE.Vector3(0, 0.14, 0)),
         firstGoldRod
@@ -4862,18 +5384,45 @@ export class DesktopFishingController {
           : t('fishing.toast_crown_repeat', { casts: CROWN_BONUS_CASTS }),
         '#ffd43b',
       );
+    } else if (isDiamondCrown) {
+      this.addFloatLabel(
+        this.headTopWorld.clone().add(new THREE.Vector3(0, 0.14, 0)),
+        firstDiamondRod
+          ? t('fishing.toast_diamond_crown_first', { casts: CROWN_BONUS_CASTS })
+          : t('fishing.toast_diamond_crown_repeat', { casts: CROWN_BONUS_CASTS }),
+        '#7dd3fc',
+      );
     }
     this.catchShowcasePhase = 0;
     this.resultTimer = isCrown ? 6.4 : this.playMode === 'companion' ? 4.2 : 5.0;
     const cardDuration = isCrown ? 4.5 : 3.5;
-    this.showResultCard(this.lastResult, cardDuration);
+    if (deferLiveFishToAquarium && isLiveAquariumSpeciesId(fish.id)) {
+      this.resultCardResult = null;
+      this.resultCardTimer = 0;
+      // Persist incremented dex/catch/perfect/luckyCastsLeft BEFORE notifying Aquarium fusion,
+      // because auto-exchanging duplicates calls `resolveCatchToTreat()` -> `applySnapshotFromStore(fishingSnapshot)`!
+      this.emitSnapshot();
+      this.callbacks.onLiveFishCaught?.({
+        speciesId: fish.id,
+        cm,
+        quality: qTier as 0 | 1 | 2 | 3,
+        isNew,
+        byCatAuto,
+      });
+    } else {
+      this.showResultCard(this.lastResult, cardDuration);
+    }
     this.bucketBounce = 1.0;
 
     this.world3d.applyCatchAppearance(fish.id);
     this.world3d.fishGroup.visible = true;
 
     const bp = this.computeBobberTarget(this.tmpTargetBob);
-    this.world3d.spawnSplash3D(bp, isCrown ? 28 : 18, isCrown ? '#fde047' : '#d9f5ff');
+    this.world3d.spawnSplash3D(
+      bp,
+      isCrown ? 28 : 18,
+      isDiamondCrown ? '#7dd3fc' : isCrown ? '#fde047' : '#d9f5ff',
+    );
     this.world3d.spawnWaterRipple(bp.x, bp.z, isCrown ? 1.5 : 1.2);
     this.world3d.spawnCelebration3D(new THREE.Vector3(0.05, 1.15, 0.85), qTier >= 2 || isCrown);
 
@@ -5067,7 +5616,8 @@ export class DesktopFishingController {
 
     // 2) Pulsing "!" Bite Alert over Splashing Bobber + Bottom Dock Callout (100% Face-Free!)
     if (!treatActive && !privacyActive && this.phase === 'bite') {
-      const isOnePercent = this.currentFish.id === 'crown';
+      const isDiamondCrown = this.currentFish.id === 'diamond_crown';
+      const isOnePercent = this.currentFish.id === 'crown' || isDiamondCrown;
       const rem = clamp(1 - this.phaseTime / this.biteWindow, 0, 1);
       const pop =
         1 + Math.sin(this.phaseTime * (isOnePercent ? 28 : 22)) * (isOnePercent ? 0.12 : 0.08);
@@ -5079,29 +5629,35 @@ export class DesktopFishingController {
       c.scale(pop, pop);
 
       if (isOnePercent) {
-        c.strokeStyle = 'rgba(255, 212, 59, 0.55)';
+        c.strokeStyle = isDiamondCrown ? 'rgba(125, 211, 252, 0.65)' : 'rgba(255, 212, 59, 0.55)';
         c.lineWidth = 2.4;
         c.beginPath();
         c.arc(0, 0, 23 + Math.sin(this.phaseTime * 16) * 2.2, 0, Math.PI * 2);
         c.stroke();
       }
 
-      c.fillStyle = isOnePercent ? 'rgba(69, 38, 12, 0.94)' : 'rgba(18, 19, 24, 0.92)';
+      c.fillStyle = isDiamondCrown
+        ? 'rgba(12, 42, 74, 0.94)'
+        : isOnePercent
+          ? 'rgba(69, 38, 12, 0.94)'
+          : 'rgba(18, 19, 24, 0.92)';
       c.beginPath();
       c.arc(0, 0, 18.5, 0, Math.PI * 2);
       c.fill();
 
-      c.strokeStyle = isOnePercent
-        ? '#ffd43b'
-        : this.playMode === 'companion'
-          ? '#d4f044'
-          : '#fb7185';
+      c.strokeStyle = isDiamondCrown
+        ? '#38bdf8'
+        : isOnePercent
+          ? '#ffd43b'
+          : this.playMode === 'companion'
+            ? '#d4f044'
+            : '#fb7185';
       c.lineWidth = 3.2;
       c.beginPath();
       c.arc(0, 0, 16.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * rem);
       c.stroke();
 
-      c.fillStyle = '#ffd43b';
+      c.fillStyle = isDiamondCrown ? '#bae6fd' : '#ffd43b';
       c.font = '900 20px system-ui, sans-serif';
       c.textAlign = 'center';
       c.textBaseline = 'middle';
@@ -5117,10 +5673,14 @@ export class DesktopFishingController {
       c.fillStyle = 'rgba(14, 17, 26, 0.94)';
       drawRoundRect(c, pillX, pillY, pillW, pillH, 11);
       c.fill();
-      c.strokeStyle = isOnePercent ? '#ffd43b' : 'rgba(212, 240, 68, 0.82)';
+      c.strokeStyle = isDiamondCrown
+        ? '#38bdf8'
+        : isOnePercent
+          ? '#ffd43b'
+          : 'rgba(212, 240, 68, 0.82)';
       c.lineWidth = 1.3;
       c.stroke();
-      c.fillStyle = isOnePercent ? '#ffd43b' : '#d4f044';
+      c.fillStyle = isDiamondCrown ? '#7dd3fc' : isOnePercent ? '#ffd43b' : '#d4f044';
       c.font = 'bold 10.5px system-ui, sans-serif';
       c.textAlign = 'center';
       c.textBaseline = 'middle';
@@ -5277,7 +5837,8 @@ export class DesktopFishingController {
       c.stroke();
     }
 
-    // Luminous Glass Catch Float-Bar (wider & gold-trimmed with Golden Fishing Rod!)
+    // Luminous Glass Catch Float-Bar (wider & trimmed with Golden or Diamond Fishing Rod!)
+    const diamondRodActive = this.isDiamondRodActive();
     const goldRodActive = this.isGoldRodActive();
     const activeBarH = this.getActiveBarHeight();
     const barPxH = colH * activeBarH;
@@ -5286,14 +5847,20 @@ export class DesktopFishingController {
     const barInnerW = colW - barPad * 2;
 
     if (this.onFish) {
-      c.shadowColor = goldRodActive
-        ? 'rgba(253, 224, 71, 0.68)'
-        : 'rgba(190, 242, 100, 0.58)';
+      c.shadowColor = diamondRodActive
+        ? 'rgba(56, 189, 248, 0.78)'
+        : goldRodActive
+          ? 'rgba(253, 224, 71, 0.68)'
+          : 'rgba(190, 242, 100, 0.58)';
       c.shadowBlur = 8;
     }
     const bg = c.createLinearGradient(colX + barPad, barPxY, colX + colW - barPad, barPxY + barPxH);
     if (this.onFish) {
-      if (goldRodActive) {
+      if (diamondRodActive) {
+        bg.addColorStop(0, 'rgba(56, 189, 248, 0.92)');
+        bg.addColorStop(0.5, 'rgba(186, 230, 253, 0.96)');
+        bg.addColorStop(1, 'rgba(168, 85, 247, 0.88)');
+      } else if (goldRodActive) {
         bg.addColorStop(0, 'rgba(250, 204, 21, 0.90)');
         bg.addColorStop(0.5, 'rgba(212, 240, 68, 0.94)');
         bg.addColorStop(1, 'rgba(245, 158, 11, 0.88)');
@@ -5302,6 +5869,10 @@ export class DesktopFishingController {
         bg.addColorStop(0.5, 'rgba(212, 240, 68, 0.90)');
         bg.addColorStop(1, 'rgba(74, 222, 128, 0.86)');
       }
+    } else if (diamondRodActive) {
+      bg.addColorStop(0, 'rgba(56, 189, 248, 0.42)');
+      bg.addColorStop(0.5, 'rgba(125, 211, 252, 0.48)');
+      bg.addColorStop(1, 'rgba(192, 132, 252, 0.36)');
     } else if (goldRodActive) {
       bg.addColorStop(0, 'rgba(250, 204, 21, 0.36)');
       bg.addColorStop(0.5, 'rgba(253, 224, 71, 0.44)');
@@ -5319,13 +5890,17 @@ export class DesktopFishingController {
     c.fillStyle = this.onFish ? 'rgba(255, 255, 255, 0.45)' : 'rgba(255, 255, 255, 0.22)';
     drawRoundRect(c, colX + barPad + 3, barPxY + 2, Math.max(4, barInnerW - 6), 1.8, 1);
     c.fill();
-    c.strokeStyle = goldRodActive
+    c.strokeStyle = diamondRodActive
       ? this.onFish
-        ? '#fef9c3'
-        : 'rgba(253, 224, 71, 0.78)'
-      : this.onFish
-        ? '#f7fee7'
-        : 'rgba(187, 247, 208, 0.65)';
+        ? '#f0f9ff'
+        : 'rgba(125, 211, 252, 0.86)'
+      : goldRodActive
+        ? this.onFish
+          ? '#fef9c3'
+          : 'rgba(253, 224, 71, 0.78)'
+        : this.onFish
+          ? '#f7fee7'
+          : 'rgba(187, 247, 208, 0.65)';
     c.lineWidth = this.onFish ? 1.5 : 1.05;
     drawRoundRect(c, colX + barPad, barPxY, barInnerW, barPxH, 5.5);
     c.stroke();
@@ -5476,7 +6051,7 @@ export class DesktopFishingController {
     c.textBaseline = 'middle';
     const bannerTxt =
       fState === 'rush'
-        ? this.currentFish.id === 'crown'
+        ? this.currentFish.id === 'crown' || this.currentFish.id === 'diamond_crown'
           ? t('fishing.wheel_rush_crown')
           : t('fishing.wheel_rush')
         : fState === 'warning'
@@ -5672,21 +6247,25 @@ export class DesktopFishingController {
       this.resultCardRect.closeR = half + 4;
 
       const rarityCol =
-        res.fish.id === 'crown'
-          ? '#ffd43b'
-          : res.fish.id === 'lobster'
-            ? '#fb7185'
-            : res.fish.id === 'salmon'
-              ? '#fb923c'
-              : '#fbbf24';
+        res.fish.id === 'diamond_crown'
+          ? '#7dd3fc'
+          : res.fish.id === 'crown'
+            ? '#ffd43b'
+            : res.fish.id === 'lobster'
+              ? '#fb7185'
+              : res.fish.id === 'salmon'
+                ? '#fb923c'
+                : '#fbbf24';
       const glowRgba =
-        res.fish.id === 'crown'
-          ? 'rgba(253, 224, 71, 0.32)'
-          : res.fish.id === 'lobster'
-            ? 'rgba(248, 113, 113, 0.28)'
-            : res.fish.id === 'salmon'
-              ? 'rgba(251, 146, 60, 0.26)'
-              : 'rgba(245, 158, 11, 0.26)';
+        res.fish.id === 'diamond_crown'
+          ? 'rgba(56, 189, 248, 0.36)'
+          : res.fish.id === 'crown'
+            ? 'rgba(253, 224, 71, 0.32)'
+            : res.fish.id === 'lobster'
+              ? 'rgba(248, 113, 113, 0.28)'
+              : res.fish.id === 'salmon'
+                ? 'rgba(251, 146, 60, 0.26)'
+                : 'rgba(245, 158, 11, 0.26)';
       const borderCol = this.resultCardHover ? '#d4f044' : rarityCol;
 
       c.save();
@@ -5751,7 +6330,12 @@ export class DesktopFishingController {
       c.lineWidth = 1.3;
       c.stroke();
 
-      c.fillStyle = res.fish.id === 'crown' ? '#fef08a' : '#d4f044';
+      c.fillStyle =
+        res.fish.id === 'diamond_crown'
+          ? '#bae6fd'
+          : res.fish.id === 'crown'
+            ? '#fef08a'
+            : '#d4f044';
       c.textAlign = 'center';
       c.textBaseline = 'middle';
       c.fillText(countTxt, pillX + pillW * 0.5, pillY + pillH * 0.5 + 0.5);
@@ -5893,6 +6477,16 @@ export class DesktopFishingController {
     luckyTag.className = 'kc-fish-lucky-tag';
     castsPill.append(castsNum, typingProg, luckyTag);
 
+    const aquariumBtn = document.createElement('button');
+    aquariumBtn.type = 'button';
+    aquariumBtn.className = 'kc-fish-aquarium-btn';
+    aquariumBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      aquariumBtn.blur();
+      this.callbacks.onToggleAquariumRequested?.();
+      this.refreshAquariumBadge();
+    });
+
     const exitBtn = document.createElement('button');
     exitBtn.type = 'button';
     exitBtn.className = 'kc-fish-exit-btn';
@@ -5926,8 +6520,8 @@ export class DesktopFishingController {
     this.testPickerOpen = false;
     if (FISHING_TEST_PICKER_ENABLED) {
       const saved = window.sessionStorage.getItem('kurocat_fishing_test_target');
-      if (saved === 'drumstick' || saved === 'salmon' || saved === 'lobster' || saved === 'crown') {
-        this.testTargetFishId = saved;
+      if (saved && ALL_FISHING_CATCH_IDS.includes(saved as FishingCatchId)) {
+        this.testTargetFishId = saved as FishingCatchId;
       }
       const testWrap = document.createElement('span');
       testWrap.className = 'kc-fish-test-wrap';
@@ -5940,7 +6534,7 @@ export class DesktopFishingController {
       const menu = document.createElement('div');
       menu.className = 'kc-fish-test-menu hidden';
 
-      const optionIds: Array<FishingCatchId | null> = [null, 'drumstick', 'salmon', 'lobster', 'crown'];
+      const optionIds: Array<FishingCatchId | null> = [null, ...ALL_FISHING_CATCH_IDS];
       for (const id of optionIds) {
         const item = document.createElement('button');
         item.type = 'button';
@@ -5980,9 +6574,9 @@ export class DesktopFishingController {
       this.testPickerBtnEl = pickerBtn;
       this.testPickerMenuEl = menu;
       this.topTestBiteBtnEl = biteNowBtn;
-      inner.append(dragHandle, castsPill, testWrap, exitBtn);
+      inner.append(dragHandle, castsPill, aquariumBtn, testWrap, exitBtn);
     } else {
-      inner.append(dragHandle, castsPill, exitBtn);
+      inner.append(dragHandle, castsPill, aquariumBtn, exitBtn);
     }
     this.topBarEl.appendChild(inner);
 
@@ -5993,8 +6587,30 @@ export class DesktopFishingController {
     this.topLuckyTagEl = luckyTag;
     this.topModeBarBtn = null;
     this.topModeWheelBtn = null;
+    this.topAquariumBtnEl = aquariumBtn;
     this.topExitBtn = exitBtn;
     this.updateTopBarUI();
+  }
+
+  public refreshAquariumBadge(): void {
+    if (!this.topAquariumBtnEl) return;
+    const pill = this.callbacks.getAquariumPillState?.();
+    if (!pill) {
+      this.topAquariumBtnEl.style.display = 'none';
+      return;
+    }
+    this.topAquariumBtnEl.style.display = '';
+    this.topAquariumBtnEl.classList.toggle('active', pill.enabled);
+    const label = t('fishing.bar_aquarium');
+    const safeLabel = label === 'fishing.bar_aquarium' ? '鱼缸' : label;
+    this.topAquariumBtnEl.textContent = `🐠 ${safeLabel} ${pill.count}/${pill.maxSlots}`;
+    this.topAquariumBtnEl.title = pill.enabled
+      ? (t('fishing.bar_aquarium_hide_title') === 'fishing.bar_aquarium_hide_title'
+        ? '点击收起桌面鱼缸'
+        : t('fishing.bar_aquarium_hide_title'))
+      : (t('fishing.bar_aquarium_show_title') === 'fishing.bar_aquarium_show_title'
+        ? '点击打开桌面鱼缸'
+        : t('fishing.bar_aquarium_show_title'));
   }
 
   private setTestTargetFish(id: FishingCatchId | null): void {
@@ -6056,6 +6672,7 @@ export class DesktopFishingController {
     if (this.topExitBtn) {
       this.topExitBtn.disabled = false;
     }
+    this.refreshAquariumBadge();
   }
 
   private mountCrownChoiceUI(): void {
@@ -6075,7 +6692,11 @@ export class DesktopFishingController {
       e.stopPropagation();
       wearBtn.blur();
       this.sfx.unlock();
-      this.setWearCrown(true);
+      if (this.crownChoiceVariant === 'diamond') {
+        this.setWearDiamondCrown(true);
+      } else {
+        this.setWearCrown(true);
+      }
     });
     this.crownChoiceWearBtnEl = wearBtn;
 
@@ -6086,7 +6707,11 @@ export class DesktopFishingController {
     skipBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       skipBtn.blur();
-      this.setWearCrown(false);
+      if (this.crownChoiceVariant === 'diamond') {
+        this.setWearDiamondCrown(false);
+      } else {
+        this.setWearCrown(false);
+      }
     });
     this.crownChoiceSkipBtnEl = skipBtn;
 
@@ -6181,7 +6806,10 @@ export class DesktopFishingController {
     if (this.phase === 'caught' || this.phase === 'escaped' || this.phase === 'idle') {
       // Anti-mishit lockout (0.9s normal / 1.5s for 1% crown / 0.65s escaped)
       if (this.phase === 'caught') {
-        const lockout = this.lastResult?.fish.id === 'crown' ? 1.5 : 0.9;
+        const lockout =
+          this.lastResult?.fish.id === 'crown' || this.lastResult?.fish.id === 'diamond_crown'
+            ? 1.5
+            : 0.9;
         if (this.phaseTime < lockout) return;
       } else if (this.phase === 'escaped' && this.phaseTime < 0.65) {
         return;

@@ -118,21 +118,29 @@ export interface Character3DCafeState {
   elapsed: number;
   phase: 'grinding' | 'pouring' | 'frothing' | 'serving' | 'waiting' | 'sipping';
   phaseTime: number;
-  /** World-space root transform copied from catRoot during Cat Café mode. */
+  /** World-space root transform copied from catRoot during café mode. */
   rootPos: THREE.Vector3;
   rootRot: THREE.Euler;
   rootScale: number;
-  /** Screen-left and screen-right hand world targets (kettle/pitcher/tamp/bell/mug). */
+  /** Exact 3D world-space hand targets (portafilter / kettle handle / milk pitcher / bell / mug flanks / counter rest). */
   leftHandWorld: THREE.Vector3;
   rightHandWorld: THREE.Vector3;
-  /** World-space gaze target (espresso machine, brewing mug, tray, or camera). */
+  /** World-space gaze target (espresso portafilter, brewing mug, sliding served cup, or sipping mug). */
   lookTargetWorld: THREE.Vector3;
   leanX: number;
   leanZ: number;
   hopY: number;
+  headYaw: number;
+  headPitch: number;
+  headRoll: number;
   happy: boolean;
+  isHappy: boolean;
   sipPulse: number;
+  bellTapAmt: number;
+  petTriggered: boolean;
   privacyAmt: number;
+  apronMaterial?: THREE.Material;
+  strapMaterial?: THREE.Material;
 }
 
 export interface Character3DAccessoryFit {
@@ -157,6 +165,7 @@ export interface Character3DAdapter {
   onTapZone?(zone: 'nose' | 'chin' | 'tail' | 'head' | 'body'): void;
   syncDeskTransform?(deskHopY: number, peek: number): boolean;
   updateFishingPose?(fishing: Character3DFishingState): void;
+  updateCafePose?(cafe: Character3DCafeState): void;
   getAccessoryFit?(): Character3DAccessoryFit | null;
   setSkin?(skin: CatSkinConfig): void;
   dispose(): void;

@@ -17,11 +17,38 @@ pub enum AdminAutostartCliAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsRunQuery {
+    Absent,
+    Enabled(String),
+    DisabledByWindows(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminTaskQuery {
     Absent,
-    Present { exe_path: Option<String> },
+    Present {
+        exe_path: Option<String>,
+        enabled: bool,
+        target_exists: bool,
+    },
     AccessDenied,
     Error(String),
+}
+
+/// Evaluates Windows 10/11 `Explorer\StartupApproved\Run` binary state.
+/// Per Windows Shell convention, an even first byte (`0x00`, `0x02`, `0x06`) means Enabled,
+/// while an odd first byte (`0x01`, `0x03`, `0x05`, `0x07`) means Disabled in Task Manager / Settings.
+pub fn is_startup_approved_disabled(raw: &[u8]) -> bool {
+    raw.first().is_some_and(|b| (b & 0x01) != 0)
+}
+
+/// Returns `true` if a Windows `AppCompatFlags\Layers` string contains the `RUNASADMIN` token,
+/// which causes Explorer's `HKCU\...\Run` logon launcher to silently skip the executable with
+/// `ERROR_ELEVATION_REQUIRED (740)`.
+pub fn has_runasadmin_compat_flag(value: &str) -> bool {
+    value
+        .split_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("RUNASADMIN"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +232,32 @@ pub fn extract_command_from_task_xml(xml: &str) -> Option<String> {
     }
 }
 
+/// Checks whether a Task Scheduler 1.2 XML definition keeps both `<Settings>` and `<LogonTrigger>`
+/// enabled (each defaults to `true` when `<Enabled>` is omitted per the MS Task Scheduler schema).
+pub fn is_task_xml_enabled(xml: &str) -> bool {
+    fn section_enabled(xml: &str, open: &str, close: &str) -> bool {
+        let Some(s) = xml.find(open) else {
+            return true;
+        };
+        let rest = &xml[s + open.len()..];
+        let Some(e) = rest.find(close) else {
+            return true;
+        };
+        let body = &rest[..e];
+        let Some(es) = body.find("<Enabled>") else {
+            return true;
+        };
+        let after = &body[es + "<Enabled>".len()..];
+        let Some(ee) = after.find("</Enabled>") else {
+            return true;
+        };
+        !after[..ee].trim().eq_ignore_ascii_case("false")
+    }
+
+    section_enabled(xml, "<Settings>", "</Settings>")
+        && section_enabled(xml, "<LogonTrigger>", "</LogonTrigger>")
+}
+
 pub fn paths_match_windows_exe(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
         s.trim()
@@ -220,42 +273,68 @@ pub fn paths_match_windows_exe(a: &str, b: &str) -> bool {
 pub fn reconcile_windows_autostart_state(
     saved_autostart: bool,
     saved_autostart_admin: bool,
-    run_entry: Option<&str>,
+    run_query: &WindowsRunQuery,
     task_query: &AdminTaskQuery,
     current_exe: &str,
     self_elevated: bool,
 ) -> (bool, bool, bool, bool) {
     match task_query {
-        AdminTaskQuery::Present { exe_path } => {
-            let stale_task = exe_path
+        AdminTaskQuery::Present {
+            exe_path,
+            enabled: true,
+            target_exists,
+        } => {
+            let matches_current = exe_path
                 .as_deref()
-                .map(|p| !paths_match_windows_exe(p, current_exe))
-                .unwrap_or(true);
-            // If admin task exists, make sure Run entry is absent so Windows never double-starts.
-            let needs_refresh_task = self_elevated && stale_task;
-            let needs_cleanup_run = run_entry.is_some();
-            (true, true, needs_cleanup_run, needs_refresh_task)
-        }
-        AdminTaskQuery::Absent => {
-            if let Some(run_path) = run_entry {
+                .is_some_and(|p| paths_match_windows_exe(p, current_exe));
+            if matches_current {
+                let needs_cleanup_run = !matches!(run_query, WindowsRunQuery::Absent);
+                return (true, true, needs_cleanup_run, false);
+            }
+            if self_elevated {
+                let needs_cleanup_run = !matches!(run_query, WindowsRunQuery::Absent);
+                return (true, true, needs_cleanup_run, true);
+            }
+            if *target_exists {
+                // Another existing copy owns the elevated task (e.g. a dev/portable build launched
+                // beside an installed copy): keep the active admin status truthful and avoid double-start.
+                let needs_cleanup_run = matches!(run_query, WindowsRunQuery::Enabled(_));
+                return (true, true, needs_cleanup_run, false);
+            }
+            // The elevated task points to a deleted/moved executable and we are not elevated so we
+            // cannot silently rewrite it. Never claim admin autostart works or delete a working Run key!
+            if let WindowsRunQuery::Enabled(run_path) = run_query {
                 let stale_run = !paths_match_windows_exe(run_path, current_exe);
                 (true, false, stale_run, false)
             } else {
-                // Neither Task Scheduler entry nor HKCU Run entry exists on the system.
+                (false, false, false, false)
+            }
+        }
+        AdminTaskQuery::Present { enabled: false, .. } | AdminTaskQuery::Absent => {
+            if let WindowsRunQuery::Enabled(run_path) = run_query {
+                let stale_run = !paths_match_windows_exe(run_path, current_exe);
+                (true, false, stale_run, false)
+            } else {
+                // Neither an enabled Task Scheduler entry nor an approved HKCU\Run entry is active.
                 (false, false, false, false)
             }
         }
         AdminTaskQuery::AccessDenied | AdminTaskQuery::Error(_) => {
-            // Do not overwrite user intent if Task Scheduler could not be queried.
+            // Do not overwrite admin intent if Task Scheduler could not be queried.
             let norm_admin = saved_autostart && saved_autostart_admin;
-            let stale_run = if saved_autostart && !norm_admin {
-                run_entry
-                    .map(|p| !paths_match_windows_exe(p, current_exe))
-                    .unwrap_or(false)
+            if saved_autostart && !norm_admin {
+                match run_query {
+                    WindowsRunQuery::Enabled(run_path) => {
+                        let stale_run = !paths_match_windows_exe(run_path, current_exe);
+                        (true, false, stale_run, false)
+                    }
+                    WindowsRunQuery::DisabledByWindows(_) | WindowsRunQuery::Absent => {
+                        (false, false, false, false)
+                    }
+                }
             } else {
-                false
-            };
-            (saved_autostart, norm_admin, stale_run, false)
+                (saved_autostart, norm_admin, false, false)
+            }
         }
     }
 }
@@ -266,6 +345,7 @@ mod win_impl {
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{BSTR, VARIANT};
+    use windows::Win32::Foundation::VARIANT_TRUE;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -276,8 +356,8 @@ mod win_impl {
     };
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, BOOL, HANDLE};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-        REG_SZ,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_QUERY_VALUE, REG_BINARY, REG_SZ,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetExitCodeProcess, WaitForSingleObject,
@@ -430,10 +510,18 @@ mod win_impl {
 
         match unsafe { folder.GetTask(&BSTR::from(ADMIN_TASK_NAME)) } {
             Ok(task) => {
-                let exe_path = unsafe { task.Xml().ok() }
-                    .map(|b| b.to_string())
-                    .and_then(|xml| extract_command_from_task_xml(&xml));
-                AdminTaskQuery::Present { exe_path }
+                let com_enabled = unsafe { task.Enabled().map(|v| v.as_bool()).unwrap_or(true) };
+                let xml = unsafe { task.Xml().ok() }.map(|b| b.to_string());
+                let xml_enabled = xml.as_deref().map(is_task_xml_enabled).unwrap_or(true);
+                let exe_path = xml.as_deref().and_then(extract_command_from_task_xml);
+                let target_exists = exe_path
+                    .as_deref()
+                    .is_some_and(|p| std::path::Path::new(p).is_file());
+                AdminTaskQuery::Present {
+                    exe_path,
+                    enabled: com_enabled && xml_enabled,
+                    target_exists,
+                }
             }
             Err(e) => {
                 let code = e.code().0;
@@ -448,15 +536,66 @@ mod win_impl {
         }
     }
 
-    /// Queries the existing `HKCU\...\Run\KuroCat` string value, if present.
-    pub fn query_windows_run_autostart() -> Option<String> {
-        let subkey = to_wide(OsStr::new("Software\\Microsoft\\Windows\\CurrentVersion\\Run"));
+    fn query_startup_approved_disabled_in(subkey_name: &str) -> bool {
+        let subkey = to_wide(OsStr::new(subkey_name));
         let value_name = to_wide(OsStr::new("KuroCat"));
         unsafe {
             let mut hkey: HKEY = std::ptr::null_mut();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) != 0
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            ) != 0
             {
-                return None;
+                return false;
+            }
+            let mut value_type: u32 = 0;
+            let mut byte_len: u32 = 0;
+            let st = RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            );
+            if st != 0 || value_type != REG_BINARY || byte_len == 0 || byte_len > 64 {
+                RegCloseKey(hkey);
+                return false;
+            }
+            let mut buf = vec![0u8; byte_len as usize];
+            let st2 = RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                buf.as_mut_ptr(),
+                &mut byte_len,
+            );
+            RegCloseKey(hkey);
+            st2 == 0 && is_startup_approved_disabled(&buf[..(byte_len as usize).min(buf.len())])
+        }
+    }
+
+    /// Queries the existing `HKCU\...\Run\KuroCat` string value AND cross-checks
+    /// Windows 10/11 `Explorer\StartupApproved\Run` so Task Manager / Settings disables
+    /// are honestly detected instead of misleadingly showing autostart as enabled (#282).
+    pub fn query_windows_run_autostart() -> WindowsRunQuery {
+        let subkey = to_wide(OsStr::new("Software\\Microsoft\\Windows\\CurrentVersion\\Run"));
+        let value_name = to_wide(OsStr::new("KuroCat"));
+        let raw_path = unsafe {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            ) != 0
+            {
+                return WindowsRunQuery::Absent;
             }
             let mut value_type: u32 = 0;
             let mut byte_len: u32 = 0;
@@ -470,7 +609,7 @@ mod win_impl {
             );
             if st != 0 || value_type != REG_SZ || byte_len < 2 {
                 RegCloseKey(hkey);
-                return None;
+                return WindowsRunQuery::Absent;
             }
             let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
             let st2 = RegQueryValueExW(
@@ -483,17 +622,86 @@ mod win_impl {
             );
             RegCloseKey(hkey);
             if st2 != 0 {
-                return None;
+                return WindowsRunQuery::Absent;
             }
             let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             let raw = String::from_utf16_lossy(&buf[..end]);
             let trimmed = raw.trim().trim_matches('"').trim();
             if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
+                return WindowsRunQuery::Absent;
+            }
+            trimmed.to_string()
+        };
+
+        let disabled = query_startup_approved_disabled_in(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+        ) || {
+            #[cfg(target_arch = "x86")]
+            {
+                query_startup_approved_disabled_in(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
+                )
+            }
+            #[cfg(not(target_arch = "x86"))]
+            {
+                false
+            }
+        };
+
+        if disabled {
+            WindowsRunQuery::DisabledByWindows(raw_path)
+        } else {
+            WindowsRunQuery::Enabled(raw_path)
+        }
+    }
+
+    /// Checks whether the user marked `exe_path` with "Run this program as an administrator"
+    /// (`RUNASADMIN`) in Windows compatibility layers, which silently blocks `HKCU\Run` logon launch.
+    pub fn query_exe_has_runasadmin_compat(exe_path: &str) -> bool {
+        let subkey = to_wide(OsStr::new(
+            "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers",
+        ));
+        let value_name = to_wide(OsStr::new(exe_path));
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            unsafe {
+                let mut hkey: HKEY = std::ptr::null_mut();
+                if RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) != 0 {
+                    continue;
+                }
+                let mut value_type: u32 = 0;
+                let mut byte_len: u32 = 0;
+                let st = RegQueryValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut value_type,
+                    std::ptr::null_mut(),
+                    &mut byte_len,
+                );
+                if st == 0 && value_type == REG_SZ && byte_len >= 2 && byte_len <= 1024 {
+                    let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
+                    let st2 = RegQueryValueExW(
+                        hkey,
+                        value_name.as_ptr(),
+                        std::ptr::null_mut(),
+                        &mut value_type,
+                        buf.as_mut_ptr().cast(),
+                        &mut byte_len,
+                    );
+                    RegCloseKey(hkey);
+                    if st2 == 0 {
+                        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        let val = String::from_utf16_lossy(&buf[..end]);
+                        if has_runasadmin_compat_flag(&val) {
+                            return true;
+                        }
+                    }
+                } else {
+                    RegCloseKey(hkey);
+                }
             }
         }
+        false
     }
 
     /// Registers `\KuroCat\AutoStartAdmin` directly using the current elevated token.
@@ -524,7 +732,7 @@ mod win_impl {
             }
         };
         unsafe {
-            folder
+            let registered = folder
                 .RegisterTask(
                     &BSTR::from(ADMIN_TASK_NAME),
                     &BSTR::from(xml),
@@ -535,6 +743,8 @@ mod win_impl {
                     &empty,
                 )
                 .map_err(|e| format!("RegisterTask failed: {}", e))?;
+            // Explicitly ensure the task is enabled even if an older copy had been disabled in Task Scheduler.
+            let _ = registered.SetEnabled(VARIANT_TRUE);
         }
         Ok(())
     }
@@ -659,22 +869,34 @@ mod win_impl {
             let _ = crate::config::set_windows_autostart(false);
             Ok((true, true))
         } else if autostart {
-            // 2) Normal autostart: if admin task exists, remove it first (keeps mutual exclusion).
-            if matches!(
-                query_admin_autostart_task(),
-                AdminTaskQuery::Present { .. } | AdminTaskQuery::AccessDenied
-            ) {
+            // 2) Normal autostart: if an *enabled* admin task exists (or cannot be queried),
+            //    remove it first to preserve mutual exclusion without triggering a pointless UAC
+            //    prompt when a user previously disabled the task in Task Scheduler.
+            let task_q = query_admin_autostart_task();
+            let needs_delete_admin = match task_q {
+                AdminTaskQuery::Present { enabled: true, .. } | AdminTaskQuery::AccessDenied => {
+                    true
+                }
+                AdminTaskQuery::Present { enabled: false, .. } => crate::win_is_elevated(),
+                _ => false,
+            };
+            if needs_delete_admin {
                 ensure_admin_task(false)?;
             }
             crate::config::set_windows_autostart(true).map_err(AutostartApplyError::failed)?;
             Ok((true, false))
         } else {
-            // 3) Fully disabled: remove admin task first (if UAC is cancelled, report honestly
+            // 3) Fully disabled: remove active admin task first (if UAC is cancelled, report honestly
             //    so the UI does not falsely show autostart off while the admin task remains active).
-            if matches!(
-                query_admin_autostart_task(),
-                AdminTaskQuery::Present { .. } | AdminTaskQuery::AccessDenied
-            ) {
+            let task_q = query_admin_autostart_task();
+            let needs_delete_admin = match task_q {
+                AdminTaskQuery::Present { enabled: true, .. } | AdminTaskQuery::AccessDenied => {
+                    true
+                }
+                AdminTaskQuery::Present { enabled: false, .. } => crate::win_is_elevated(),
+                _ => false,
+            };
+            if needs_delete_admin {
                 ensure_admin_task(false)?;
             }
             crate::config::set_windows_autostart(false).map_err(AutostartApplyError::failed)?;
@@ -705,8 +927,8 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    apply_windows_autostart_mode, query_admin_autostart_task, query_windows_run_autostart,
-    register_admin_autostart_task_direct, run_admin_autostart_cli,
+    apply_windows_autostart_mode, query_admin_autostart_task, query_exe_has_runasadmin_compat,
+    query_windows_run_autostart, register_admin_autostart_task_direct, run_admin_autostart_cli,
 };
 
 #[cfg(not(windows))]
@@ -800,6 +1022,43 @@ mod tests {
     }
 
     #[test]
+    fn parses_startup_approved_and_runasadmin_and_task_xml_enabled_flags() {
+        // StartupApproved\Run even/odd first-byte rule
+        assert!(!is_startup_approved_disabled(&[]));
+        assert!(!is_startup_approved_disabled(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!is_startup_approved_disabled(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(is_startup_approved_disabled(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(is_startup_approved_disabled(&[0x03, 0, 0, 0, 0x10, 0x20, 0x30, 0x40, 0, 0, 0, 0]));
+        assert!(is_startup_approved_disabled(&[0x07, 0, 0, 0]));
+
+        // AppCompatFlags\Layers RUNASADMIN token detection
+        assert!(has_runasadmin_compat_flag("~ RUNASADMIN HIGHDPIAWARE"));
+        assert!(has_runasadmin_compat_flag("runasadmin"));
+        assert!(!has_runasadmin_compat_flag("~ HIGHDPIAWARE"));
+        assert!(!has_runasadmin_compat_flag(""));
+
+        // Task Scheduler XML <Settings><Enabled> and <LogonTrigger><Enabled>
+        let enabled_xml = build_admin_autostart_task_xml(
+            r"C:\KuroCat\KuroCat.exe",
+            r"C:\KuroCat",
+            "S-1-5-21-1-2-3-1001",
+        );
+        assert!(is_task_xml_enabled(&enabled_xml));
+        let disabled_settings = enabled_xml.replace(
+            "<AllowStartOnDemand>true</AllowStartOnDemand>\r\n<Enabled>true</Enabled>",
+            "<AllowStartOnDemand>true</AllowStartOnDemand>\r\n<Enabled>false</Enabled>",
+        );
+        assert_ne!(disabled_settings, enabled_xml);
+        assert!(!is_task_xml_enabled(&disabled_settings));
+        let disabled_trigger = enabled_xml.replace(
+            "<LogonTrigger>\r\n<Enabled>true</Enabled>",
+            "<LogonTrigger>\r\n<Enabled>false</Enabled>",
+        );
+        assert_ne!(disabled_trigger, enabled_xml);
+        assert!(!is_task_xml_enabled(&disabled_trigger));
+    }
+
+    #[test]
     fn reconciles_autostart_channels_and_detects_moved_exe() {
         let exe = r"D:\Tools\KuroCat.exe";
         let old = r"C:\Downloads\KuroCat.exe";
@@ -808,20 +1067,89 @@ mod tests {
         let (a, adm, fix_run, fix_task) = reconcile_windows_autostart_state(
             true,
             true,
-            Some(old),
+            &WindowsRunQuery::Enabled(old.to_string()),
             &AdminTaskQuery::Present {
                 exe_path: Some(old.to_string()),
+                enabled: true,
+                target_exists: false,
             },
             exe,
             true,
         );
         assert_eq!((a, adm, fix_run, fix_task), (true, true, true, true));
 
+        // Admin task points to deleted old exe while current process is non-elevated:
+        // do NOT claim admin autostart works and do NOT delete a valid normal HKCU\Run key!
+        let (a_dead_with_run, adm_dead_with_run, fix_run_dead, fix_task_dead) =
+            reconcile_windows_autostart_state(
+                true,
+                true,
+                &WindowsRunQuery::Enabled(exe.to_string()),
+                &AdminTaskQuery::Present {
+                    exe_path: Some(old.to_string()),
+                    enabled: true,
+                    target_exists: false,
+                },
+                exe,
+                false,
+            );
+        assert_eq!(
+            (a_dead_with_run, adm_dead_with_run, fix_run_dead, fix_task_dead),
+            (true, false, false, false)
+        );
+        let (a_dead_no_run, adm_dead_no_run, fix_run_dead2, fix_task_dead2) =
+            reconcile_windows_autostart_state(
+                true,
+                true,
+                &WindowsRunQuery::Absent,
+                &AdminTaskQuery::Present {
+                    exe_path: Some(old.to_string()),
+                    enabled: true,
+                    target_exists: false,
+                },
+                exe,
+                false,
+            );
+        assert_eq!(
+            (a_dead_no_run, adm_dead_no_run, fix_run_dead2, fix_task_dead2),
+            (false, false, false, false)
+        );
+
+        // Disabled admin task in Task Scheduler must NOT be treated as active or delete HKCU\Run
+        let (a_dis_task, adm_dis_task, fix_run_dis, fix_task_dis) =
+            reconcile_windows_autostart_state(
+                true,
+                true,
+                &WindowsRunQuery::Absent,
+                &AdminTaskQuery::Present {
+                    exe_path: Some(exe.to_string()),
+                    enabled: false,
+                    target_exists: true,
+                },
+                exe,
+                false,
+            );
+        assert_eq!(
+            (a_dis_task, adm_dis_task, fix_run_dis, fix_task_dis),
+            (false, false, false, false)
+        );
+
+        // HKCU\Run exists, but Windows StartupApproved\Run disabled it -> honestly report OFF
+        let (a_sa, adm_sa, fix_run_sa, fix_task_sa) = reconcile_windows_autostart_state(
+            true,
+            false,
+            &WindowsRunQuery::DisabledByWindows(exe.to_string()),
+            &AdminTaskQuery::Absent,
+            exe,
+            false,
+        );
+        assert_eq!((a_sa, adm_sa, fix_run_sa, fix_task_sa), (false, false, false, false));
+
         // Admin task manually deleted by user, no Run key -> reflect honest off state
         let (a2, adm2, fix_run2, fix_task2) = reconcile_windows_autostart_state(
             true,
             true,
-            None,
+            &WindowsRunQuery::Absent,
             &AdminTaskQuery::Absent,
             exe,
             false,
@@ -832,18 +1160,18 @@ mod tests {
         let (a3, adm3, fix_run3, fix_task3) = reconcile_windows_autostart_state(
             true,
             false,
-            Some(old),
+            &WindowsRunQuery::Enabled(old.to_string()),
             &AdminTaskQuery::Absent,
             exe,
             false,
         );
         assert_eq!((a3, adm3, fix_run3, fix_task3), (true, false, true, false));
 
-        // Access denied reading Task Scheduler -> preserve persisted flags without false reset
+        // Access denied reading Task Scheduler -> preserve persisted admin flags without false reset
         let (a4, adm4, fix_run4, fix_task4) = reconcile_windows_autostart_state(
             true,
             true,
-            None,
+            &WindowsRunQuery::Absent,
             &AdminTaskQuery::AccessDenied,
             exe,
             false,

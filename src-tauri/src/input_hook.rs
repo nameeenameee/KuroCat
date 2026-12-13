@@ -177,6 +177,22 @@ pub(crate) fn is_windows_display_sleeping() -> bool {
     WIN_DISPLAY_SLEEPING.load(Ordering::Acquire)
 }
 
+/// Returns milliseconds elapsed since the last OS-level keyboard/mouse/touch input
+/// (`user32!GetLastInputInfo`, read-only and Win7 SP1 safe), or `None` if unavailable.
+#[cfg(windows)]
+pub(crate) fn windows_idle_ms() -> Option<u64> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut lii) } == 0 {
+        return None;
+    }
+    let now_tick = win_tick_count_u32();
+    Some(u64::from(now_tick.wrapping_sub(lii.dwTime)))
+}
+
 #[cfg(windows)]
 fn notify_windows_display_sleep_transition(next: Option<bool>) {
     let Some(sleeping) = next else {
@@ -1635,19 +1651,25 @@ pub fn start_global_hooks(app: AppHandle) {
 
             #[cfg(windows)]
             {
-                let now = Instant::now();
-                if now.duration_since(last_reconcile) >= Duration::from_millis(450) {
-                    last_reconcile = now;
-                    reconcile_windows_held_state(&app, &mut dedup, &mut mouse_down);
-                }
-                if now.duration_since(last_kb_watchdog) >= Duration::from_millis(900) {
-                    last_kb_watchdog = now;
-                    if check_windows_kb_hook_watchdog(
-                        &mut kb_watchdog,
-                        &mut fg_elev_cache,
-                        &dedup.logical_pressed,
-                    ) {
-                        post_windows_thread_msg(&WIN_HOOK_TID, WM_KURO_REHOOK_KB, 0, 0);
+                let sleeping_now = is_windows_display_sleeping();
+                if sleeping_now {
+                    kb_watchdog.on_paused();
+                    release_all_held(&app, &mut dedup, &mut mouse_down);
+                } else {
+                    let now = Instant::now();
+                    if now.duration_since(last_reconcile) >= Duration::from_millis(450) {
+                        last_reconcile = now;
+                        reconcile_windows_held_state(&app, &mut dedup, &mut mouse_down);
+                    }
+                    if now.duration_since(last_kb_watchdog) >= Duration::from_millis(900) {
+                        last_kb_watchdog = now;
+                        if check_windows_kb_hook_watchdog(
+                            &mut kb_watchdog,
+                            &mut fg_elev_cache,
+                            &dedup.logical_pressed,
+                        ) {
+                            post_windows_thread_msg(&WIN_HOOK_TID, WM_KURO_REHOOK_KB, 0, 0);
+                        }
                     }
                 }
             }

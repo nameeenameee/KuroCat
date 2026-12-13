@@ -3,6 +3,7 @@ import type { CatSkinConfig } from './catSkins';
 import type {
   Character3DAccessoryFit,
   Character3DAdapter,
+  Character3DCafeState,
   Character3DFishingState,
   Character3DFrameState,
 } from './customCharacterTypes';
@@ -79,6 +80,17 @@ export class NaiwaCharacter3D implements Character3DAdapter {
       this.root.updateMatrixWorld(true);
     }
     this.devGlbOverlay?.updateFishingPose(fishing);
+  }
+
+  public updateCafePose(cafe: Character3DCafeState): void {
+    if (!this.root.visible && cafe.active) return;
+    if (cafe.active) {
+      this.root.position.copy(cafe.rootPos);
+      this.root.rotation.copy(cafe.rootRot);
+      this.root.scale.setScalar(cafe.rootScale);
+      this.root.updateMatrixWorld(true);
+    }
+    this.devGlbOverlay?.updateCafePose(cafe);
   }
 
   public update(state: Character3DFrameState): void {

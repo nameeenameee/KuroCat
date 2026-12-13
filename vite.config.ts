@@ -16,6 +16,8 @@ export default defineConfig({
         wardrobe: path.resolve(__dirname, 'wardrobe.html'),
         obs: path.resolve(__dirname, 'obs.html'),
         skillHost: path.resolve(__dirname, 'skill-host.html'),
+        aquarium: path.resolve(__dirname, 'aquarium.html'),
+        pianoMenu: path.resolve(__dirname, 'piano-menu.html'),
       },
     },
   },

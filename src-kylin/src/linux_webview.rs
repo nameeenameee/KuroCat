@@ -16,6 +16,9 @@ pub(crate) struct LinuxInputRegionSpec {
     pub left_offset_log: i32,
     pub right_offset_log: i32,
     pub is_2d_stage: bool,
+    pub skill_dock_active: bool,
+    pub night_lamp_rect: Option<(i32, i32, i32, i32)>,
+    pub companion_gift_rect: Option<(i32, i32, i32, i32)>,
     pub picker_rects: Option<[(i32, i32, i32, i32); 3]>,
 }
 
@@ -103,9 +106,27 @@ pub(crate) fn build_linux_input_region_shape(
         return LinuxInputRegionShape::FullWindow;
     }
     if spec.locked {
+        let mut locked_rects: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(2);
+        let top_off = spec.top_offset_log.clamp(0, (spec.win_log_h - 1).max(0));
+        let stage_h = (spec.win_log_h - top_off).max(1);
+        if spec.banner_open {
+            let stage_y0_frac = f64::from(top_off) / f64::from(spec.win_log_h);
+            let stage_h_frac = f64::from(stage_h) / f64::from(spec.win_log_h);
+            let limit = crate::banner_hit_ry_limit_with_height(
+                f64::from(stage_h),
+                f64::from(spec.banner_height_log.max(54)),
+            );
+            push_clamped_norm_rect(
+                &mut locked_rects,
+                0.0,
+                stage_y0_frac,
+                1.0,
+                stage_y0_frac + limit * stage_h_frac,
+                spec.win_log_w,
+                spec.win_log_h,
+            );
+        }
         if spec.headroom_banner_open {
-            let top_off = spec.top_offset_log.clamp(0, (spec.win_log_h - 1).max(0));
-            let stage_h = (spec.win_log_h - top_off).max(1);
             let top_h = (crate::headroom_banner_hit_height_log(
                 f64::from(top_off),
                 f64::from(stage_h),
@@ -113,9 +134,13 @@ pub(crate) fn build_linux_input_region_shape(
             )
             .ceil() as i32)
                 .clamp(1, spec.win_log_h);
-            return LinuxInputRegionShape::Rects(vec![(0, 0, spec.win_log_w, top_h)]);
+            locked_rects.push((0, 0, spec.win_log_w, top_h));
         }
-        return LinuxInputRegionShape::Empty;
+        return if locked_rects.is_empty() {
+            LinuxInputRegionShape::Empty
+        } else {
+            LinuxInputRegionShape::Rects(locked_rects)
+        };
     }
 
     let mut rects: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(18);
@@ -209,6 +234,29 @@ pub(crate) fn build_linux_input_region_shape(
             win_w,
             win_h,
         );
+        if spec.skill_dock_active {
+            push_clamped_norm_rect(
+                &mut rects,
+                pet_x0 + 0.14 * pet_w_frac,
+                pet_y0 + 0.87 * pet_h_frac,
+                pet_x0 + 0.86 * pet_w_frac,
+                pet_y0 + 1.0 * pet_h_frac,
+                win_w,
+                win_h,
+            );
+        }
+        for extra in [spec.night_lamp_rect, spec.companion_gift_rect].into_iter().flatten() {
+            let (x, y, w, h) = extra;
+            if w > 0 && h > 0 {
+                let cx0 = x.clamp(0, win_w);
+                let cy0 = y.clamp(0, win_h);
+                let cx1 = (x + w).clamp(cx0, win_w);
+                let cy1 = (y + h).clamp(cy0, win_h);
+                if cx1 > cx0 && cy1 > cy0 {
+                    rects.push((cx0, cy0, cx1 - cx0, cy1 - cy0));
+                }
+            }
+        }
     }
 
     if spec.banner_open {
@@ -279,6 +327,9 @@ mod tests {
             left_offset_log: 0,
             right_offset_log: 0,
             is_2d_stage: false,
+            skill_dock_active: false,
+            night_lamp_rect: None,
+            companion_gift_rect: None,
             picker_rects: None,
         }
     }

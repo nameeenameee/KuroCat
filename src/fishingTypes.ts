@@ -1,4 +1,37 @@
-export type FishingCatchId = 'drumstick' | 'salmon' | 'lobster' | 'crown';
+export type FishingCatchId =
+  | 'drumstick'
+  | 'puffer'
+  | 'salmon'
+  | 'turtle'
+  | 'koi'
+  | 'octopus'
+  | 'lobster'
+  | 'crab'
+  | 'crown'
+  | 'diamond_crown'
+  | 'arowana'
+  | 'manta'
+  | 'narwhal'
+  | 'angler'
+  | 'oarfish';
+
+export const ALL_FISHING_CATCH_IDS: readonly FishingCatchId[] = [
+  'drumstick',
+  'puffer',
+  'salmon',
+  'turtle',
+  'koi',
+  'octopus',
+  'lobster',
+  'crab',
+  'crown',
+  'diamond_crown',
+  'arowana',
+  'manta',
+  'narwhal',
+  'angler',
+  'oarfish',
+] as const;
 export type FishingTreatFlavor = 'chicken' | 'salmon' | 'lobster';
 export type FishingReelMode = 'bar' | 'wheel';
 export type FishingPlayMode = 'companion' | 'manual';
@@ -47,6 +80,10 @@ export interface FishingSnapshot {
   wearCrown: boolean;
   goldRodUnlocked: boolean;
   useGoldRod: boolean;
+  diamondCrownUnlocked: boolean;
+  wearDiamondCrown: boolean;
+  diamondRodUnlocked: boolean;
+  useDiamondRod: boolean;
   dexCounts: Record<FishingCatchId, number>;
 }
 
@@ -62,17 +99,45 @@ export type FishingMenuCommand =
   | { action: 'feed-treat'; flavor: FishingTreatFlavor }
   | { action: 'toggle-crown'; wear?: boolean }
   | { action: 'toggle-gold-rod'; use?: boolean }
+  | { action: 'toggle-diamond-crown'; wear?: boolean }
+  | { action: 'toggle-diamond-rod'; use?: boolean }
+  | { action: 'toggle-aquarium'; enabled?: boolean }
   | { action: 'summon-test'; catchId?: FishingCatchId }
   | { action: 'cafe-start' }
   | { action: 'cafe-stop' }
-  | { action: 'cafe-toggle' };
+  | { action: 'cafe-toggle' }
+  | { action: 'piano-start' }
+  | { action: 'piano-stop' }
+  | { action: 'piano-toggle' };
+
+export interface LiveFishingCatchEvent {
+  speciesId: Exclude<FishingCatchId, 'drumstick' | 'crown' | 'diamond_crown'>;
+  cm: number;
+  quality: 0 | 1 | 2 | 3;
+  isNew: boolean;
+  byCatAuto: boolean;
+}
+
+export interface AquariumPillState {
+  enabled: boolean;
+  count: number;
+  maxSlots: number;
+  duplicateCount: number;
+}
 
 export interface DesktopFishingCallbacks {
   onSnapshotChange(snapshot: FishingSnapshot): void;
   onStartTreatFeeding(flavor: FishingTreatFlavor): void;
   onExitRequested(): void;
   onWearCrownChange(wear: boolean): void;
+  onWearDiamondCrownChange?: (wear: boolean) => void;
   onDragWindowRequested?: () => void;
+  /** Fired whenever a live aquatic species is reeled in (default-to-aquarium or trade for treats). */
+  onLiveFishCaught?: (event: LiveFishingCatchEvent) => void;
+  /** Fired when user clicks the 🐠 鱼缸 toggle pill inside the fishing toolbar. */
+  onToggleAquariumRequested?: () => void;
+  /** Live state for the 🐠 鱼缸 pill on the fishing toolbar. */
+  getAquariumPillState?: () => AquariumPillState;
   /** Returns true when a Skin Plaza / wardrobe headTop accessory is worn so the temporary fishing straw hat yields cleanly. */
   hasCustomHeadAccessory?: () => boolean;
   isSoundMuted(): boolean;
@@ -103,10 +168,13 @@ export interface DesktopFishingLike {
   onTreatFeedingFinished(completed: boolean): void;
   setWearCrown(wear: boolean): void;
   setUseGoldRod(use: boolean): void;
+  setWearDiamondCrown?(wear: boolean): void;
+  setUseDiamondRod?(use: boolean): void;
   triggerBite(forcedId?: FishingCatchId): void;
   handleMenuCommand(cmd: FishingMenuCommand): void;
   onDisplaySleep?(sleeping: boolean): void;
   refreshLocale?(): void;
+  refreshAquariumBadge?(): void;
 }
 
 export const DEFAULT_FISHING_SNAPSHOT: FishingSnapshot = {
@@ -137,11 +205,26 @@ export const DEFAULT_FISHING_SNAPSHOT: FishingSnapshot = {
   wearCrown: false,
   goldRodUnlocked: false,
   useGoldRod: false,
+  diamondCrownUnlocked: false,
+  wearDiamondCrown: false,
+  diamondRodUnlocked: false,
+  useDiamondRod: false,
   dexCounts: {
     drumstick: 0,
+    puffer: 0,
     salmon: 0,
+    turtle: 0,
+    koi: 0,
+    octopus: 0,
     lobster: 0,
+    crab: 0,
     crown: 0,
+    diamond_crown: 0,
+    arowana: 0,
+    manta: 0,
+    narwhal: 0,
+    angler: 0,
+    oarfish: 0,
   },
 };
 
@@ -164,13 +247,14 @@ export function rollFishingWaitDuration(
   ruleMode: FishingRuleMode,
   luckyCastsLeft = 0,
   rng: () => number = Math.random,
+  diamondRodActive = false,
 ): number {
   const u = Math.max(0, Math.min(1, rng()));
   const base =
     ruleMode === 'casual'
       ? CASUAL_BITE_WAIT_MIN_S + u * (CASUAL_BITE_WAIT_MAX_S - CASUAL_BITE_WAIT_MIN_S)
       : FOCUS_BITE_WAIT_MIN_S + u * (FOCUS_BITE_WAIT_MAX_S - FOCUS_BITE_WAIT_MIN_S);
-  return base * (luckyCastsLeft > 0 ? 0.8 : 1.0);
+  return base * (luckyCastsLeft > 0 ? 0.8 : 1.0) * (diamondRodActive ? 0.92 : 1.0);
 }
 
 export function normalizeFishingTreatFlavor(raw: unknown): FishingTreatFlavor {
@@ -228,6 +312,21 @@ export function cloneFishingSnapshot(snap: FishingSnapshot): FishingSnapshot {
   const dexCounts = { ...snap.dexCounts };
   const crownUnlocked = Boolean(snap.crownUnlocked || (dexCounts.crown ?? 0) > 0);
   const goldRodUnlocked = Boolean(snap.goldRodUnlocked || crownUnlocked);
+  const diamondCrownUnlocked = Boolean(snap.diamondCrownUnlocked || (dexCounts.diamond_crown ?? 0) > 0);
+  const diamondRodUnlocked = Boolean(snap.diamondRodUnlocked || diamondCrownUnlocked);
+  const wearDiamondCrown = Boolean(diamondCrownUnlocked && snap.wearDiamondCrown);
+  const wearCrown = Boolean(crownUnlocked && snap.wearCrown && !wearDiamondCrown);
+  const useDiamondRod = diamondRodUnlocked
+    ? typeof snap.useDiamondRod === 'boolean'
+      ? snap.useDiamondRod
+      : true
+    : false;
+  const useGoldRod =
+    goldRodUnlocked && !useDiamondRod
+      ? typeof snap.useGoldRod === 'boolean'
+        ? snap.useGoldRod
+        : true
+      : false;
   return {
     ...snap,
     ruleMode,
@@ -236,9 +335,13 @@ export function cloneFishingSnapshot(snap: FishingSnapshot): FishingSnapshot {
     typingCountEnabled: ruleMode === 'focus',
     keysPerCast: KEYS_PER_FISHING_CAST,
     crownUnlocked,
-    wearCrown: Boolean(crownUnlocked && snap.wearCrown),
+    wearCrown,
     goldRodUnlocked,
-    useGoldRod: goldRodUnlocked ? (typeof snap.useGoldRod === 'boolean' ? snap.useGoldRod : true) : false,
+    useGoldRod,
+    diamondCrownUnlocked,
+    wearDiamondCrown,
+    diamondRodUnlocked,
+    useDiamondRod,
     ingredients: { ...snap.ingredients },
     treatBag: { ...snap.treatBag },
     dexCounts,
@@ -253,10 +356,9 @@ function hasFishingProgress(snap: FishingSnapshot): boolean {
     snap.typingProgress > 0 ||
     snap.crownUnlocked ||
     snap.goldRodUnlocked ||
-    snap.dexCounts.drumstick > 0 ||
-    snap.dexCounts.salmon > 0 ||
-    snap.dexCounts.lobster > 0 ||
-    snap.dexCounts.crown > 0
+    snap.diamondCrownUnlocked ||
+    snap.diamondRodUnlocked ||
+    ALL_FISHING_CATCH_IDS.some((id) => (snap.dexCounts[id] ?? 0) > 0)
   );
 }
 
@@ -310,7 +412,7 @@ export function normalizeFishingSnapshot(raw: unknown): FishingSnapshot {
       }
     }
     if (p.dexCounts && typeof p.dexCounts === 'object') {
-      for (const id of ['drumstick', 'salmon', 'lobster', 'crown'] as const) {
+      for (const id of ALL_FISHING_CATCH_IDS) {
         const v = (p.dexCounts as Partial<Record<FishingCatchId, unknown>>)[id];
         if (typeof v === 'number' && Number.isFinite(v)) base.dexCounts[id] = Math.max(0, Math.floor(v));
       }
@@ -326,6 +428,22 @@ export function normalizeFishingSnapshot(raw: unknown): FishingSnapshot {
         ? p.useGoldRod
         : true
       : false;
+
+    const inferredDiamondCrown = base.dexCounts.diamond_crown > 0;
+    const explicitDiamondCrown = Boolean(p.diamondCrownUnlocked);
+    const explicitDiamondRod = Boolean(p.diamondRodUnlocked || explicitDiamondCrown);
+    base.diamondCrownUnlocked = explicitDiamondCrown || inferredDiamondCrown;
+    if (typeof p.wearDiamondCrown === 'boolean') {
+      base.wearDiamondCrown = base.diamondCrownUnlocked && p.wearDiamondCrown;
+    }
+    if (base.wearDiamondCrown) base.wearCrown = false;
+    base.diamondRodUnlocked = explicitDiamondRod || base.diamondCrownUnlocked;
+    base.useDiamondRod = base.diamondRodUnlocked
+      ? typeof p.useDiamondRod === 'boolean' && (explicitDiamondRod || p.useDiamondRod)
+        ? p.useDiamondRod
+        : true
+      : false;
+    if (base.useDiamondRod) base.useGoldRod = false;
   }
   base.active = false;
   return base;
@@ -350,12 +468,10 @@ export function mergeFishingSnapshots(
   const preferExistingMutable = existingHasProgress && !incomingHasProgress;
   const auth = preferExistingMutable ? existing : incoming;
 
-  const dexCounts: Record<FishingCatchId, number> = {
-    drumstick: Math.max(existing.dexCounts.drumstick, incoming.dexCounts.drumstick),
-    salmon: Math.max(existing.dexCounts.salmon, incoming.dexCounts.salmon),
-    lobster: Math.max(existing.dexCounts.lobster, incoming.dexCounts.lobster),
-    crown: Math.max(existing.dexCounts.crown, incoming.dexCounts.crown),
-  };
+  const dexCounts = {} as Record<FishingCatchId, number>;
+  for (const id of ALL_FISHING_CATCH_IDS) {
+    dexCounts[id] = Math.max(existing.dexCounts[id] ?? 0, incoming.dexCounts[id] ?? 0);
+  }
 
   const crownUnlocked = Boolean(
     existing.crownUnlocked || incoming.crownUnlocked || dexCounts.crown > 0,
@@ -363,26 +479,54 @@ export function mergeFishingSnapshots(
   const goldRodUnlocked = Boolean(
     existing.goldRodUnlocked || incoming.goldRodUnlocked || crownUnlocked,
   );
+  const diamondCrownUnlocked = Boolean(
+    existing.diamondCrownUnlocked || incoming.diamondCrownUnlocked || dexCounts.diamond_crown > 0,
+  );
+  const diamondRodUnlocked = Boolean(
+    existing.diamondRodUnlocked || incoming.diamondRodUnlocked || diamondCrownUnlocked,
+  );
 
-  const wearCrown = crownUnlocked
-    ? auth.crownUnlocked
-      ? auth.wearCrown
-      : existing.crownUnlocked
-        ? existing.wearCrown
-        : incoming.crownUnlocked
-          ? incoming.wearCrown
+  const wearDiamondCrown = diamondCrownUnlocked
+    ? auth.diamondCrownUnlocked
+      ? auth.wearDiamondCrown
+      : existing.diamondCrownUnlocked
+        ? existing.wearDiamondCrown
+        : incoming.diamondCrownUnlocked
+          ? incoming.wearDiamondCrown
           : false
     : false;
 
-  const useGoldRod = goldRodUnlocked
-    ? auth.goldRodUnlocked
-      ? auth.useGoldRod
-      : existing.goldRodUnlocked
-        ? existing.useGoldRod
-        : incoming.goldRodUnlocked
-          ? incoming.useGoldRod
+  const wearCrown =
+    crownUnlocked && !wearDiamondCrown
+      ? auth.crownUnlocked
+        ? auth.wearCrown
+        : existing.crownUnlocked
+          ? existing.wearCrown
+          : incoming.crownUnlocked
+            ? incoming.wearCrown
+            : false
+      : false;
+
+  const useDiamondRod = diamondRodUnlocked
+    ? auth.diamondRodUnlocked
+      ? auth.useDiamondRod
+      : existing.diamondRodUnlocked
+        ? existing.useDiamondRod
+        : incoming.diamondRodUnlocked
+          ? incoming.useDiamondRod
           : true
     : false;
+
+  const useGoldRod =
+    goldRodUnlocked && !useDiamondRod
+      ? auth.goldRodUnlocked
+        ? auth.useGoldRod
+        : existing.goldRodUnlocked
+          ? existing.useGoldRod
+          : incoming.goldRodUnlocked
+            ? incoming.useGoldRod
+            : true
+      : false;
 
   const ruleMode = auth.ruleMode;
   return {
@@ -405,6 +549,10 @@ export function mergeFishingSnapshots(
     wearCrown,
     goldRodUnlocked,
     useGoldRod,
+    diamondCrownUnlocked,
+    wearDiamondCrown,
+    diamondRodUnlocked,
+    useDiamondRod,
     dexCounts,
   };
 }

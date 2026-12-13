@@ -147,7 +147,9 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ "${1:-}" == "--2d" ]]; then
   shift
+  export WEBKIT_DISABLE_COMPOSITING_MODE=1
   export KUROCAT_SOFTWARE_RENDER=1
+  export KUROCAT_DISABLE_WEBGL=1
 fi
 
 if ! ldconfig -p 2>/dev/null | grep -q 'libwebkit2gtk-4\.0\.so\.37'; then

@@ -1,6 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { emit, listen } from '@tauri-apps/api/event';
 import { getActiveLocale, onLocaleChange, t } from './i18n';
+import { CAT_PIANO_SKILL_ID } from './piano/catPianoSkillMeta';
+import {
+  isSkillPinnedToDock,
+  setSkillPinnedToDock,
+  SKILL_DOCK_EVENT_PIN,
+  supportsSkillDock,
+} from './skillDockPrefs';
 
 export interface InstalledSkillMeta {
   id: string;
@@ -28,6 +35,42 @@ interface SkillInstallResult {
   installed: InstalledSkillMeta[];
 }
 
+export interface SkillUpdateItem {
+  id: string;
+  code: string;
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  compatible: boolean;
+  minClientVersion: string;
+  apiVersion: number;
+  incompatReason?: string | null;
+  changelog?: Record<string, string>;
+  packBytes?: number;
+}
+
+export interface SkillUpdateCheckResult {
+  checkedAt: number;
+  mirrorUsed: string;
+  updates: SkillUpdateItem[];
+  availableCount: number;
+  compatibleCount: number;
+}
+
+interface SkillBatchUpdateFailure {
+  id: string;
+  code: string;
+  error: string;
+}
+
+interface SkillBatchUpdateResult {
+  updatedIds: string[];
+  failed: SkillBatchUpdateFailure[];
+  mirrorUsed: string;
+  installed: InstalledSkillMeta[];
+  remaining: SkillUpdateCheckResult;
+}
+
 interface DailyActivityMini {
   totalKeys: number;
   totalClicks: number;
@@ -38,23 +81,63 @@ export interface InlineSkillsHost {
   isTauri: () => boolean;
   onLayoutChanged?: () => void;
   onSwitchToInteractTab?: () => void;
+  onCheckAppUpdate?: () => void;
   isNonCatBreed?: () => boolean;
+  isPianoUnsupportedBreed?: () => boolean;
   isCafeActive?: () => boolean;
   getCafeTodayCups?: () => number;
   onToggleCafeDesktop?: () => void;
   onStopCafeDesktop?: () => void;
+  isPianoActive?: () => boolean;
+  getPianoPieceTitle?: () => string;
+  onTogglePianoDesktop?: () => void;
+  onStopPianoDesktop?: () => void;
 }
 
 let host: InlineSkillsHost | null = null;
 let installedSkills: InstalledSkillMeta[] = [];
+let skillUpdatesMap: Map<string, SkillUpdateItem> = new Map();
 let todayActivity: DailyActivityMini | null = null;
 let installing = false;
+let checkingUpdates = false;
+let updatingAll = false;
+const updatingSkillIds = new Set<string>();
+let statusAutoClearTimer: number | null = null;
 let openDrawerSkillId: string | null = null;
 let pendingDeleteSkillId: string | null = null;
 let pendingDeleteTimer: number | null = null;
 let lastSkillWorkflowAt = loadSkillWorkflowAt();
+let lastRenderedSkillsSignature = '';
+let pointerPressedInSkillsList = false;
+let deferredSkillsRender = false;
+let pointerGuardFallbackTimer: number | null = null;
+
+function computeSkillsRenderSignature(visibleSkills: InstalledSkillMeta[]): string {
+  const loc = getActiveLocale();
+  const nonCat = Boolean(host?.isNonCatBreed?.());
+  const cafeOn = Boolean(host?.isCafeActive?.());
+  const cafeCups = host?.getCafeTodayCups?.() ?? 0;
+  const pianoOn = Boolean(host?.isPianoActive?.());
+  const pianoTitle = host?.getPianoPieceTitle?.() ?? '';
+  const actKey = todayActivity
+    ? `${todayActivity.totalKeys}:${todayActivity.totalClicks}:${todayActivity.clockOutAt ?? ''}`
+    : '';
+  const itemsKey = visibleSkills
+    .map((s) => {
+      const upd = skillUpdatesMap.get(s.id);
+      const updKey = upd ? `${upd.latestVersion}:${upd.compatible ? 1 : 0}` : '';
+      const busy = updatingSkillIds.has(s.id) ? 1 : 0;
+      return `${s.id}@${s.version}:${s.enabled ? 1 : 0}:${isSkillPinnedToDock(s.id) ? 1 : 0}:${updKey}:${busy}`;
+    })
+    .join(',');
+  return `${loc}|n:${nonCat ? 1 : 0}|${itemsKey}|d:${openDrawerSkillId ?? ''}|x:${pendingDeleteSkillId ?? ''}|u:${checkingUpdates ? 1 : 0}:${updatingAll ? 1 : 0}|c:${cafeOn ? 1 : 0}:${cafeCups}|p:${pianoOn ? 1 : 0}:${pianoTitle}|a:${actKey}`;
+}
 
 export function notifyInlineSkillsCafeState(): void {
+  renderSkillsList();
+}
+
+export function notifyInlineSkillsPianoState(): void {
   renderSkillsList();
 }
 
@@ -85,7 +168,7 @@ export function clearSkillWorkflowActive(): void {
 }
 
 export function shouldStayOnInteractTab(): boolean {
-  if (installing) return true;
+  if (installing || updatingAll || updatingSkillIds.size > 0) return true;
   if (importDrawerEl && !importDrawerEl.classList.contains('hidden')) return true;
   const ts = Math.max(lastSkillWorkflowAt, loadSkillWorkflowAt());
   if (ts > 0 && Date.now() - ts < 90_000) return true;
@@ -95,12 +178,77 @@ export function shouldStayOnInteractTab(): boolean {
 let sectionEl: HTMLElement | null = null;
 let countEl: HTMLElement | null = null;
 let listEl: HTMLElement | null = null;
+let updateAllBtn: HTMLButtonElement | null = null;
+let checkUpdatesBtn: HTMLButtonElement | null = null;
 let openPlazaBtn: HTMLButtonElement | null = null;
 let importToggleBtn: HTMLButtonElement | null = null;
 let importDrawerEl: HTMLElement | null = null;
 let codeInputEl: HTMLInputElement | null = null;
 let importSubmitBtn: HTMLButtonElement | null = null;
 let statusEl: HTMLElement | null = null;
+
+function applyUpdateCheckResult(res: SkillUpdateCheckResult | null | undefined): void {
+  const nextMap = new Map<string, SkillUpdateItem>();
+  if (res && Array.isArray(res.updates)) {
+    for (const item of res.updates) {
+      if (item && item.id && item.hasUpdate) {
+        nextMap.set(item.id, item);
+      }
+    }
+  }
+  skillUpdatesMap = nextMap;
+  renderSkillsHeaderActions();
+  renderSkillsList();
+}
+
+function syncUpdateMapWithInstalled(): void {
+  const installedById = new Map(installedSkills.map((s) => [s.id, s]));
+  let changed = false;
+  for (const [id, item] of skillUpdatesMap.entries()) {
+    const cur = installedById.get(id);
+    if (!cur || cur.version === item.latestVersion) {
+      skillUpdatesMap.delete(id);
+      changed = true;
+    }
+  }
+  if (changed) {
+    renderSkillsHeaderActions();
+  }
+}
+
+function getCompatibleUpdatesCount(visibleSkills: InstalledSkillMeta[]): number {
+  let count = 0;
+  for (const s of visibleSkills) {
+    const upd = skillUpdatesMap.get(s.id);
+    if (upd && upd.hasUpdate && upd.compatible) count += 1;
+  }
+  return count;
+}
+
+function renderSkillsHeaderActions(): void {
+  const visibleSkills = installedSkills.filter((s) => s.id !== CAT_PIANO_SKILL_ID);
+  const compatCount = getCompatibleUpdatesCount(visibleSkills);
+
+  if (updateAllBtn) {
+    if (updatingAll) {
+      updateAllBtn.classList.remove('hidden');
+      updateAllBtn.disabled = true;
+      updateAllBtn.textContent = t('menu.skill_updating_all');
+    } else if (compatCount > 0) {
+      updateAllBtn.classList.remove('hidden');
+      updateAllBtn.disabled = checkingUpdates || updatingSkillIds.size > 0;
+      updateAllBtn.textContent = t('menu.skill_update_all_btn', { count: String(compatCount) });
+    } else {
+      updateAllBtn.classList.add('hidden');
+      updateAllBtn.disabled = false;
+    }
+  }
+
+  if (checkUpdatesBtn) {
+    checkUpdatesBtn.classList.toggle('is-spinning', checkingUpdates);
+    checkUpdatesBtn.disabled = checkingUpdates || updatingAll;
+  }
+}
 
 function pickLocalizedText(map: Record<string, string> | undefined, fallback: string): string {
   if (!map || typeof map !== 'object') return fallback;
@@ -113,8 +261,12 @@ function pickLocalizedText(map: Record<string, string> | undefined, fallback: st
   return map['zh-CN'] || map['en-US'] || Object.values(map)[0] || fallback;
 }
 
-function setStatus(msg: string, kind: 'info' | 'ok' | 'err' = 'info'): void {
+function setStatus(msg: string, kind: 'info' | 'ok' | 'err' = 'info', autoClearMs = 0): void {
   if (!statusEl) return;
+  if (statusAutoClearTimer !== null) {
+    window.clearTimeout(statusAutoClearTimer);
+    statusAutoClearTimer = null;
+  }
   if (!msg) {
     statusEl.textContent = '';
     statusEl.classList.add('hidden');
@@ -125,13 +277,36 @@ function setStatus(msg: string, kind: 'info' | 'ok' | 'err' = 'info'): void {
   statusEl.dataset.kind = kind;
   statusEl.classList.remove('hidden');
   host?.onLayoutChanged?.();
+  if (autoClearMs > 0) {
+    statusAutoClearTimer = window.setTimeout(() => {
+      statusAutoClearTimer = null;
+      setStatus('');
+      host?.onLayoutChanged?.();
+    }, autoClearMs);
+  }
 }
 
-function renderSkillsList(): void {
+function renderSkillsList(force = false): void {
   if (!sectionEl || !listEl || !countEl) return;
-  countEl.textContent = String(installedSkills.length);
+  if (pointerPressedInSkillsList && !force) {
+    deferredSkillsRender = true;
+    return;
+  }
+  // Built-in default permanent skill `cat-piano` lives in the top Hero Interactive Grid and cannot be uninstalled.
+  const visibleSkills = installedSkills.filter((s) => s.id !== CAT_PIANO_SKILL_ID);
+  if (openDrawerSkillId && !visibleSkills.some((s) => s.id === openDrawerSkillId)) {
+    openDrawerSkillId = null;
+  }
+  const nextSig = computeSkillsRenderSignature(visibleSkills);
+  if (!force && nextSig === lastRenderedSkillsSignature) {
+    return;
+  }
+  lastRenderedSkillsSignature = nextSig;
 
-  if (installedSkills.length === 0) {
+  countEl.textContent = String(visibleSkills.length);
+  renderSkillsHeaderActions();
+
+  if (visibleSkills.length === 0) {
     sectionEl.classList.add('hidden');
     listEl.innerHTML = '';
     host?.onLayoutChanged?.();
@@ -141,15 +316,13 @@ function renderSkillsList(): void {
   sectionEl.classList.remove('hidden');
   listEl.innerHTML = '';
 
-  if (openDrawerSkillId && !installedSkills.some((s) => s.id === openDrawerSkillId)) {
-    openDrawerSkillId = null;
-  }
-
   const createDrawerEl = (skill: InstalledSkillMeta, openSkillWindow: () => void): HTMLElement => {
     const drawer = document.createElement('section');
     drawer.className = 'menu-card inline-skill-drawer';
+    const upd = skillUpdatesMap.get(skill.id);
+    const isUpdatingThis = updatingAll || updatingSkillIds.has(skill.id);
 
-    // Top row: skill code + version + enable/pause switch
+    // Top row: skill code + version (+ optional -> vNext badge) + enable/pause switch
     const switchRow = document.createElement('div');
     switchRow.className = 'setting-row inline-skill-drawer-row';
 
@@ -158,10 +331,20 @@ function renderSkillsList(): void {
     const statusLabel = document.createElement('span');
     statusLabel.className = 'setting-label';
     statusLabel.textContent = t('menu.skill_toggle_enable');
+
+    const verLine = document.createElement('span');
+    verLine.className = 'inline-skill-ver-line';
     const codeBadge = document.createElement('span');
     codeBadge.className = 'inline-skill-code-tag';
     codeBadge.textContent = `${skill.code} · v${skill.version}`;
-    metaWrap.append(statusLabel, codeBadge);
+    verLine.appendChild(codeBadge);
+    if (upd && upd.hasUpdate) {
+      const nextVerBadge = document.createElement('span');
+      nextVerBadge.className = 'inline-skill-ver-next' + (upd.compatible ? '' : ' is-incompat');
+      nextVerBadge.textContent = `→ v${upd.latestVersion}`;
+      verLine.appendChild(nextVerBadge);
+    }
+    metaWrap.append(statusLabel, verLine);
 
     const toggleBtn = document.createElement('button');
     toggleBtn.type = 'button';
@@ -184,6 +367,9 @@ function renderSkillsList(): void {
           if (skill.id === 'cat-cafe' && !nextEnabled) {
             host?.onStopCafeDesktop?.();
           }
+          if (skill.id === CAT_PIANO_SKILL_ID && !nextEnabled) {
+            host?.onStopPianoDesktop?.();
+          }
           renderSkillsList();
         })
         .catch((err) => {
@@ -192,6 +378,93 @@ function renderSkillsList(): void {
     });
 
     switchRow.append(metaWrap, toggleBtn);
+
+    // Optional compact update strip when a newer version is available for this skill
+    let updateStrip: HTMLDivElement | null = null;
+    if (upd && upd.hasUpdate) {
+      updateStrip = document.createElement('div');
+      updateStrip.className = 'inline-skill-update-strip' + (upd.compatible ? '' : ' is-incompat');
+
+      const copyWrap = document.createElement('div');
+      copyWrap.className = 'inline-skill-update-copy';
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'inline-skill-update-title';
+      titleSpan.textContent = upd.compatible
+        ? t('menu.skill_update_available_title', { ver: upd.latestVersion })
+        : t('menu.skill_update_incompat_title', { ver: upd.minClientVersion });
+
+      const noteSpan = document.createElement('span');
+      noteSpan.className = 'inline-skill-update-note';
+      if (upd.compatible) {
+        const localizedNote = pickLocalizedText(upd.changelog, '');
+        noteSpan.textContent = localizedNote || t('menu.skill_update_default_note');
+      } else {
+        noteSpan.textContent = upd.incompatReason || t('menu.skill_update_default_note');
+      }
+      copyWrap.append(titleSpan, noteSpan);
+
+      const ctaBtn = document.createElement('button');
+      ctaBtn.type = 'button';
+      ctaBtn.className = 'inline-skill-update-cta' + (upd.compatible ? '' : ' is-incompat');
+      if (upd.compatible) {
+        ctaBtn.disabled = isUpdatingThis;
+        ctaBtn.textContent = isUpdatingThis
+          ? t('menu.skill_updating_btn')
+          : t('menu.skill_update_btn');
+        ctaBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          void updateSingleSkill(skill.id);
+        });
+      } else {
+        ctaBtn.textContent = t('menu.skill_upgrade_app_btn');
+        ctaBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          host?.onCheckAppUpdate?.();
+        });
+      }
+
+      updateStrip.append(copyWrap, ctaBtn);
+    }
+
+    // Optional Scheme-1 Bottom Skill Dock pin toggle (for skills supporting live bottom status pill)
+    let dockRow: HTMLDivElement | null = null;
+    if (supportsSkillDock(skill)) {
+      const pinned = isSkillPinnedToDock(skill.id);
+      const zh = getActiveLocale().toLowerCase().startsWith('zh');
+      dockRow = document.createElement('div');
+      dockRow.className = 'setting-row inline-skill-drawer-row inline-skill-dock-row';
+
+      const dockMeta = document.createElement('span');
+      dockMeta.className = 'inline-skill-drawer-meta';
+      const dockLabel = document.createElement('span');
+      dockLabel.className = 'setting-label';
+      dockLabel.textContent = zh ? '底部铭牌常驻' : 'Pin to Bottom Dock';
+      const dockHint = document.createElement('span');
+      dockHint.className = 'inline-skill-code-tag';
+      dockHint.textContent = zh ? '键盘下方常驻，不挡头顶 AI 气泡' : 'Under keyboard · clear of AI bubbles';
+      dockMeta.append(dockLabel, dockHint);
+
+      const dockToggleBtn = document.createElement('button');
+      dockToggleBtn.type = 'button';
+      dockToggleBtn.className = 'inline-switch-btn inline-skill-toggle' + (pinned ? ' is-on' : '');
+      dockToggleBtn.setAttribute('role', 'switch');
+      dockToggleBtn.setAttribute('aria-checked', pinned ? 'true' : 'false');
+      dockToggleBtn.title = zh ? '在键盘下方常驻实时状态铭牌' : 'Show compact live pill below keyboard';
+      dockToggleBtn.innerHTML =
+        '<span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>';
+      dockToggleBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        markSkillWorkflowActive();
+        const nextPinned = !isSkillPinnedToDock(skill.id);
+        setSkillPinnedToDock(skill.id, nextPinned);
+        if (host?.isTauri()) {
+          void emit(SKILL_DOCK_EVENT_PIN, { skillId: skill.id, pinned: nextPinned }).catch(() => {});
+        }
+        renderSkillsList();
+      });
+
+      dockRow.append(dockMeta, dockToggleBtn);
+    }
 
     // Bottom row: Open panel button + 2-tap Uninstall button
     const actionRow = document.createElement('div');
@@ -244,6 +517,9 @@ function renderSkillsList(): void {
           if (skill.id === 'cat-cafe') {
             host?.onStopCafeDesktop?.();
           }
+          if (skill.id === CAT_PIANO_SKILL_ID) {
+            host?.onStopPianoDesktop?.();
+          }
           renderSkillsList();
         })
         .catch((err) => {
@@ -252,27 +528,35 @@ function renderSkillsList(): void {
     });
 
     actionRow.append(openBtn, delBtn);
-    drawer.append(switchRow, actionRow);
+    drawer.append(switchRow);
+    if (updateStrip) drawer.append(updateStrip);
+    if (dockRow) drawer.append(dockRow);
+    drawer.append(actionRow);
     return drawer;
   };
 
-  for (let i = 0; i < installedSkills.length; i += 2) {
-    const rowPair = installedSkills.slice(i, i + 2);
+  for (let i = 0; i < visibleSkills.length; i += 2) {
+    const rowPair = visibleSkills.slice(i, i + 2);
     const isSingleRow = rowPair.length === 1;
     let openSkillInRow: { skill: InstalledSkillMeta; openFn: () => void } | null = null;
 
     for (const skill of rowPair) {
       const isDrawerOpen = openDrawerSkillId === skill.id;
       const isCatCafe = skill.id === 'cat-cafe';
+      const isCatPiano = skill.id === CAT_PIANO_SKILL_ID;
       const cafeActiveNow = isCatCafe && Boolean(host?.isCafeActive?.());
-      const nonCatBlocked = isCatCafe && Boolean(host?.isNonCatBreed?.());
+      const pianoActiveNow = isCatPiano && Boolean(host?.isPianoActive?.());
+      const nonCatBlocked =
+        (isCatCafe && Boolean(host?.isNonCatBreed?.())) ||
+        (isCatPiano && Boolean(host?.isPianoUnsupportedBreed?.()));
+      const desktopModeActiveNow = cafeActiveNow || pianoActiveNow;
 
       const tile = document.createElement('div');
       tile.className =
         'interact-mode-tile inline-skill-tile' +
         (isSingleRow ? ' interact-mode-tile-wide' : '') +
         (skill.enabled ? '' : ' is-paused') +
-        (cafeActiveNow && !nonCatBlocked ? ' is-active' : '') +
+        (desktopModeActiveNow && !nonCatBlocked ? ' is-active' : '') +
         (nonCatBlocked ? ' is-disabled' : '') +
         (isDrawerOpen ? ' is-drawer-open' : '');
 
@@ -290,6 +574,11 @@ function renderSkillsList(): void {
           host.onToggleCafeDesktop?.();
           return;
         }
+        if (isCatPiano) {
+          if (!skill.enabled || nonCatBlocked) return;
+          host.onTogglePianoDesktop?.();
+          return;
+        }
         openSkillWindow();
       };
 
@@ -301,7 +590,11 @@ function renderSkillsList(): void {
         ? cafeActiveNow
           ? '退出 3D 猫猫咖啡厅'
           : '进入 3D 猫猫咖啡厅'
-        : t('menu.skill_open_title');
+        : isCatPiano
+          ? pianoActiveNow
+            ? '退出 3D 猫猫钢琴厅'
+            : '进入 3D 猫猫钢琴厅'
+          : t('menu.skill_open_title');
       mainBtn.addEventListener('click', onTileMainClick);
 
       const iconWrap = document.createElement('span');
@@ -322,7 +615,11 @@ function renderSkillsList(): void {
           ? getActiveLocale().toLowerCase().startsWith('zh')
             ? '退出咖啡厅'
             : 'Exit Café'
-          : pickLocalizedText(skill.name, skill.code);
+          : isCatPiano && pianoActiveNow
+            ? getActiveLocale().toLowerCase().startsWith('zh')
+              ? '退出钢琴厅'
+              : 'Exit Piano'
+            : pickLocalizedText(skill.name, skill.code);
 
       const subEl = document.createElement('span');
       subEl.className = 'interact-tile-sub';
@@ -331,7 +628,7 @@ function renderSkillsList(): void {
         const cups = host?.getCafeTodayCups?.() ?? 0;
         const isZh = getActiveLocale().toLowerCase().startsWith('zh');
         if (nonCatBlocked) {
-          subEl.textContent = t('menu.treat_feed_cats_only');
+          subEl.textContent = isZh ? '暂不支持当前角色' : 'Character unsupported';
         } else if (!skill.enabled) {
           subEl.textContent = t('menu.skill_sub_paused');
         } else if (cafeActiveNow) {
@@ -340,6 +637,20 @@ function renderSkillsList(): void {
           subEl.textContent = isZh ? `今日 ${cups} 杯 · 进吧台` : `${cups} cups · Open`;
         } else {
           subEl.textContent = isZh ? '3D 手冲拉花吧台' : '3D Barista Counter';
+        }
+      } else if (isCatPiano) {
+        const isZh = getActiveLocale().toLowerCase().startsWith('zh');
+        const pieceTitle = (host?.getPianoPieceTitle?.() || '').trim();
+        if (nonCatBlocked) {
+          subEl.textContent = isZh ? '暂不支持开放角色' : 'Open skins unsupported';
+        } else if (!skill.enabled) {
+          subEl.textContent = t('menu.skill_sub_paused');
+        } else if (pianoActiveNow) {
+          subEl.textContent = pieceTitle
+            ? isZh ? `演奏中 · ${pieceTitle}` : `Playing · ${pieceTitle}`
+            : isZh ? '演奏中 · 点击退出' : 'Playing · Click to exit';
+        } else {
+          subEl.textContent = isZh ? '2D / 3D 音乐厅钢琴' : '2D / 3D Concert Piano';
         }
       } else if (hasActivityPerm && skill.enabled && todayActivity) {
         const kStr = todayActivity.totalKeys.toLocaleString();
@@ -356,14 +667,21 @@ function renderSkillsList(): void {
       mainBtn.append(iconWrap, textWrap);
 
       // Right-side chevron button (exact same UI & interaction as Fishing / Treat tiles!)
+      const updForTile = skillUpdatesMap.get(skill.id);
       const gearBtn = document.createElement('button');
       gearBtn.type = 'button';
       gearBtn.className = 'interact-tile-gear' + (isDrawerOpen ? ' is-open' : '');
       gearBtn.setAttribute('aria-expanded', isDrawerOpen ? 'true' : 'false');
-      gearBtn.title = t('menu.tile_settings_title');
-      gearBtn.setAttribute('aria-label', t('menu.tile_settings_title'));
+      gearBtn.title =
+        updForTile && updForTile.hasUpdate
+          ? `${t('menu.tile_settings_title')} · ${t('menu.skill_update_available_title', { ver: updForTile.latestVersion })}`
+          : t('menu.tile_settings_title');
+      gearBtn.setAttribute('aria-label', gearBtn.title);
       gearBtn.innerHTML =
-        '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>';
+        '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>' +
+        (updForTile && updForTile.hasUpdate
+          ? `<span class="skill-gear-update-dot${updForTile.compatible ? '' : ' is-incompat'}" aria-hidden="true"></span>`
+          : '');
       gearBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         markSkillWorkflowActive();
@@ -388,11 +706,114 @@ function renderSkillsList(): void {
   host?.onLayoutChanged?.();
 }
 
+export async function checkInlineSkillUpdates(force = false, silent = false): Promise<void> {
+  if (!host?.isTauri() || checkingUpdates) return;
+  checkingUpdates = true;
+  renderSkillsHeaderActions();
+  try {
+    const res = await invoke<SkillUpdateCheckResult>('skills_check_updates', { force });
+    applyUpdateCheckResult(res);
+    if (!silent) {
+      if (res.availableCount > 0) {
+        setStatus(
+          t('menu.skill_check_found', { count: String(res.availableCount) }),
+          'ok',
+          2600,
+        );
+      } else {
+        setStatus(t('menu.skill_check_uptodate'), 'info', 2200);
+      }
+    }
+  } catch (err) {
+    if (!silent) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus(msg || t('menu.skill_check_failed'), 'err', 3200);
+    }
+  } finally {
+    checkingUpdates = false;
+    renderSkillsHeaderActions();
+    renderSkillsList();
+  }
+}
+
+async function updateSingleSkill(skillId: string): Promise<void> {
+  if (!host?.isTauri() || updatingAll || updatingSkillIds.has(skillId)) return;
+  markSkillWorkflowActive();
+  updatingSkillIds.add(skillId);
+  renderSkillsHeaderActions();
+  renderSkillsList(true);
+  try {
+    const res = await invoke<SkillInstallResult>('skills_update_one', { id: skillId });
+    installedSkills = Array.isArray(res.installed) ? res.installed : installedSkills;
+    syncUpdateMapWithInstalled();
+    const skillName = pickLocalizedText(res.skill?.name, res.skill?.code || skillId);
+    setStatus(
+      t('menu.skill_update_ok', { name: skillName, ver: res.skill?.version || '' }),
+      'ok',
+      2600,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    setStatus(t('menu.skill_update_failed', { err: msg }), 'err', 3600);
+  } finally {
+    updatingSkillIds.delete(skillId);
+    renderSkillsHeaderActions();
+    renderSkillsList(true);
+  }
+}
+
+async function updateAllCompatibleSkills(): Promise<void> {
+  if (!host?.isTauri() || updatingAll || checkingUpdates) return;
+  markSkillWorkflowActive();
+  updatingAll = true;
+  renderSkillsHeaderActions();
+  renderSkillsList(true);
+  try {
+    const res = await invoke<SkillBatchUpdateResult>('skills_update_all');
+    installedSkills = Array.isArray(res.installed) ? res.installed : installedSkills;
+    applyUpdateCheckResult(res.remaining);
+    if (res.updatedIds.length > 0 && res.failed.length === 0) {
+      setStatus(
+        t('menu.skill_update_all_ok', { count: String(res.updatedIds.length) }),
+        'ok',
+        2600,
+      );
+    } else if (res.failed.length > 0) {
+      setStatus(
+        t('menu.skill_update_failed', { err: res.failed[0]?.error || '' }),
+        'err',
+        3600,
+      );
+    } else {
+      setStatus(t('menu.skill_check_uptodate'), 'info', 2200);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    setStatus(t('menu.skill_update_failed', { err: msg }), 'err', 3600);
+  } finally {
+    updatingAll = false;
+    renderSkillsHeaderActions();
+    renderSkillsList(true);
+  }
+}
+
 export async function refreshInlineSkills(): Promise<void> {
   if (!host?.isTauri()) return;
   try {
-    const list = await invoke<InstalledSkillMeta[]>('skills_list');
+    const [list, cachedUpdates] = await Promise.all([
+      invoke<InstalledSkillMeta[]>('skills_list'),
+      invoke<SkillUpdateCheckResult | null>('skills_get_cached_updates').catch(() => null),
+    ]);
     installedSkills = Array.isArray(list) ? list : [];
+    if (cachedUpdates) {
+      const nextMap = new Map<string, SkillUpdateItem>();
+      for (const item of cachedUpdates.updates || []) {
+        if (item && item.id && item.hasUpdate) nextMap.set(item.id, item);
+      }
+      skillUpdatesMap = nextMap;
+    } else {
+      syncUpdateMapWithInstalled();
+    }
     const hasActivity = installedSkills.some(
       (s) => s.enabled && s.permissions.includes('activity.daily_stats'),
     );
@@ -475,12 +896,48 @@ export function initInlineSkills(nextHost: InlineSkillsHost): void {
   sectionEl = document.getElementById('inline-skills-section');
   countEl = document.getElementById('inline-skills-count');
   listEl = document.getElementById('inline-skills-list');
+  updateAllBtn = document.getElementById('btn-inline-skills-update-all') as HTMLButtonElement | null;
+  checkUpdatesBtn = document.getElementById('btn-inline-skills-check-updates') as HTMLButtonElement | null;
   openPlazaBtn = document.getElementById('btn-inline-open-skills') as HTMLButtonElement | null;
   importToggleBtn = document.getElementById('btn-inline-skill-import-toggle') as HTMLButtonElement | null;
   importDrawerEl = document.getElementById('inline-skill-import-drawer');
   codeInputEl = document.getElementById('inline-skill-code-input') as HTMLInputElement | null;
   importSubmitBtn = document.getElementById('btn-inline-skill-import') as HTMLButtonElement | null;
   statusEl = document.getElementById('inline-skill-status');
+
+  updateAllBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    void updateAllCompatibleSkills();
+  });
+
+  checkUpdatesBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    markSkillWorkflowActive();
+    void checkInlineSkillUpdates(true, false);
+  });
+
+  // Guard against mid-click DOM rebuilds (e.g. Focus Fishing IPC broadcasts on mousedown)
+  // that would otherwise detach the pressed <button> before mouseup/click fires (#269).
+  const releasePointerGuard = () => {
+    if (!pointerPressedInSkillsList) return;
+    pointerPressedInSkillsList = false;
+    if (pointerGuardFallbackTimer !== null) {
+      window.clearTimeout(pointerGuardFallbackTimer);
+      pointerGuardFallbackTimer = null;
+    }
+    if (deferredSkillsRender) {
+      deferredSkillsRender = false;
+      window.setTimeout(() => renderSkillsList(), 0);
+    }
+  };
+  listEl?.addEventListener('pointerdown', () => {
+    pointerPressedInSkillsList = true;
+    if (pointerGuardFallbackTimer !== null) window.clearTimeout(pointerGuardFallbackTimer);
+    pointerGuardFallbackTimer = window.setTimeout(releasePointerGuard, 1500);
+  });
+  window.addEventListener('pointerup', releasePointerGuard, true);
+  window.addEventListener('pointercancel', releasePointerGuard, true);
+  window.addEventListener('blur', releasePointerGuard);
 
   openPlazaBtn?.addEventListener('click', () => {
     markSkillWorkflowActive();
@@ -516,12 +973,20 @@ export function initInlineSkills(nextHost: InlineSkillsHost): void {
   });
 
   if (host.isTauri()) {
-    void refreshInlineSkills();
-    onLocaleChange(() => renderSkillsList());
+    void refreshInlineSkills().then(() => {
+      void checkInlineSkillUpdates(false, true);
+    });
+    onLocaleChange(() => renderSkillsList(true));
     void listen<InstalledSkillMeta[]>('kuro-skills-updated', (ev) => {
       if (Array.isArray(ev.payload)) {
         installedSkills = ev.payload;
+        syncUpdateMapWithInstalled();
         renderSkillsList();
+      }
+    });
+    void listen<SkillUpdateCheckResult>('kuro-skills-updates-available', (ev) => {
+      if (ev.payload && typeof ev.payload === 'object') {
+        applyUpdateCheckResult(ev.payload);
       }
     });
   }

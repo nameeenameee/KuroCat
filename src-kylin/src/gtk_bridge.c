@@ -97,6 +97,7 @@ typedef struct {
     int32_t target_h;
     guint restore_source_id;
     int32_t restore_attempts;
+    int32_t web_crash_recoveries;
     SnapshotClearState *snapshot_state;
 } KuroWindowHandle;
 
@@ -608,6 +609,54 @@ static gboolean on_webkit_context_menu(
     return TRUE;
 }
 
+static void on_webkit_web_process_terminated(
+    WebKitWebView *wv,
+    WebKitWebProcessTerminationReason reason,
+    gpointer user_data
+) {
+    KuroWindowHandle *h = (KuroWindowHandle *)user_data;
+    fprintf(
+        stderr,
+        "[kurocat-kylin] WebKitWebProcess terminated (label=%s reason=%d recoveries=%d)\n",
+        (h && h->label) ? h->label : "?",
+        (int)reason,
+        h ? h->web_crash_recoveries : 0
+    );
+    if (!h || h->web_crash_recoveries >= 2) {
+        return;
+    }
+    h->web_crash_recoveries++;
+    WebKitSettings *settings = webkit_web_view_get_settings(wv);
+    if (settings) {
+        webkit_settings_set_hardware_acceleration_policy(
+            settings,
+            WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER
+        );
+        webkit_settings_set_enable_webgl(settings, FALSE);
+    }
+    webkit_web_view_reload_bypass_cache(wv);
+}
+
+static gboolean on_webkit_load_failed(
+    WebKitWebView *wv,
+    WebKitLoadEvent load_event,
+    gchar *failing_uri,
+    GError *error,
+    gpointer user_data
+) {
+    (void)wv;
+    KuroWindowHandle *h = (KuroWindowHandle *)user_data;
+    fprintf(
+        stderr,
+        "[kurocat-kylin] WebView load-failed (label=%s event=%d uri=%s err=%s)\n",
+        (h && h->label) ? h->label : "?",
+        (int)load_event,
+        failing_uri ? failing_uri : "",
+        (error && error->message) ? error->message : "unknown"
+    );
+    return FALSE;
+}
+
 static gboolean on_webview_key_press(GtkWidget *widget, GdkEventKey *event, gpointer user_data) {
     KuroWindowHandle *h = (KuroWindowHandle *)user_data;
     if (!event) {
@@ -890,13 +939,21 @@ void *kuro_win_create(
 
     WebKitSettings *settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(wv));
     if (settings) {
+        const char *sw = getenv("KUROCAT_SOFTWARE_RENDER");
+        const char *no_comp = getenv("WEBKIT_DISABLE_COMPOSITING_MODE");
+        const char *no_webgl = getenv("KUROCAT_DISABLE_WEBGL");
+        gboolean software_render =
+            (sw && (strcmp(sw, "1") == 0 || strcasecmp(sw, "true") == 0)) ||
+            (no_comp && (strcmp(no_comp, "1") == 0 || strcasecmp(no_comp, "true") == 0));
+        gboolean disable_webgl =
+            no_webgl && (strcmp(no_webgl, "1") == 0 || strcasecmp(no_webgl, "true") == 0);
+
         webkit_settings_set_enable_javascript(settings, TRUE);
-        webkit_settings_set_enable_webgl(settings, TRUE);
+        webkit_settings_set_enable_webgl(settings, disable_webgl ? FALSE : TRUE);
         webkit_settings_set_media_playback_requires_user_gesture(settings, FALSE);
         webkit_settings_set_enable_page_cache(settings, FALSE);
 
-        const char *sw = getenv("KUROCAT_SOFTWARE_RENDER");
-        if (sw && (strcmp(sw, "1") == 0 || strcasecmp(sw, "true") == 0)) {
+        if (software_render) {
             webkit_settings_set_hardware_acceleration_policy(
                 settings,
                 WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER
@@ -917,6 +974,8 @@ void *kuro_win_create(
 
     g_signal_connect(wv, "context-menu", G_CALLBACK(on_webkit_context_menu), NULL);
     g_signal_connect(wv, "key-press-event", G_CALLBACK(on_webview_key_press), h);
+    g_signal_connect(wv, "web-process-terminated", G_CALLBACK(on_webkit_web_process_terminated), h);
+    g_signal_connect(wv, "load-failed", G_CALLBACK(on_webkit_load_failed), h);
 
     if (transparent && should_enable_snapshot_clear_c()) {
         SnapshotClearState *st = (SnapshotClearState *)calloc(1, sizeof(SnapshotClearState));

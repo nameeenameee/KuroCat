@@ -42,10 +42,16 @@ data class KuroFishingState(
     val wearCrown: Boolean = false,
     val goldRodUnlocked: Boolean = false,
     val useGoldRod: Boolean = false,
+    val diamondCrownUnlocked: Boolean = false,
+    val wearDiamondCrown: Boolean = false,
+    val diamondRodUnlocked: Boolean = false,
+    val useDiamondRod: Boolean = false,
     val dexDrumstick: Int = 0,
     val dexSalmon: Int = 0,
     val dexLobster: Int = 0,
     val dexCrown: Int = 0,
+    val dexDiamondCrown: Int = 0,
+    val extraDexCounts: Map<String, Int> = emptyMap(),
 ) {
     fun treatStock(flavor: String): Int = when (flavor) {
         "salmon" -> treatSalmon
@@ -324,11 +330,19 @@ object KuroPrefs {
 
     // ---- 3D & 2D Sailboat Fishing Persistent State (Desktop V5.2.2 Monotonic Parity, #243) ----
 
+    private val CORE_FISHING_DEX_KEYS = setOf("drumstick", "salmon", "lobster", "crown", "diamond_crown")
+    private val LIVE_FISH_DEX_KEYS = listOf(
+        "puffer", "turtle", "koi", "octopus", "crab",
+        "arowana", "manta", "narwhal", "angler", "oarfish"
+    )
+
     private fun isValidFishingJsonObj(obj: JSONObject): Boolean =
         obj.has("dexCounts") ||
             obj.has("crownUnlocked") ||
+            obj.has("diamondCrownUnlocked") ||
             obj.has("caughtCount") ||
             obj.has("goldRodUnlocked") ||
+            obj.has("diamondRodUnlocked") ||
             obj.has("treatBag") ||
             obj.has("typingTotalKeys")
 
@@ -345,10 +359,14 @@ object KuroPrefs {
             state.typingProgress > 0 ||
             state.crownUnlocked ||
             state.goldRodUnlocked ||
+            state.diamondCrownUnlocked ||
+            state.diamondRodUnlocked ||
             state.dexDrumstick > 0 ||
             state.dexSalmon > 0 ||
             state.dexLobster > 0 ||
-            state.dexCrown > 0
+            state.dexCrown > 0 ||
+            state.dexDiamondCrown > 0 ||
+            state.extraDexCounts.values.any { it > 0 }
 
     private fun hasStrictFishingGain(merged: KuroFishingState, baseline: KuroFishingState): Boolean =
         merged.caughtCount > baseline.caughtCount ||
@@ -356,15 +374,42 @@ object KuroPrefs {
             merged.typingTotalKeys > baseline.typingTotalKeys ||
             (merged.crownUnlocked && !baseline.crownUnlocked) ||
             (merged.goldRodUnlocked && !baseline.goldRodUnlocked) ||
+            (merged.diamondCrownUnlocked && !baseline.diamondCrownUnlocked) ||
+            (merged.diamondRodUnlocked && !baseline.diamondRodUnlocked) ||
             merged.dexDrumstick > baseline.dexDrumstick ||
             merged.dexSalmon > baseline.dexSalmon ||
             merged.dexLobster > baseline.dexLobster ||
-            merged.dexCrown > baseline.dexCrown
+            merged.dexCrown > baseline.dexCrown ||
+            merged.dexDiamondCrown > baseline.dexDiamondCrown ||
+            merged.extraDexCounts.any { (k, v) -> v > (baseline.extraDexCounts[k] ?: 0) }
+
+    private fun sanitizeExtraDexCounts(raw: Map<String, Int>): Map<String, Int> {
+        val out = LinkedHashMap<String, Int>()
+        for (k in LIVE_FISH_DEX_KEYS) {
+            out[k] = (raw[k] ?: 0).coerceAtLeast(0)
+        }
+        for ((k, v) in raw) {
+            val cleanKey = k.trim()
+            if (cleanKey.isEmpty() || cleanKey in CORE_FISHING_DEX_KEYS) continue
+            val cleanVal = v.coerceAtLeast(0)
+            if (cleanVal > 0 || cleanKey in out) {
+                out[cleanKey] = cleanVal
+            }
+        }
+        return out
+    }
 
     private fun sanitizeFishingState(state: KuroFishingState): KuroFishingState {
         val dexCrown = state.dexCrown.coerceAtLeast(0)
         val crownUnlocked = state.crownUnlocked || dexCrown > 0
         val goldRodUnlocked = state.goldRodUnlocked || crownUnlocked
+        val dexDiamondCrown = state.dexDiamondCrown.coerceAtLeast(0)
+        val diamondCrownUnlocked = state.diamondCrownUnlocked || dexDiamondCrown > 0
+        val diamondRodUnlocked = state.diamondRodUnlocked || diamondCrownUnlocked
+        val wearDiamondCrown = diamondCrownUnlocked && state.wearDiamondCrown
+        val wearCrown = crownUnlocked && state.wearCrown && !wearDiamondCrown
+        val useDiamondRod = diamondRodUnlocked && state.useDiamondRod
+        val useGoldRod = goldRodUnlocked && state.useGoldRod && !useDiamondRod
         val ruleMode = normalizeFishingRuleMode(state.ruleMode, state.typingCountEnabled)
         return state.copy(
             ruleMode = ruleMode,
@@ -383,13 +428,19 @@ object KuroPrefs {
             treatSalmon = state.treatSalmon.coerceAtLeast(0),
             treatLobster = state.treatLobster.coerceAtLeast(0),
             crownUnlocked = crownUnlocked,
-            wearCrown = crownUnlocked && state.wearCrown,
+            wearCrown = wearCrown,
             goldRodUnlocked = goldRodUnlocked,
-            useGoldRod = goldRodUnlocked && state.useGoldRod,
+            useGoldRod = useGoldRod,
+            diamondCrownUnlocked = diamondCrownUnlocked,
+            wearDiamondCrown = wearDiamondCrown,
+            diamondRodUnlocked = diamondRodUnlocked,
+            useDiamondRod = useDiamondRod,
             dexDrumstick = state.dexDrumstick.coerceAtLeast(0),
             dexSalmon = state.dexSalmon.coerceAtLeast(0),
             dexLobster = state.dexLobster.coerceAtLeast(0),
             dexCrown = dexCrown,
+            dexDiamondCrown = dexDiamondCrown,
+            extraDexCounts = sanitizeExtraDexCounts(state.extraDexCounts),
         )
     }
 
@@ -407,11 +458,39 @@ object KuroPrefs {
         val dexSalmon = (dex?.optInt("salmon", fallback.dexSalmon) ?: fallback.dexSalmon).coerceAtLeast(0)
         val dexLobster = (dex?.optInt("lobster", fallback.dexLobster) ?: fallback.dexLobster).coerceAtLeast(0)
         val dexCrown = (dex?.optInt("crown", fallback.dexCrown) ?: fallback.dexCrown).coerceAtLeast(0)
+        val dexDiamondCrown = (dex?.optInt("diamond_crown", fallback.dexDiamondCrown) ?: fallback.dexDiamondCrown).coerceAtLeast(0)
+        val extraDex = LinkedHashMap<String, Int>(fallback.extraDexCounts)
+        if (dex != null) {
+            val keys = dex.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().trim()
+                if (k.isEmpty() || k in CORE_FISHING_DEX_KEYS) continue
+                extraDex[k] = dex.optInt(k, extraDex[k] ?: 0).coerceAtLeast(0)
+            }
+        }
         val explicitCrown = obj.optBoolean("crownUnlocked", fallback.crownUnlocked)
         val crownUnlocked = explicitCrown || dexCrown > 0
         val explicitGoldRod = obj.optBoolean("goldRodUnlocked", fallback.goldRodUnlocked) || explicitCrown
         val goldRodUnlocked = explicitGoldRod || crownUnlocked
-        val useGoldRod = if (goldRodUnlocked) {
+
+        val explicitDiamondCrown = obj.optBoolean("diamondCrownUnlocked", fallback.diamondCrownUnlocked)
+        val diamondCrownUnlocked = explicitDiamondCrown || dexDiamondCrown > 0
+        val explicitDiamondRod = obj.optBoolean("diamondRodUnlocked", fallback.diamondRodUnlocked) || explicitDiamondCrown
+        val diamondRodUnlocked = explicitDiamondRod || diamondCrownUnlocked
+
+        val wearDiamondCrown = diamondCrownUnlocked && obj.optBoolean("wearDiamondCrown", fallback.wearDiamondCrown)
+        val wearCrown = crownUnlocked && !wearDiamondCrown && obj.optBoolean("wearCrown", fallback.wearCrown)
+
+        val useDiamondRod = if (diamondRodUnlocked) {
+            if (obj.has("useDiamondRod") && (explicitDiamondRod || obj.optBoolean("useDiamondRod", false))) {
+                obj.optBoolean("useDiamondRod", true)
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+        val useGoldRod = if (goldRodUnlocked && !useDiamondRod) {
             if (obj.has("useGoldRod") && (explicitGoldRod || obj.optBoolean("useGoldRod", false))) {
                 obj.optBoolean("useGoldRod", true)
             } else {
@@ -444,13 +523,19 @@ object KuroPrefs {
                 treatSalmon = (bag?.optInt("salmon", fallback.treatSalmon) ?: fallback.treatSalmon) + legacyIngSalmon,
                 treatLobster = (bag?.optInt("lobster", fallback.treatLobster) ?: fallback.treatLobster) + legacyIngLobster,
                 crownUnlocked = crownUnlocked,
-                wearCrown = crownUnlocked && obj.optBoolean("wearCrown", fallback.wearCrown),
+                wearCrown = wearCrown,
                 goldRodUnlocked = goldRodUnlocked,
                 useGoldRod = useGoldRod,
+                diamondCrownUnlocked = diamondCrownUnlocked,
+                wearDiamondCrown = wearDiamondCrown,
+                diamondRodUnlocked = diamondRodUnlocked,
+                useDiamondRod = useDiamondRod,
                 dexDrumstick = dexDrumstick,
                 dexSalmon = dexSalmon,
                 dexLobster = dexLobster,
                 dexCrown = dexCrown,
+                dexDiamondCrown = dexDiamondCrown,
+                extraDexCounts = extraDex,
             )
         )
     }
@@ -466,8 +551,8 @@ object KuroPrefs {
 
     /**
      * Monotonically merges `existing` (saved durable progress) with `incoming` (newer update):
-     * - Sticky unlocks (`crownUnlocked`, `goldRodUnlocked`, also inferred when `dexCrown > 0`)
-     * - Monotonic counters (`caughtCount`, `perfectCount`, `typingTotalKeys`, `dex*`)
+     * - Sticky unlocks (`crownUnlocked`, `goldRodUnlocked`, `diamondCrownUnlocked`, `diamondRodUnlocked`)
+     * - Monotonic counters (`caughtCount`, `perfectCount`, `typingTotalKeys`, `dex*`, `extraDexCounts`)
      * - Mutable prefs/bags take `incoming` UNLESS `incoming` is an unhydrated empty-progress
      *   default while `existing` already has real progress.
      */
@@ -476,6 +561,8 @@ object KuroPrefs {
         incoming: KuroFishingState,
         incomingHasExplicitCrown: Boolean = incoming.crownUnlocked,
         incomingHasExplicitGoldRod: Boolean = incoming.goldRodUnlocked || incoming.crownUnlocked,
+        incomingHasExplicitDiamondCrown: Boolean = incoming.diamondCrownUnlocked,
+        incomingHasExplicitDiamondRod: Boolean = incoming.diamondRodUnlocked || incoming.diamondCrownUnlocked,
     ): KuroFishingState {
         val cur = sanitizeFishingState(existing)
         val inc = sanitizeFishingState(incoming)
@@ -488,20 +575,49 @@ object KuroPrefs {
         val dexSalmon = maxOf(cur.dexSalmon, inc.dexSalmon)
         val dexLobster = maxOf(cur.dexLobster, inc.dexLobster)
         val dexCrown = maxOf(cur.dexCrown, inc.dexCrown)
+        val dexDiamondCrown = maxOf(cur.dexDiamondCrown, inc.dexDiamondCrown)
+        val mergedExtra = LinkedHashMap<String, Int>()
+        for (k in LIVE_FISH_DEX_KEYS) {
+            mergedExtra[k] = maxOf(cur.extraDexCounts[k] ?: 0, inc.extraDexCounts[k] ?: 0)
+        }
+        for ((k, v) in cur.extraDexCounts) {
+            mergedExtra[k] = maxOf(v, inc.extraDexCounts[k] ?: 0)
+        }
+        for ((k, v) in inc.extraDexCounts) {
+            mergedExtra[k] = maxOf(v, mergedExtra[k] ?: 0)
+        }
 
         val crownUnlocked = cur.crownUnlocked || inc.crownUnlocked || dexCrown > 0
         val goldRodUnlocked = cur.goldRodUnlocked || inc.goldRodUnlocked || crownUnlocked
+        val diamondCrownUnlocked = cur.diamondCrownUnlocked || inc.diamondCrownUnlocked || dexDiamondCrown > 0
+        val diamondRodUnlocked = cur.diamondRodUnlocked || inc.diamondRodUnlocked || diamondCrownUnlocked
+
+        val wearDiamondCrown = when {
+            !diamondCrownUnlocked -> false
+            preferExistingMutable -> cur.wearDiamondCrown
+            incomingHasExplicitDiamondCrown -> inc.wearDiamondCrown
+            cur.diamondCrownUnlocked -> cur.wearDiamondCrown
+            else -> inc.wearDiamondCrown || cur.wearDiamondCrown
+        }
 
         val wearCrown = when {
-            !crownUnlocked -> false
+            !crownUnlocked || wearDiamondCrown -> false
             preferExistingMutable -> cur.wearCrown
             incomingHasExplicitCrown -> inc.wearCrown
             cur.crownUnlocked -> cur.wearCrown
             else -> inc.wearCrown || cur.wearCrown
         }
 
+        val useDiamondRod = when {
+            !diamondRodUnlocked -> false
+            preferExistingMutable -> if (cur.diamondRodUnlocked) cur.useDiamondRod else true
+            incomingHasExplicitDiamondRod -> inc.useDiamondRod
+            cur.diamondRodUnlocked -> cur.useDiamondRod
+            else -> true
+        }
+
         val useGoldRod = when {
-            !goldRodUnlocked -> false
+            !goldRodUnlocked || useDiamondRod -> false
             preferExistingMutable -> if (cur.goldRodUnlocked) cur.useGoldRod else true
             incomingHasExplicitGoldRod -> inc.useGoldRod
             cur.goldRodUnlocked -> cur.useGoldRod
@@ -531,10 +647,16 @@ object KuroPrefs {
                 wearCrown = wearCrown,
                 goldRodUnlocked = goldRodUnlocked,
                 useGoldRod = useGoldRod,
+                diamondCrownUnlocked = diamondCrownUnlocked,
+                wearDiamondCrown = wearDiamondCrown,
+                diamondRodUnlocked = diamondRodUnlocked,
+                useDiamondRod = useDiamondRod,
                 dexDrumstick = dexDrumstick,
                 dexSalmon = dexSalmon,
                 dexLobster = dexLobster,
                 dexCrown = dexCrown,
+                dexDiamondCrown = dexDiamondCrown,
+                extraDexCounts = mergedExtra,
             )
         ).copy(active = incoming.active)
     }
@@ -569,11 +691,19 @@ object KuroPrefs {
             put("wearCrown", clean.wearCrown)
             put("goldRodUnlocked", clean.goldRodUnlocked)
             put("useGoldRod", clean.useGoldRod)
+            put("diamondCrownUnlocked", clean.diamondCrownUnlocked)
+            put("wearDiamondCrown", clean.wearDiamondCrown)
+            put("diamondRodUnlocked", clean.diamondRodUnlocked)
+            put("useDiamondRod", clean.useDiamondRod)
             put("dexCounts", JSONObject().apply {
                 put("drumstick", clean.dexDrumstick)
                 put("salmon", clean.dexSalmon)
                 put("lobster", clean.dexLobster)
                 put("crown", clean.dexCrown)
+                put("diamond_crown", clean.dexDiamondCrown)
+                for ((k, v) in clean.extraDexCounts) {
+                    put(k, v)
+                }
             })
         }
     }
@@ -625,11 +755,15 @@ object KuroPrefs {
                 val merged = if (spObj != null && spState != null) {
                     val spCrown = spObj.optBoolean("crownUnlocked", false)
                     val spGold = spObj.optBoolean("goldRodUnlocked", false) || spCrown
+                    val spDiamondCrown = spObj.optBoolean("diamondCrownUnlocked", false)
+                    val spDiamondRod = spObj.optBoolean("diamondRodUnlocked", false) || spDiamondCrown
                     mergeFishingStates(
                         existing = fileState,
                         incoming = spState,
                         incomingHasExplicitCrown = spCrown,
                         incomingHasExplicitGoldRod = spGold,
+                        incomingHasExplicitDiamondCrown = spDiamondCrown,
+                        incomingHasExplicitDiamondRod = spDiamondRod,
                     )
                 } else {
                     fileState
@@ -658,6 +792,8 @@ object KuroPrefs {
         val obj = parseValidJsonObj(jsonStr, ::isValidFishingJsonObj) ?: return@synchronized cur
         val incCrownExplicit = obj.optBoolean("crownUnlocked", false)
         val incGoldExplicit = obj.optBoolean("goldRodUnlocked", false) || incCrownExplicit
+        val incDiamondCrownExplicit = obj.optBoolean("diamondCrownUnlocked", false)
+        val incDiamondRodExplicit = obj.optBoolean("diamondRodUnlocked", false) || incDiamondCrownExplicit
         val parsed = parseFishingStateFromObj(obj, KuroFishingState())
         // Preserve `cur` defaults for omitted optional fields when incoming is partial
         val incoming = parsed.copy(
@@ -665,15 +801,19 @@ object KuroPrefs {
             playMode = if (obj.has("playMode")) parsed.playMode else cur.playMode,
             wearCrown = if (obj.has("wearCrown")) parsed.wearCrown else cur.wearCrown,
             useGoldRod = if (obj.has("useGoldRod")) parsed.useGoldRod else cur.useGoldRod,
+            wearDiamondCrown = if (obj.has("wearDiamondCrown")) parsed.wearDiamondCrown else cur.wearDiamondCrown,
+            useDiamondRod = if (obj.has("useDiamondRod")) parsed.useDiamondRod else cur.useDiamondRod,
         )
         val merged = mergeFishingStates(
             existing = cur,
             incoming = incoming,
             incomingHasExplicitCrown = incCrownExplicit,
             incomingHasExplicitGoldRod = incGoldExplicit,
+            incomingHasExplicitDiamondCrown = incDiamondCrownExplicit,
+            incomingHasExplicitDiamondRod = incDiamondRodExplicit,
         )
         persistFishingLocked(ctx, merged, mirrorToFile = true)
-        if (merged.wearCrown && !cur.wearCrown) {
+        if ((merged.wearCrown && !cur.wearCrown) || (merged.wearDiamondCrown && !cur.wearDiamondCrown)) {
             val curKnitting = getKnittingStateLocked(ctx)
             if (curKnitting.wearSantaHat) {
                 persistKnittingLocked(ctx, curKnitting.copy(wearSantaHat = false), mirrorToFile = true)
@@ -703,7 +843,16 @@ object KuroPrefs {
 
     fun setFishingWearCrown(ctx: Context, wear: Boolean): KuroFishingState = synchronized(progressLock) {
         val cur = getFishingStateLocked(ctx)
-        val next = if (cur.crownUnlocked) cur.copy(wearCrown = wear) else cur.copy(wearCrown = false)
+        val next = sanitizeFishingState(
+            if (cur.crownUnlocked) {
+                cur.copy(
+                    wearCrown = wear,
+                    wearDiamondCrown = if (wear) false else cur.wearDiamondCrown
+                )
+            } else {
+                cur.copy(wearCrown = false)
+            }
+        )
         persistFishingLocked(ctx, next, mirrorToFile = true)
         if (next.wearCrown) {
             val curKnitting = getKnittingStateLocked(ctx)
@@ -714,9 +863,56 @@ object KuroPrefs {
         next
     }
 
+    fun setFishingWearDiamondCrown(ctx: Context, wear: Boolean): KuroFishingState = synchronized(progressLock) {
+        val cur = getFishingStateLocked(ctx)
+        val next = sanitizeFishingState(
+            if (cur.diamondCrownUnlocked) {
+                cur.copy(
+                    wearDiamondCrown = wear,
+                    wearCrown = if (wear) false else cur.wearCrown
+                )
+            } else {
+                cur.copy(wearDiamondCrown = false)
+            }
+        )
+        persistFishingLocked(ctx, next, mirrorToFile = true)
+        if (next.wearDiamondCrown) {
+            val curKnitting = getKnittingStateLocked(ctx)
+            if (curKnitting.wearSantaHat) {
+                persistKnittingLocked(ctx, curKnitting.copy(wearSantaHat = false), mirrorToFile = true)
+            }
+        }
+        next
+    }
+
     fun setFishingUseGoldRod(ctx: Context, use: Boolean): KuroFishingState = synchronized(progressLock) {
         val cur = getFishingStateLocked(ctx)
-        val next = if (cur.goldRodUnlocked) cur.copy(useGoldRod = use) else cur.copy(useGoldRod = false)
+        val next = sanitizeFishingState(
+            if (cur.goldRodUnlocked) {
+                cur.copy(
+                    useGoldRod = use,
+                    useDiamondRod = if (use) false else cur.useDiamondRod
+                )
+            } else {
+                cur.copy(useGoldRod = false)
+            }
+        )
+        persistFishingLocked(ctx, next, mirrorToFile = true)
+        next
+    }
+
+    fun setFishingUseDiamondRod(ctx: Context, use: Boolean): KuroFishingState = synchronized(progressLock) {
+        val cur = getFishingStateLocked(ctx)
+        val next = sanitizeFishingState(
+            if (cur.diamondRodUnlocked) {
+                cur.copy(
+                    useDiamondRod = use,
+                    useGoldRod = if (use) false else cur.useGoldRod
+                )
+            } else {
+                cur.copy(useDiamondRod = false)
+            }
+        )
         persistFishingLocked(ctx, next, mirrorToFile = true)
         next
     }
@@ -950,8 +1146,12 @@ object KuroPrefs {
         persistKnittingLocked(ctx, merged, mirrorToFile = true)
         if (merged.wearSantaHat && !cur.wearSantaHat) {
             val curFishing = getFishingStateLocked(ctx)
-            if (curFishing.wearCrown) {
-                persistFishingLocked(ctx, curFishing.copy(wearCrown = false), mirrorToFile = true)
+            if (curFishing.wearCrown || curFishing.wearDiamondCrown) {
+                persistFishingLocked(
+                    ctx,
+                    curFishing.copy(wearCrown = false, wearDiamondCrown = false),
+                    mirrorToFile = true
+                )
             }
         }
         merged
@@ -963,8 +1163,12 @@ object KuroPrefs {
         persistKnittingLocked(ctx, next, mirrorToFile = true)
         if (next.wearSantaHat) {
             val curFishing = getFishingStateLocked(ctx)
-            if (curFishing.wearCrown) {
-                persistFishingLocked(ctx, curFishing.copy(wearCrown = false), mirrorToFile = true)
+            if (curFishing.wearCrown || curFishing.wearDiamondCrown) {
+                persistFishingLocked(
+                    ctx,
+                    curFishing.copy(wearCrown = false, wearDiamondCrown = false),
+                    mirrorToFile = true
+                )
             }
         }
         next
@@ -1035,6 +1239,12 @@ object KuroPrefs {
     fun setTabletEnabled(ctx: Context, v: Boolean) =
         sp(ctx).edit().putBoolean("tablet_mode", v).apply()
 
+    fun isCompanionNightLampEnabled(ctx: Context): Boolean =
+        sp(ctx).getBoolean("companion_night_lamp", true)
+
+    fun setCompanionNightLampEnabled(ctx: Context, v: Boolean) =
+        sp(ctx).edit().putBoolean("companion_night_lamp", v).apply()
+
     fun getTailKeyMode(ctx: Context): String =
         when (val v = sp(ctx).getString("tail_key_mode", "smart")) {
             "smart", "edge", "off" -> v
@@ -1093,6 +1303,7 @@ object KuroPrefs {
             put("headphones", isHeadphonesEnabled(ctx))
             put("gamepadMode", getGamepadMode(ctx))
             put("tabletMode", if (isTabletEnabled(ctx)) "on" else "off")
+            put("companionNightLamp", isCompanionNightLampEnabled(ctx))
             put("tailKeyMode", getTailKeyMode(ctx))
             put("fpsCap", getFpsCap(ctx))
             put("showMouse", isShowMouse(ctx))

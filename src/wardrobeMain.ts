@@ -1149,6 +1149,7 @@ async function handleImportCode(inputEl: HTMLInputElement, statusEl: HTMLElement
       author: pkg.author,
       description: pkg.description,
       characterKind: pkg.characterKind,
+      ...(pkg.characterType ? { characterType: pkg.characterType } : {}),
       dimensions: pkg.dimensions,
       preferredMode: pkg.preferredMode,
       skin: cloneWardrobeData(pkg.skin),

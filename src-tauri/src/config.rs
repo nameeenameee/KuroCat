@@ -520,6 +520,29 @@ pub fn default_treat_flavor() -> String {
     "tuna".to_string()
 }
 
+pub fn default_companion_mode() -> String {
+    "clingy".to_string()
+}
+
+pub fn normalize_companion_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "quiet" | "off" => "quiet".to_string(),
+        _ => "clingy".to_string(),
+    }
+}
+
+pub fn default_companion_bubble_style() -> String {
+    "text".to_string()
+}
+
+pub fn normalize_companion_bubble_style(_raw: &str) -> String {
+    "text".to_string()
+}
+
+pub fn default_companion_night_lamp() -> bool {
+    true
+}
+
 pub fn normalize_treat_flavor(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "chicken" => "chicken".to_string(),
@@ -709,6 +732,12 @@ pub struct AppSettings {
     pub treat_flavor: String,
     #[serde(default)]
     pub treat_fed_count: u32,
+    #[serde(default = "default_companion_mode")]
+    pub companion_mode: String,
+    #[serde(default = "default_companion_bubble_style")]
+    pub companion_bubble_style: String,
+    #[serde(default = "default_companion_night_lamp")]
+    pub companion_night_lamp: bool,
 }
 
 impl Default for AppSettings {
@@ -769,6 +798,9 @@ impl Default for AppSettings {
             language: default_language(),
             treat_flavor: default_treat_flavor(),
             treat_fed_count: 0,
+            companion_mode: default_companion_mode(),
+            companion_bubble_style: default_companion_bubble_style(),
+            companion_night_lamp: default_companion_night_lamp(),
         }
     }
 }
@@ -839,6 +871,9 @@ pub fn load_settings() -> AppSettings {
             parsed.language = normalize_language(&parsed.language);
             parsed.pause_hotkey = normalize_pause_hotkey(&parsed.pause_hotkey);
             parsed.treat_flavor = normalize_treat_flavor(&parsed.treat_flavor);
+            parsed.companion_mode = normalize_companion_mode(&parsed.companion_mode);
+            parsed.companion_bubble_style =
+                normalize_companion_bubble_style(&parsed.companion_bubble_style);
             return parsed;
         }
     }
@@ -866,12 +901,65 @@ pub fn try_save_settings(settings: &AppSettings) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
+fn clear_or_approve_startup_approved_subkey(subkey_name: &str, enabled: bool) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_BINARY,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let subkey = to_wide(subkey_name);
+    let value_name = to_wide("KuroCat");
+    let legacy_value_name = to_wide("KuroCatPet");
+
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        ) != 0
+        {
+            return;
+        }
+        let _ = RegDeleteValueW(hkey, legacy_value_name.as_ptr());
+        let del_st = RegDeleteValueW(hkey, value_name.as_ptr());
+        if enabled && del_st != 0 && del_st != ERROR_FILE_NOT_FOUND {
+            // Fallback: write Windows' canonical 12-byte Enabled approval record (`02 00 ...`)
+            // if deleting the disabled StartupApproved value was rejected.
+            const ENABLED_RECORD: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let _ = RegSetValueExW(
+                hkey,
+                value_name.as_ptr(),
+                0,
+                REG_BINARY,
+                ENABLED_RECORD.as_ptr(),
+                ENABLED_RECORD.len() as u32,
+            );
+        }
+        RegCloseKey(hkey);
+    }
+}
+
+#[cfg(windows)]
 pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -885,23 +973,49 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     let value_name = to_wide("KuroCat");
     let legacy_value_name = to_wide("KuroCatPet");
 
-    unsafe {
+    let result = unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
-        let status = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        );
+        let status = if enabled {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        } else {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
         if status != 0 {
-            return Err(format!("RegOpenKeyExW failed with code {}", status));
+            if !enabled && status == ERROR_FILE_NOT_FOUND {
+                clear_or_approve_startup_approved_subkey(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+                    false,
+                );
+                #[cfg(target_arch = "x86")]
+                clear_or_approve_startup_approved_subkey(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
+                    false,
+                );
+                return Ok(());
+            }
+            return Err(format!("RegCreateKeyExW/RegOpenKeyExW failed with code {}", status));
         }
 
         // Clean up legacy autostart key so users upgrading from <=v4.2 never run two copies
         let _ = RegDeleteValueW(hkey, legacy_value_name.as_ptr());
 
-        let result = if enabled {
+        let write_res = if enabled {
             let exe = std::env::current_exe()
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()
@@ -928,8 +1042,24 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
         };
 
         RegCloseKey(hkey);
-        result
+        write_res
+    };
+
+    if result.is_ok() {
+        // Clear any Windows 10/11 Task Manager / Settings `StartupApproved\Run` disabled bit
+        // so re-enabling autostart inside KuroCat (or reinstalling) takes effect immediately (#282).
+        clear_or_approve_startup_approved_subkey(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+            enabled,
+        );
+        #[cfg(target_arch = "x86")]
+        clear_or_approve_startup_approved_subkey(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
+            enabled,
+        );
     }
+
+    result
 }
 
 #[cfg(target_os = "macos")]

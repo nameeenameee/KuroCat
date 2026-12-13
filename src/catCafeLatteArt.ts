@@ -104,31 +104,45 @@ export function drawSignatureLatteArt(
     }
     ctx.restore();
   } else if (style === 'kurocat') {
-    // 2) Adorable KuroCat Face Latte Art (plush creamy cat head silhouette + bright green eyes + whiskers!)
+    // 2) Adorable KuroCat Face Latte Art (single unified cat-head + pointy-ears contour so neither solid rim nor dashed guide ever draws forehead seam lines!)
     const sc = 0.72 + 0.28 * p;
     ctx.save();
     ctx.scale(sc, sc);
-    // Left & right pointy ears
+    const rx = s * 0.64;
+    const ry = s * 0.54;
+    const ey = s * 0.08;
+    // Angles along head ellipse (0 = right, PI/2 = bottom, PI = left, -PI/2 = top):
+    // Right outer ear joins at -0.20*PI, right inner ear at -0.39*PI; symmetric on left (-0.61*PI to -0.80*PI).
+    const aRightOuter = -0.20 * Math.PI;
+    const aRightInner = -0.39 * Math.PI;
+    const aLeftInner = -0.61 * Math.PI;
+    const aLeftOuter = -0.80 * Math.PI;
+    const ptOnHead = (ang: number): [number, number] => [Math.cos(ang) * rx, ey + Math.sin(ang) * ry];
+
     ctx.beginPath();
-    ctx.moveTo(-s * 0.56, -s * 0.14);
+    // Lower face & cheeks sweep clockwise from right outer ear base around chin to left outer ear base
+    ctx.ellipse(0, ey, rx, ry, 0, aRightOuter, Math.PI - aRightOuter, false);
+    // Left pointy ear
     ctx.lineTo(-s * 0.54, -s * 0.72);
-    ctx.lineTo(-s * 0.10, -s * 0.48);
-    ctx.closePath();
-    drawShape('#251d1a', creamWhite, 0.045);
-
-    ctx.beginPath();
-    ctx.moveTo(s * 0.56, -s * 0.14);
+    const [lix, liy] = ptOnHead(aLeftInner);
+    ctx.lineTo(lix, liy);
+    // Forehead crown arc between left inner ear and right inner ear
+    ctx.ellipse(0, ey, rx, ry, 0, aLeftInner, aRightInner, false);
+    // Right pointy ear
     ctx.lineTo(s * 0.54, -s * 0.72);
-    ctx.lineTo(s * 0.10, -s * 0.48);
+    const [rox, roy] = ptOnHead(aRightOuter);
+    ctx.lineTo(rox, roy);
     ctx.closePath();
     drawShape('#251d1a', creamWhite, 0.045);
 
-    // Chubby round KuroCat face
-    ctx.beginPath();
-    ctx.ellipse(0, s * 0.08, s * 0.64, s * 0.54, 0, 0, Math.PI * 2);
-    drawShape('#251d1a', creamWhite, 0.045);
-
-    if (!guideOnly) {
+    if (guideOnly) {
+      // Subtle eye ovals in dashed tracing guide so user sees where KuroCat's eyes sit!
+      for (const sx of [-1, 1]) {
+        ctx.beginPath();
+        ctx.ellipse(sx * s * 0.23, s * 0.03, s * 0.11, s * 0.13, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    } else {
       // Iconic neon-lime KuroCat eyes + white glints!
       for (const sx of [-1, 1]) {
         ctx.beginPath();
@@ -399,10 +413,13 @@ export class LatteArtStudioOverlay {
     const tools = document.createElement('div');
     tools.className = 'kc-latte-tools';
 
+    const makeBtnLabel = (ico: string, text: string) =>
+      `<span class="kc-latte-btn-ico" aria-hidden="true">${ico}</span><span class="kc-latte-btn-txt">${text}</span>`;
+
     const foamBtn = document.createElement('button');
     foamBtn.type = 'button';
     foamBtn.className = 'kc-latte-tool-btn active';
-    foamBtn.textContent = '🥛 奶泡';
+    foamBtn.innerHTML = makeBtnLabel('🥛', '奶泡');
     foamBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       this.setBrush('foam');
@@ -412,7 +429,7 @@ export class LatteArtStudioOverlay {
     const cocoaBtn = document.createElement('button');
     cocoaBtn.type = 'button';
     cocoaBtn.className = 'kc-latte-tool-btn';
-    cocoaBtn.textContent = '🍫 雕花';
+    cocoaBtn.innerHTML = makeBtnLabel('🍫', '雕花');
     cocoaBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       this.setBrush('cocoa');
@@ -422,8 +439,8 @@ export class LatteArtStudioOverlay {
     const autoBtn = document.createElement('button');
     autoBtn.type = 'button';
     autoBtn.className = 'kc-latte-tool-btn';
-    autoBtn.textContent = '✨ 帮我拉';
-    autoBtn.title = '由小猫示范拉出招牌图案';
+    autoBtn.innerHTML = makeBtnLabel('✨', '帮我拉');
+    autoBtn.title = '一键示范拉出招牌图案';
     autoBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       this.stampSignatureTemplate();
@@ -432,7 +449,7 @@ export class LatteArtStudioOverlay {
     const clearBtn = document.createElement('button');
     clearBtn.type = 'button';
     clearBtn.className = 'kc-latte-tool-btn';
-    clearBtn.textContent = '🧹 重来';
+    clearBtn.innerHTML = makeBtnLabel('🧹', '重来');
     clearBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       this.userCtx.clearRect(0, 0, this.canvasSize, this.canvasSize);
@@ -443,7 +460,7 @@ export class LatteArtStudioOverlay {
     const doneBtn = document.createElement('button');
     doneBtn.type = 'button';
     doneBtn.className = 'kc-latte-done-btn';
-    doneBtn.textContent = '✅ 出杯';
+    doneBtn.innerHTML = makeBtnLabel('✅', '出杯');
     doneBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       this.finishAndEmit();

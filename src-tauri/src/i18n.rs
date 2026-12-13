@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 pub const DEFAULT_LOCALE: &str = "en-US";
 
 #[allow(dead_code)]
-pub const SHIPPED_LOCALES: [&str; 9] = [
-    "zh-CN", "zh-TW", "en-US", "ja-JP", "ko-KR", "es-ES", "pt-BR", "ru-RU", "de-DE",
+pub const SHIPPED_LOCALES: [&str; 10] = [
+    "zh-CN", "zh-TW", "en-US", "ja-JP", "ko-KR", "es-ES", "pt-BR", "ru-RU", "de-DE", "ar-EG",
 ];
 
 const RAW_ZH_CN: &str = include_str!("../../locales/zh-CN.json");
@@ -20,6 +20,7 @@ const RAW_ES_ES: &str = include_str!("../../locales/es-ES.json");
 const RAW_PT_BR: &str = include_str!("../../locales/pt-BR.json");
 const RAW_RU_RU: &str = include_str!("../../locales/ru-RU.json");
 const RAW_DE_DE: &str = include_str!("../../locales/de-DE.json");
+const RAW_AR_EG: &str = include_str!("../../locales/ar-EG.json");
 
 struct Catalogs {
     maps: BTreeMap<&'static str, BTreeMap<String, String>>,
@@ -67,6 +68,7 @@ fn catalogs() -> &'static Catalogs {
         maps.insert("pt-BR", parse_catalog(RAW_PT_BR));
         maps.insert("ru-RU", parse_catalog(RAW_RU_RU));
         maps.insert("de-DE", parse_catalog(RAW_DE_DE));
+        maps.insert("ar-EG", parse_catalog(RAW_AR_EG));
         Catalogs { maps }
     })
 }
@@ -107,6 +109,7 @@ pub fn resolve_locale_tag(raw: &str) -> &'static str {
         "pt" => "pt-BR",
         "ru" => "ru-RU",
         "de" => "de-DE",
+        "ar" => "ar-EG",
         "en" => "en-US",
         _ => DEFAULT_LOCALE,
     }
@@ -248,6 +251,8 @@ mod tests {
         assert_eq!(resolve_locale_tag("pt_PT.UTF-8"), "pt-BR");
         assert_eq!(resolve_locale_tag("ru-RU"), "ru-RU");
         assert_eq!(resolve_locale_tag("de-DE"), "de-DE");
+        assert_eq!(resolve_locale_tag("ar"), "ar-EG");
+        assert_eq!(resolve_locale_tag("ar_SA.UTF-8"), "ar-EG");
         assert_eq!(resolve_locale_tag("fr-FR"), "en-US");
     }
 

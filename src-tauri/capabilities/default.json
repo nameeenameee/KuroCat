@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capabilities for KuroCat Pet",
-  "windows": ["main", "menu", "wardrobe", "live"],
+  "windows": ["main", "menu", "wardrobe", "live", "aquarium", "piano-menu"],
   "permissions": [
     "core:default",
     "core:event:default",

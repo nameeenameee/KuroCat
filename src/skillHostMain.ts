@@ -1,5 +1,25 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import {
+  normalizeSkillBubbleAccent,
+  SKILL_HUD_CHANNEL_NAME,
+  type SkillHudBroadcastMessage,
+} from './overheadStack';
+import {
+  removeCustomSkillDockSlot,
+  saveCustomSkillDockSlot,
+} from './skillDockPrefs';
+
+const skillHudChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(SKILL_HUD_CHANNEL_NAME) : null;
+
+function broadcastSkillHud(msg: SkillHudBroadcastMessage): void {
+  try {
+    skillHudChannel?.postMessage(msg);
+  } catch {
+    // ignore closed channel
+  }
+}
 
 interface SkillPackage {
   schemaVersion: number;
@@ -146,6 +166,14 @@ function buildInjectedBridgeScript(nonce: string): string {
     }),
     window: Object.freeze({
       openSource: function () { return callHost('window.openSource'); }
+    }),
+    dock: Object.freeze({
+      set: function (opts) { return callHost('dock.set', opts || {}); },
+      clear: function () { return callHost('dock.clear'); }
+    }),
+    bubble: Object.freeze({
+      show: function (opts) { return callHost('bubble.show', opts || {}); },
+      dismiss: function () { return callHost('bubble.dismiss'); }
     })
   });
 })();
@@ -289,6 +317,77 @@ async function handleBridgeCall(method: string, params: Record<string, unknown>)
     case 'window.openSource':
       await invoke('skills_open_source_url', { id: activeSkillId });
       return { ok: true };
+
+    case 'dock.set': {
+      if (!activeSkillId) throw new Error('No active skill');
+      const valueText = typeof params.value === 'string'
+        ? params.value.trim().slice(0, 24)
+        : typeof params.valueText === 'string'
+          ? params.valueText.trim().slice(0, 24)
+          : '';
+      if (!valueText) throw new Error('dock.set requires a non-empty value');
+      const accentRaw = params.accent;
+      const accent: 'violet' | 'lime' | 'amber' =
+        accentRaw === 'lime' || accentRaw === 'amber' ? accentRaw : 'violet';
+      const unitText = typeof params.unit === 'string'
+        ? params.unit.trim().slice(0, 10)
+        : typeof params.unitText === 'string'
+          ? params.unitText.trim().slice(0, 10)
+          : undefined;
+      const badgeText = typeof params.badge === 'string'
+        ? params.badge.trim().slice(0, 12)
+        : typeof params.badgeText === 'string'
+          ? params.badgeText.trim().slice(0, 12)
+          : undefined;
+      const tooltip = typeof params.tooltip === 'string' ? params.tooltip.trim().slice(0, 96) : undefined;
+      saveCustomSkillDockSlot({
+        skillId: activeSkillId,
+        accent,
+        valueText,
+        unitText: unitText || undefined,
+        badgeText: badgeText || undefined,
+        tooltip: tooltip || undefined,
+        updatedAt: Date.now(),
+      });
+      broadcastSkillHud({ type: 'dock-set', skillId: activeSkillId });
+      return { ok: true };
+    }
+
+    case 'dock.clear': {
+      if (!activeSkillId) return { ok: true };
+      removeCustomSkillDockSlot(activeSkillId);
+      broadcastSkillHud({ type: 'dock-clear', skillId: activeSkillId });
+      return { ok: true };
+    }
+
+    case 'bubble.show': {
+      if (!activeSkillId) throw new Error('No active skill');
+      const title = typeof params.title === 'string'
+        ? params.title.replace(/\s+/g, ' ').trim().slice(0, 72)
+        : typeof params.text === 'string'
+          ? params.text.replace(/\s+/g, ' ').trim().slice(0, 72)
+          : '';
+      if (!title) throw new Error('bubble.show requires title');
+      const sub = typeof params.sub === 'string' ? params.sub.replace(/\s+/g, ' ').trim().slice(0, 84) : '';
+      const icon = typeof params.icon === 'string' ? params.icon.trim().slice(0, 6) : '✨';
+      const actionLabel = typeof params.actionLabel === 'string' ? params.actionLabel.trim().slice(0, 18) : '';
+      const accent = normalizeSkillBubbleAccent(params.accent);
+      const ttlMs = typeof params.ttlMs === 'number' && Number.isFinite(params.ttlMs)
+        ? Math.max(2500, Math.min(60_000, Math.round(params.ttlMs)))
+        : 12_000;
+      broadcastSkillHud({
+        type: 'bubble-show',
+        skillId: activeSkillId,
+        payload: { icon, title, sub, actionLabel, accent, ttlMs },
+      });
+      return { ok: true };
+    }
+
+    case 'bubble.dismiss': {
+      if (!activeSkillId) return { ok: true };
+      broadcastSkillHud({ type: 'bubble-dismiss', skillId: activeSkillId });
+      return { ok: true };
+    }
 
     default:
       throw new Error(`Unsupported method: ${method}`);

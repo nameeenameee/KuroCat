@@ -423,39 +423,68 @@ fn monitor_topology_signature() -> Vec<MonitorTopologyEntry> {
 
 fn watch_topology(app: AppHandle, mut previous: Vec<Display>) {
     let mut previous_sig = monitor_topology_signature();
-    thread::spawn(move || loop {
-        let interval_secs = if crate::game_detect::is_heavy_gpu_app_active() {
-            5
-        } else {
-            3
-        };
-        thread::sleep(Duration::from_secs(interval_secs));
-        let Some(window) = app.get_webview_window("main") else {
-            break;
-        };
-        if app
-            .state::<AppState>()
-            .dragging
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            continue;
-        }
-        let sig = monitor_topology_signature();
-        if sig.is_empty() || sig == previous_sig {
-            continue;
-        }
-        previous_sig = sig;
-        let displays = connected_displays(&window);
-        if displays.is_empty() || displays == previous {
-            continue;
-        }
-        previous.clone_from(&displays);
-        let handle = app.clone();
-        let queued = app.run_on_main_thread(move || {
-            update_placement(&handle, &window, &displays);
-        });
-        if queued.is_err() {
-            break;
+    thread::spawn(move || {
+        let mut was_sleeping = false;
+        loop {
+            if crate::input_hook::is_windows_display_sleeping() {
+                // Never probe display topology or reposition windows while displays are powering
+                // down / asleep — prevents DP/OLED monitors (which drop HPD on power-off) and
+                // virtual display drivers (e.g. OrayIddDriver) from triggering mid-sleep window
+                // churn or spurious driver queries (#282).
+                was_sleeping = true;
+                thread::sleep(Duration::from_millis(1500));
+                continue;
+            }
+            if was_sleeping {
+                was_sleeping = false;
+                // Allow DisplayPort / multi-monitor hot-plug renegotiation to settle on wake
+                // before re-evaluating monitor topology and restoring pinned placement.
+                thread::sleep(Duration::from_millis(1500));
+                if crate::input_hook::is_windows_display_sleeping() {
+                    was_sleeping = true;
+                    continue;
+                }
+            } else {
+                let interval_secs = if crate::input_hook::windows_idle_ms().unwrap_or(0) >= 30_000 {
+                    10
+                } else if crate::game_detect::is_heavy_gpu_app_active() {
+                    5
+                } else {
+                    3
+                };
+                thread::sleep(Duration::from_secs(interval_secs));
+                if crate::input_hook::is_windows_display_sleeping() {
+                    was_sleeping = true;
+                    continue;
+                }
+            }
+            let Some(window) = app.get_webview_window("main") else {
+                break;
+            };
+            if app
+                .state::<AppState>()
+                .dragging
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                continue;
+            }
+            let sig = monitor_topology_signature();
+            if sig.is_empty() || sig == previous_sig {
+                continue;
+            }
+            previous_sig = sig;
+            let displays = connected_displays(&window);
+            if displays.is_empty() || displays == previous {
+                continue;
+            }
+            previous.clone_from(&displays);
+            let handle = app.clone();
+            let queued = app.run_on_main_thread(move || {
+                update_placement(&handle, &window, &displays);
+            });
+            if queued.is_err() {
+                break;
+            }
         }
     });
 }

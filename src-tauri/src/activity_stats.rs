@@ -562,6 +562,24 @@ pub fn get_recent_history(limit: usize) -> Vec<DailyHistorySummary> {
     items
 }
 
+/// Returns up to `limit` most recent `(YYYY-MM-DD, DayActivityRecord)` pairs sorted newest-first
+/// for local rhythm baseline projection (e.g. Companion v1).
+pub fn get_recent_day_records(limit: usize) -> Vec<(String, DayActivityRecord)> {
+    let cap = limit.clamp(1, MAX_STORED_DAYS);
+    let Ok(st) = runtime().lock() else {
+        return Vec::new();
+    };
+    let mut items: Vec<(String, DayActivityRecord)> = st
+        .data
+        .days
+        .iter()
+        .map(|(d, r)| (d.clone(), r.clone()))
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.truncate(cap);
+    items
+}
+
 pub fn clock_out_today() -> Result<DailyActivitySnapshot, String> {
     let clock = now_local_clock();
     let date = clock.date_iso();

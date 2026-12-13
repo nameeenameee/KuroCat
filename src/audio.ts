@@ -79,6 +79,7 @@ class CatAudio {
   private currentPurrTone: 'normal' | 'chin' | 'knead' = 'normal';
   private deviceWatcherAttached = false;
   private visibilityWatcherAttached = false;
+  private displaySleeping = false;
   private pendingRebuildOnActivity = false;
   private lastHealthRealMs = 0;
   private lastHealthCtxTime = 0;
@@ -235,8 +236,36 @@ class CatAudio {
     }
   }
 
+  /**
+   * Synchronizes OS display-sleep / lock-screen transitions (#282).
+   * In transparent WebView2 with `CalculateNativeWinOcclusion` disabled, `document.hidden` can
+   * stay `false` while the monitor powers off; tracking `displaySleeping` explicitly ensures
+   * WASAPI audio streams are closed immediately on sleep and DP/HDMI `devicechange` events
+   * never recreate an `AudioContext` while monitors are off.
+   */
+  public setDisplaySleeping(sleeping: boolean): void {
+    const next = Boolean(sleeping);
+    if (this.displaySleeping === next) return;
+    this.displaySleeping = next;
+    if (next) {
+      if (this.rebuildTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(this.rebuildTimer);
+        this.rebuildTimer = null;
+      }
+      if (this.ctx) {
+        if (!this.isEffectivelyMuted() && (this.enabled || this.idlePurrEnabled || this.typingSoundEnabled)) {
+          this.pendingRebuildOnActivity = true;
+        }
+        this.teardownGraph();
+      }
+    } else {
+      this.onSystemResume();
+    }
+  }
+
   /** Called when the OS resumes from display sleep or system suspend to recover audio cleanly. */
   public onSystemResume(): void {
+    if (this.displaySleeping) return;
     if (this.isEffectivelyMuted() || (!this.enabled && !this.idlePurrEnabled && !this.typingSoundEnabled)) return;
     this.typingDecodeFailedCtx = null;
     this.typingDecodeRetryAfterMs = 0;
@@ -250,9 +279,9 @@ class CatAudio {
 
   private scheduleRebuild(): void {
     if (typeof window === 'undefined') return;
-    // Defer rebuild while the display/page is hidden (e.g. monitor off removing HDMI/DP audio),
-    // otherwise we'd rebuild against a missing output device and poison buffer decoding (#119).
-    if (typeof document !== 'undefined' && document.hidden) {
+    // Defer rebuild while the display/page is hidden or sleeping (e.g. monitor off removing HDMI/DP audio),
+    // otherwise we'd rebuild against a missing output device and poison buffer decoding (#119, #282).
+    if (this.displaySleeping || (typeof document !== 'undefined' && document.hidden)) {
       this.pendingRebuildOnActivity = true;
       return;
     }
@@ -262,7 +291,7 @@ class CatAudio {
     if (this.rebuildTimer !== null) return;
     this.rebuildTimer = window.setTimeout(() => {
       this.rebuildTimer = null;
-      if (typeof document !== 'undefined' && document.hidden) {
+      if (this.displaySleeping || (typeof document !== 'undefined' && document.hidden)) {
         this.pendingRebuildOnActivity = true;
         return;
       }
@@ -271,7 +300,7 @@ class CatAudio {
   }
 
   private checkContextHealth(ctx: AudioContext): boolean {
-    if (typeof document !== 'undefined' && document.hidden) return false;
+    if (this.displaySleeping || (typeof document !== 'undefined' && document.hidden)) return false;
     const realNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (this.pendingRebuildOnActivity) {
       this.pendingRebuildOnActivity = false;
@@ -522,6 +551,7 @@ class CatAudio {
 
   private ensureAudioContext(): AudioContext | null {
     if (
+      this.displaySleeping ||
       this.isEffectivelyMuted() ||
       (!this.enabled && !this.idlePurrEnabled && !this.typingSoundEnabled) ||
       typeof window === 'undefined'
@@ -1961,6 +1991,37 @@ class CatAudio {
       this.scheduleHandoverCall(ctx, newSpecies, t0 + 0.11, 1.07, 0.092, 0.24);
     } catch {
       // Never throw on blocked autoplay or missing audio hardware
+    }
+  }
+
+  /** Crisp, subtle vintage brass pull-chain switch click ("tick-clack") when the cat toggles the night lamp. */
+  public playLampPullClick(turningOn = true): void {
+    if (!this.enabled || this.isEffectivelyMuted()) return;
+    const ctx = this.getReadyContext();
+    if (!ctx) return;
+    try {
+      const t0 = ctx.currentTime + 0.008;
+      const out = this.getMasterOutput(ctx);
+      // 2-stage mechanical brass pull-chain detent click (pull snap + spring seat)
+      const freqs = turningOn ? [1420, 2180] : [1780, 1180];
+      const offsets = [0, 0.026];
+      const gains = [0.065, 0.048];
+      for (let i = 0; i < 2; i++) {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = i === 0 ? 'triangle' : 'sine';
+        osc.frequency.setValueAtTime(freqs[i], t0 + offsets[i]);
+        osc.frequency.exponentialRampToValueAtTime(freqs[i] * 0.42, t0 + offsets[i] + 0.024);
+        g.gain.setValueAtTime(0.0001, t0 + offsets[i]);
+        g.gain.linearRampToValueAtTime(gains[i], t0 + offsets[i] + 0.0025);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + offsets[i] + 0.028);
+        osc.connect(g);
+        g.connect(out);
+        osc.start(t0 + offsets[i]);
+        osc.stop(t0 + offsets[i] + 0.034);
+      }
+    } catch {
+      // Ignore audio errors when autoplay is blocked
     }
   }
 }

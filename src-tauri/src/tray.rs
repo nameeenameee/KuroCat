@@ -83,6 +83,7 @@ struct TrayCheckHandles {
     lang_pt_br: CheckMenuItem<Wry>,
     lang_ru_ru: CheckMenuItem<Wry>,
     lang_de_de: CheckMenuItem<Wry>,
+    lang_ar_eg: CheckMenuItem<Wry>,
 }
 
 fn active_handles() -> &'static Mutex<Option<TrayCheckHandles>> {
@@ -337,6 +338,7 @@ pub fn sync_checkmarks(s: &AppSettings) {
         let _ = h.lang_pt_br.set_checked(s.language == "pt-BR");
         let _ = h.lang_ru_ru.set_checked(s.language == "ru-RU");
         let _ = h.lang_de_de.set_checked(s.language == "de-DE");
+        let _ = h.lang_ar_eg.set_checked(s.language == "ar-EG");
     }
 }
 
@@ -779,6 +781,7 @@ fn build_tray_menu(
     let lang_pt_br = CheckMenuItem::with_id(app, "lang_pt-BR", "Português", true, initial.language == "pt-BR", None::<&str>)?;
     let lang_ru_ru = CheckMenuItem::with_id(app, "lang_ru-RU", "Русский", true, initial.language == "ru-RU", None::<&str>)?;
     let lang_de_de = CheckMenuItem::with_id(app, "lang_de-DE", "Deutsch", true, initial.language == "de-DE", None::<&str>)?;
+    let lang_ar_eg = CheckMenuItem::with_id(app, "lang_ar-EG", "العربية", true, initial.language == "ar-EG", None::<&str>)?;
     let lang_menu = Submenu::with_items(
         app,
         t(lang, "tray.lang_menu"),
@@ -795,6 +798,7 @@ fn build_tray_menu(
             &lang_pt_br,
             &lang_ru_ru,
             &lang_de_de,
+            &lang_ar_eg,
         ],
     )?;
 
@@ -1055,6 +1059,7 @@ fn build_tray_menu(
         lang_pt_br,
         lang_ru_ru,
         lang_de_de,
+        lang_ar_eg,
     };
 
     Ok((menu, handles))
@@ -1243,6 +1248,9 @@ fn apply_obs_eye_anchor_and_save(app: &AppHandle, anchor: &str) {
 }
 
 pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
+    if app.tray_by_id("kuro-tray").is_some() {
+        return Ok(());
+    }
     let custom_tray_menu = use_custom_webview_tray_menu();
     let native_menu = if custom_tray_menu {
         #[cfg(windows)]
@@ -1260,18 +1268,23 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
 
     let icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
 
-    // Keep tray checkmarks synchronized when settings change from right-click menu, toast, or MCP.
-    app.listen("kuro-settings", move |ev| {
-        if let Ok(s) = serde_json::from_str::<AppSettings>(ev.payload()) {
-            sync_checkmarks(&s);
-        }
-    });
+    // Guard listener attachment so early-logon Windows tray retries never attach duplicates.
+    static TRAY_LISTENERS_ATTACHED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !TRAY_LISTENERS_ATTACHED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        // Keep tray checkmarks synchronized when settings change from right-click menu, toast, or MCP.
+        app.listen("kuro-settings", move |ev| {
+            if let Ok(s) = serde_json::from_str::<AppSettings>(ev.payload()) {
+                sync_checkmarks(&s);
+            }
+        });
 
-    // Rebuild dynamic Pet Skin submenu whenever custom skins are added/updated/deleted via MCP.
-    let app_for_cats = app.clone();
-    app.listen("kuro-cats", move |_| {
-        refresh_tray_menu(&app_for_cats);
-    });
+        // Rebuild dynamic Pet Skin submenu whenever custom skins are added/updated/deleted via MCP.
+        let app_for_cats = app.clone();
+        app.listen("kuro-cats", move |_| {
+            refresh_tray_menu(&app_for_cats);
+        });
+    }
 
     let mut builder = TrayIconBuilder::with_id("kuro-tray")
         .icon(icon)
@@ -1734,6 +1747,7 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                 "lang_pt-BR" => apply_language_and_save(app, "pt-BR"),
                 "lang_ru-RU" => apply_language_and_save(app, "ru-RU"),
                 "lang_de-DE" => apply_language_and_save(app, "de-DE"),
+                "lang_ar-EG" => apply_language_and_save(app, "ar-EG"),
                 "desktop_shortcut" => {
                     let _ = crate::config::create_desktop_shortcut();
                 }

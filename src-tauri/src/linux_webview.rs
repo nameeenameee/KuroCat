@@ -352,6 +352,9 @@ pub(crate) struct LinuxInputRegionSpec {
     pub left_offset_log: i32,
     pub right_offset_log: i32,
     pub is_2d_stage: bool,
+    pub skill_dock_active: bool,
+    pub night_lamp_rect: Option<(i32, i32, i32, i32)>,
+    pub companion_gift_rect: Option<(i32, i32, i32, i32)>,
     pub picker_rects: Option<[(i32, i32, i32, i32); 3]>,
 }
 
@@ -540,15 +543,16 @@ pub(crate) fn build_linux_input_region_shape(
             (stage_x0_frac, stage_y0_frac, stage_w_frac, stage_h_frac)
         };
 
-        let (cat_cx, cat_rx, tail_max_x, desk_min_x, desk_max_x, desk_max_y) = match spec.layout {
-            "108" => (0.51, 0.21, 0.85, 0.04, 0.96, 0.95),
-            "98" => (0.495, 0.23, 0.875, 0.05, 0.96, 0.94),
-            _ => (0.48, 0.25, 0.90, 0.06, 0.95, 0.94),
-        };
+        let (cat_cx, cat_rx, head_rx, tail_max_x, desk_min_x, desk_max_x, desk_max_y) =
+            match spec.layout {
+                "108" => (0.51, 0.21, 0.175, 0.85, 0.04, 0.96, 0.95),
+                "98" => (0.495, 0.23, 0.195, 0.875, 0.05, 0.96, 0.94),
+                _ => (0.48, 0.25, 0.215, 0.90, 0.06, 0.95, 0.94),
+            };
         push_oval_scanline_bands(
             &mut rects,
             cat_cx,
-            0.49,
+            0.50,
             cat_rx,
             0.27,
             pet_x0,
@@ -558,6 +562,20 @@ pub(crate) fn build_linux_input_region_shape(
             win_w,
             win_h,
             10,
+        );
+        push_oval_scanline_bands(
+            &mut rects,
+            cat_cx,
+            0.28,
+            head_rx,
+            0.165,
+            pet_x0,
+            pet_y0,
+            pet_w_frac,
+            pet_h_frac,
+            win_w,
+            win_h,
+            8,
         );
         // Tail zone
         push_clamped_norm_rect(
@@ -579,6 +597,31 @@ pub(crate) fn build_linux_input_region_shape(
             win_w,
             win_h,
         );
+        // Bottom Skill Dock strip (matches Windows/macOS over_skill_dock bounds)
+        if spec.skill_dock_active {
+            push_clamped_norm_rect(
+                &mut rects,
+                pet_x0 + 0.14 * pet_w_frac,
+                pet_y0 + 0.87 * pet_h_frac,
+                pet_x0 + 0.86 * pet_w_frac,
+                pet_y0 + 1.0 * pet_h_frac,
+                win_w,
+                win_h,
+            );
+        }
+        // Night Lamp (+ floating × 关灯 pill) and Companion Desk Gift Charm
+        for extra in [spec.night_lamp_rect, spec.companion_gift_rect].into_iter().flatten() {
+            let (x, y, w, h) = extra;
+            if w > 0 && h > 0 {
+                let cx0 = x.clamp(0, win_w);
+                let cy0 = y.clamp(0, win_h);
+                let cx1 = (x + w).clamp(cx0, win_w);
+                let cy1 = (y + h).clamp(cy0, win_h);
+                if cx1 > cx0 && cy1 > cy0 {
+                    rects.push((cx0, cy0, cx1 - cx0, cy1 - cy0));
+                }
+            }
+        }
     }
 
     if spec.banner_open {
@@ -722,6 +765,9 @@ mod tests {
             left_offset_log: 0,
             right_offset_log: 0,
             is_2d_stage: false,
+            skill_dock_active: false,
+            night_lamp_rect: None,
+            companion_gift_rect: None,
             picker_rects: None,
         };
         let shape = build_linux_input_region_shape(&base);

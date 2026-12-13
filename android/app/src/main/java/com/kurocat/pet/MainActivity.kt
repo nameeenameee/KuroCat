@@ -77,6 +77,7 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
     private lateinit var swTypingSound: SwitchCompat
     private lateinit var swHeadphones: SwitchCompat
     private lateinit var swTablet: SwitchCompat
+    private lateinit var swNightLamp: SwitchCompat
     private lateinit var swFpsEco: SwitchCompat
     private lateinit var collarLabelView: TextView
     private lateinit var collarRowView: LinearLayout
@@ -84,6 +85,8 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
     private lateinit var swNameTag: SwitchCompat
     private lateinit var crownContainer: LinearLayout
     private lateinit var swWearCrown: SwitchCompat
+    private lateinit var diamondCrownContainer: LinearLayout
+    private lateinit var swWearDiamondCrown: SwitchCompat
     private lateinit var santaHatContainer: LinearLayout
     private lateinit var swWearSantaHat: SwitchCompat
     private lateinit var fishingCastsBadge: TextView
@@ -97,10 +100,13 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
     private lateinit var fishingTypingProgText: TextView
     private lateinit var goldRodContainer: LinearLayout
     private lateinit var swUseGoldRod: SwitchCompat
+    private lateinit var diamondRodContainer: LinearLayout
+    private lateinit var swUseDiamondRod: SwitchCompat
     private lateinit var dexChickenPill: TextView
     private lateinit var dexSalmonPill: TextView
     private lateinit var dexLobsterPill: TextView
     private lateinit var dexCrownPill: TextView
+    private lateinit var dexDiamondCrownPill: TextView
 
     private val skinButtons = mutableMapOf<String, TextView>()
     private val langButtons = mutableMapOf<String, TextView>()
@@ -512,10 +518,22 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
                 swWearCrown.isChecked = wearCrown
             }
 
+            diamondCrownContainer.visibility = if (state.diamondCrownUnlocked) View.VISIBLE else View.GONE
+            val wearDiamondCrown = state.diamondCrownUnlocked && state.wearDiamondCrown
+            if (swWearDiamondCrown.isChecked != wearDiamondCrown) {
+                swWearDiamondCrown.isChecked = wearDiamondCrown
+            }
+
             goldRodContainer.visibility = if (state.goldRodUnlocked) View.VISIBLE else View.GONE
             val useGoldRod = state.goldRodUnlocked && state.useGoldRod
             if (swUseGoldRod.isChecked != useGoldRod) {
                 swUseGoldRod.isChecked = useGoldRod
+            }
+
+            diamondRodContainer.visibility = if (state.diamondRodUnlocked) View.VISIBLE else View.GONE
+            val useDiamondRod = state.diamondRodUnlocked && state.useDiamondRod
+            if (swUseDiamondRod.isChecked != useDiamondRod) {
+                swUseDiamondRod.isChecked = useDiamondRod
             }
 
             dexChickenPill.text = String.format(t("fishing_dex_chicken_fmt"), state.dexDrumstick)
@@ -523,6 +541,8 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
             dexLobsterPill.text = String.format(t("fishing_dex_lobster_fmt"), state.dexLobster)
             dexCrownPill.text = t("fishing_dex_crown")
             dexCrownPill.visibility = if (state.crownUnlocked) View.VISIBLE else View.GONE
+            dexDiamondCrownPill.text = t("fishing_dex_diamond_crown")
+            dexDiamondCrownPill.visibility = if (state.diamondCrownUnlocked) View.VISIBLE else View.GONE
         } finally {
             updatingUi = prevUpdating
         }
@@ -1024,6 +1044,30 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
         }
         skinCard.addView(crownContainer)
 
+        // Secret Diamond Crown toggle — strictly hidden (View.GONE) until unlocked by fishing!
+        diamondCrownContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        swWearDiamondCrown = addSwitchRow(
+            diamondCrownContainer,
+            t("sw_diamond_crown_title"),
+            t("sw_diamond_crown_desc")
+        ) { checked ->
+            val next = KuroPrefs.setFishingWearDiamondCrown(this, checked)
+            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setWearDiamondCrown($checked);")
+            KuroEventBus.postOverlayFishingCommand("toggle-diamond-crown", checked.toString())
+            refreshFishingUi(next)
+            if (checked) {
+                refreshKnittingUi()
+            }
+        }
+        skinCard.addView(diamondCrownContainer)
+
         // Secret 1.5h Handmade Knitted Santa Hat toggle — strictly hidden (View.GONE) until unlocked!
         santaHatContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1244,6 +1288,28 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
         }
         fishingCard.addView(goldRodContainer)
 
+        // Secret Diamond Rod toggle — strictly hidden (View.GONE) until unlocked by fishing!
+        diamondRodContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        addDivider(diamondRodContainer)
+        swUseDiamondRod = addSwitchRow(
+            diamondRodContainer,
+            t("sw_diamond_rod_title"),
+            t("sw_diamond_rod_desc")
+        ) { checked ->
+            val next = KuroPrefs.setFishingUseDiamondRod(this, checked)
+            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setUseDiamondRod($checked);")
+            KuroEventBus.postOverlayFishingCommand("toggle-diamond-rod", checked.toString())
+            refreshFishingUi(next)
+        }
+        fishingCard.addView(diamondRodContainer)
+
         val dexRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1252,15 +1318,21 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(12) }
         }
-        fun makeDexPill(gold: Boolean = false): TextView = TextView(this).apply {
+        fun makeDexPill(gold: Boolean = false, diamond: Boolean = false): TextView = TextView(this).apply {
             gravity = Gravity.CENTER
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(if (gold) 0xFFFEF08A.toInt() else 0xFFDCE4F2.toInt())
-            background = if (gold) {
-                roundedBg(0x2AFACC15, 9, 0x55FACC15, 1)
-            } else {
-                roundedBg(0x14FFFFFF, 9, 0x20FFFFFF, 1)
+            setTextColor(
+                when {
+                    diamond -> 0xFFA5F3FC.toInt()
+                    gold -> 0xFFFEF08A.toInt()
+                    else -> 0xFFDCE4F2.toInt()
+                }
+            )
+            background = when {
+                diamond -> roundedBg(0x2622D3EE, 9, 0x5538BDF8, 1)
+                gold -> roundedBg(0x2AFACC15, 9, 0x55FACC15, 1)
+                else -> roundedBg(0x14FFFFFF, 9, 0x20FFFFFF, 1)
             }
             setPadding(dp(6), dp(6), dp(6), dp(6))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -1271,10 +1343,12 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
         dexSalmonPill = makeDexPill()
         dexLobsterPill = makeDexPill()
         dexCrownPill = makeDexPill(gold = true).apply { visibility = View.GONE }
+        dexDiamondCrownPill = makeDexPill(diamond = true).apply { visibility = View.GONE }
         dexRow.addView(dexChickenPill)
         dexRow.addView(dexSalmonPill)
         dexRow.addView(dexLobsterPill)
         dexRow.addView(dexCrownPill)
+        dexRow.addView(dexDiamondCrownPill)
         fishingCard.addView(dexRow)
         root.addView(fishingCard)
 
@@ -1616,6 +1690,15 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
             t("sw_tablet_desc")
         ) { checked ->
             KuroPrefs.setTabletEnabled(this, checked)
+            KuroEventBus.postSettingsChanged()
+        }
+        addDivider(switchCard)
+        swNightLamp = addSwitchRow(
+            switchCard,
+            t("sw_night_lamp_title"),
+            t("sw_night_lamp_desc")
+        ) { checked ->
+            KuroPrefs.setCompanionNightLampEnabled(this, checked)
             KuroEventBus.postSettingsChanged()
         }
         addDivider(switchCard)
@@ -2078,6 +2161,9 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
             if (swTablet.isChecked != KuroPrefs.isTabletEnabled(this)) {
                 swTablet.isChecked = KuroPrefs.isTabletEnabled(this)
             }
+            if (swNightLamp.isChecked != KuroPrefs.isCompanionNightLampEnabled(this)) {
+                swNightLamp.isChecked = KuroPrefs.isCompanionNightLampEnabled(this)
+            }
             val fpsEco = KuroPrefs.getFpsCap(this) == 30
             if (swFpsEco.isChecked != fpsEco) {
                 swFpsEco.isChecked = fpsEco
@@ -2179,7 +2265,7 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
         val effective = state.copy(active = state.active || isAnyFishingActiveNow())
         refreshFishingUi(effective)
         refreshTreatUi(effective)
-        if (state.wearCrown) {
+        if (state.wearCrown || state.wearDiamondCrown) {
             refreshKnittingUi()
         }
     }

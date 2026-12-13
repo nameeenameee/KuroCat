@@ -25,6 +25,17 @@ pub fn start_password_privacy_watcher(
         let mut clear_streak: u8 = 0;
 
         loop {
+            #[cfg(windows)]
+            if input_hook::is_windows_display_sleeping() {
+                if active {
+                    active = false;
+                    clear_streak = 0;
+                    input_hook::set_password_privacy_active(false);
+                    let _ = app.emit("kuro-privacy", false);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
             std::thread::sleep(Duration::from_millis(140));
 
             let guard_enabled = !paused_guard.load(Ordering::Relaxed)
@@ -361,9 +372,40 @@ pub(crate) fn should_skip_uia_for_game(
     game_active && !is_browser_like && !focused_is_embedded_web
 }
 
+/// Pure Windows idle-backoff policy for cross-process COM UIA password probing (#282):
+/// when the foreground + focused HWND pair is unchanged and was confirmed non-password,
+/// progressively throttle UIA (`560ms` -> `2000ms` @ 5s OS idle -> paused completely @ 30s OS idle)
+/// so an unattended PC waiting to turn off its display never endures continuous COM UIA IPC.
+/// Any focus change or fresh key/mouse input resets `system_idle_ms` / `recent_input` immediately.
+#[cfg(any(windows, test))]
+pub(crate) fn should_skip_windows_idle_uia_probe(
+    prev_pair: (isize, isize),
+    focus_pair: (isize, isize),
+    prev_pwd: bool,
+    elapsed_since_check: Duration,
+    recent_input_1200ms: bool,
+    system_idle_ms: u64,
+) -> bool {
+    if prev_pwd || prev_pair != focus_pair || recent_input_1200ms {
+        return false;
+    }
+    if system_idle_ms >= 30_000 {
+        return true;
+    }
+    let ttl = if system_idle_ms >= 5_000 {
+        Duration::from_millis(2_000)
+    } else {
+        Duration::from_millis(560)
+    };
+    elapsed_since_check < ttl
+}
+
 #[cfg(windows)]
 mod win_impl {
-    use super::{looks_like_password_field_label, should_skip_uia_for_game};
+    use super::{
+        looks_like_password_field_label, should_skip_uia_for_game,
+        should_skip_windows_idle_uia_probe,
+    };
     pub(super) use super::SlowPidBreaker;
     use std::time::{Duration, Instant};
     use windows::core::{IUnknown, Interface, VARIANT};
@@ -405,7 +447,6 @@ mod win_impl {
     const EM_PROBE_TTL: Duration = Duration::from_millis(900);
     const EMBEDDED_FALLBACK_TTL_IDLE: Duration = Duration::from_millis(900);
     const EMBEDDED_FALLBACK_TTL_ACTIVE: Duration = Duration::from_millis(450);
-    const IDLE_UIA_BACKOFF_TTL: Duration = Duration::from_millis(560);
     const NEGATIVE_EXE_CACHE_TTL: Duration = Duration::from_secs(2);
     const WOKEN_HWND_TTL: Duration = Duration::from_secs(3);
     const THS_LATCH_DEBOUNCE: Duration = Duration::from_millis(1800);
@@ -1815,15 +1856,21 @@ mod win_impl {
         if snap.needs_em_probe && det.probe_em_password_char_cached(snap.hwnd_focus) {
             return true;
         }
-        // Smart idle backoff: when the same non-password window/control stays focused and the
-        // user hasn't clicked or typed in the last 1.2s, throttle UIA from 140ms to 560ms.
+        // Progressive idle backoff (#282): when the same non-password window/control stays focused,
+        // throttle UIA from 140ms -> 560ms (1.2s..5s) -> 2s (5s..30s) -> paused completely (>=30s
+        // OS idle) until focus changes or fresh keyboard/mouse input arrives.
         let focus_pair = (snap.fg as isize, snap.hwnd_focus as isize);
         if let Some((prev_pair, checked_at, prev_pwd)) = det.last_idle_uia {
-            if !prev_pwd
-                && prev_pair == focus_pair
-                && now.duration_since(checked_at) < IDLE_UIA_BACKOFF_TTL
-                && !crate::input_hook::has_recent_key_or_click(1200)
-            {
+            let recent_input = crate::input_hook::has_recent_key_or_click(1200);
+            let sys_idle_ms = crate::input_hook::windows_idle_ms().unwrap_or(0);
+            if should_skip_windows_idle_uia_probe(
+                prev_pair,
+                focus_pair,
+                prev_pwd,
+                now.duration_since(checked_at),
+                recent_input,
+                sys_idle_ms,
+            ) {
                 return false;
             }
         }
@@ -4028,6 +4075,82 @@ mod tests {
             Duration::from_secs(2),
             false,
             false
+        ));
+    }
+
+    #[test]
+    fn windows_idle_uia_probe_backs_off_and_pauses_in_deep_idle() {
+        use super::should_skip_windows_idle_uia_probe;
+        use std::time::Duration;
+        let same = (0x100, 0x200);
+        let diff = (0x100, 0x201);
+        // Active input or focus change or confirmed password -> never skip
+        assert!(!should_skip_windows_idle_uia_probe(
+            same,
+            same,
+            false,
+            Duration::from_millis(100),
+            true,
+            0
+        ));
+        assert!(!should_skip_windows_idle_uia_probe(
+            same,
+            diff,
+            false,
+            Duration::from_millis(100),
+            false,
+            60_000
+        ));
+        assert!(!should_skip_windows_idle_uia_probe(
+            same,
+            same,
+            true,
+            Duration::from_millis(100),
+            false,
+            60_000
+        ));
+        // Short quiet (<5s) -> 560ms throttle
+        assert!(should_skip_windows_idle_uia_probe(
+            same,
+            same,
+            false,
+            Duration::from_millis(559),
+            false,
+            2_000
+        ));
+        assert!(!should_skip_windows_idle_uia_probe(
+            same,
+            same,
+            false,
+            Duration::from_millis(560),
+            false,
+            2_000
+        ));
+        // Medium quiet (5s..30s) -> 2000ms throttle
+        assert!(should_skip_windows_idle_uia_probe(
+            same,
+            same,
+            false,
+            Duration::from_millis(1_999),
+            false,
+            12_000
+        ));
+        assert!(!should_skip_windows_idle_uia_probe(
+            same,
+            same,
+            false,
+            Duration::from_millis(2_000),
+            false,
+            12_000
+        ));
+        // Deep idle (>=30s) on same non-password control -> pause COM UIA completely
+        assert!(should_skip_windows_idle_uia_probe(
+            same,
+            same,
+            false,
+            Duration::from_secs(3600),
+            false,
+            30_000
         ));
     }
 }

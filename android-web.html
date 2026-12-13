@@ -315,6 +315,47 @@
         align-items: center;
         justify-content: center;
       }
+
+      /* Vintage Night Lamp Dismiss Pill */
+.companion-lamp-close {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translate(-50%, -100%);
+  z-index: 32;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 8px 0 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 212, 138, 0.44);
+  background: rgba(20, 17, 14, 0.90);
+  color: #ffe8bd;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.42), 0 0 12px rgba(255, 192, 92, 0.16);
+  transition: transform 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.companion-lamp-close:hover {
+  background: rgba(38, 28, 18, 0.96);
+  border-color: rgba(255, 224, 160, 0.72);
+  transform: translate(-50%, -104%) scale(1.04);
+}
+
+.companion-lamp-close.hidden {
+  display: none !important;
+}
+
+      /* Android touch-stage overrides */
+      .companion-lamp-close {
+        touch-action: none;
+      }
     </style>
   </head>
   <body>
@@ -324,6 +365,7 @@
       <canvas id="fishing-hud-canvas" class="fishing-hud-canvas hidden"></canvas>
       <div id="fishing-top-bar" class="fishing-top-bar hidden" role="toolbar" aria-label="Fishing Controls"></div>
       <div id="fishing-crown-choice" class="fishing-crown-choice hidden" role="dialog" aria-label="Golden Crown Choice"></div>
+      <button id="companion-lamp-close" class="companion-lamp-close hidden" type="button">× 关灯</button>
       <div id="santa-hat-bubble" class="santa-hat-bubble hidden" role="status" aria-live="polite">
         <span class="santa-hat-bubble-icon" aria-hidden="true">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="#f43f5e" aria-hidden="true">

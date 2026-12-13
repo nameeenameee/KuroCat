@@ -4,6 +4,7 @@ export type AccessorySlot = 'headTop' | 'face' | 'neck';
 export type AccessoryTabSlot = AccessorySlot | 'headset';
 export type CatDimension = '3d' | '2d';
 export type PlazaCharacterKind = 'parametric_cat' | 'procedural_3d' | 'sprite_2d' | 'glb_3d';
+export type PlazaCharacterType = 'cat' | 'animal' | 'anime' | 'mascot' | 'meme';
 
 export type Sprite2DLayerKey =
   | 'base'
@@ -270,6 +271,7 @@ export interface PlazaAdoptPackage {
   schemaVersion: 1;
   kind: 'kurocat_skin_package';
   characterKind?: PlazaCharacterKind;
+  characterType?: PlazaCharacterType;
   shortCode: string;
   id: string;
   title: string;
@@ -300,6 +302,7 @@ export interface WardrobeImportedSkin {
   author: string;
   description: string;
   characterKind?: PlazaCharacterKind;
+  characterType?: PlazaCharacterType;
   dimensions: CatDimension[];
   preferredMode: CatDimension;
   skin: CatSkinConfig;
@@ -358,6 +361,37 @@ export function createEmptyLoadout(): AccessoryLoadout {
     neck: null,
     headset: false,
   };
+}
+
+/**
+ * Returns whether an imported Skin Plaza character should enable cat purr audio:
+ * - When `characterType` is recorded from Plaza metadata, strictly `characterType === 'cat'`
+ *   (so 2D/3D cats purr, while parametric non-cat animals/anime/mascots/memes do not).
+ * - For legacy imported entries lacking `characterType`, `parametric_cat` defaults to feline
+ *   and open characters (`sprite_2d` / `procedural_3d` / `glb_3d`) default to non-feline.
+ */
+export function isFelineImportedSkin(
+  entry:
+    | Pick<
+        WardrobeImportedSkin,
+        'characterType' | 'characterKind' | 'hasSprite2D' | 'hasProcedural3D' | 'hasGlb3D'
+      >
+    | null
+    | undefined,
+): boolean {
+  if (!entry) return true;
+  if (entry.characterType) {
+    return entry.characterType === 'cat';
+  }
+  const isOpen = Boolean(
+    entry.hasSprite2D ||
+      entry.hasProcedural3D ||
+      entry.hasGlb3D ||
+      entry.characterKind === 'sprite_2d' ||
+      entry.characterKind === 'procedural_3d' ||
+      entry.characterKind === 'glb_3d',
+  );
+  return !isOpen;
 }
 
 /**

@@ -94,9 +94,11 @@ export class DesktopCafeController {
           this.controller.audio.playPourDrop();
         },
         onComplete: (customCanvas, drewManually) => {
+          document.documentElement.classList.remove('cafe-latte-open');
           this.controller.applyInteractiveLatteArt(customCanvas, drewManually);
         },
         onCancel: () => {
+          document.documentElement.classList.remove('cafe-latte-open');
           this.controller.setInteractiveLattePaused(false);
         },
       });
@@ -133,6 +135,7 @@ export class DesktopCafeController {
     if (!this.latteStudio) return;
     this.setMenuOpen(false);
     this.controller.setInteractiveLattePaused(true);
+    document.documentElement.classList.add('cafe-latte-open');
     this.latteStudio.show(drink);
   }
 
@@ -163,6 +166,7 @@ export class DesktopCafeController {
     if (!this.active) return;
     this.active = false;
     this.setMenuOpen(false);
+    document.documentElement.classList.remove('cafe-latte-open');
     this.latteStudio?.close(true);
 
     this.controller.stop();
@@ -359,6 +363,7 @@ export class DesktopCafeController {
     if (this.latteBtnEl) {
       const showLatteBtn = snap.phase === 'frothing' && Boolean(snap.currentDrink.latteArt);
       this.latteBtnEl.classList.toggle('hidden', !showLatteBtn);
+      this.latteBtnEl.parentElement?.classList.toggle('has-latte-btn', showLatteBtn);
     }
     if (this.cupsBtnEl) {
       this.cupsBtnEl.textContent = `☕ ${snap.todayCups}杯`;

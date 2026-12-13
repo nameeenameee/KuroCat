@@ -1,7 +1,14 @@
 import './style.css';
+import { copyTextToClipboard } from './clipboardText';
 import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { emit, listen } from '@tauri-apps/api/event';
+import { CAT_PIANO_SKILL_ID } from './piano/catPianoSkillMeta';
+import {
+  isSkillPinnedToDock,
+  setSkillPinnedToDock,
+  SKILL_DOCK_EVENT_PIN,
+} from './skillDockPrefs';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
 import { DEFAULT_BUILTIN_CATS, isNonCatBreedId, shouldHideCatDecor, type CatSkinConfig } from './catSkins';
 import {
@@ -14,10 +21,12 @@ import {
   syncInlineWardrobe,
 } from './menuInlineWardrobe';
 import {
+  checkInlineSkillUpdates,
   clearSkillWorkflowActive,
   initInlineSkills,
   isSkillTextInputFocused,
   notifyInlineSkillsCafeState,
+  notifyInlineSkillsPianoState,
   refreshInlineSkills,
   shouldStayOnInteractTab,
 } from './menuInlineSkills';
@@ -31,6 +40,7 @@ import {
 } from './catNameTag';
 import type { TreatFlavor } from './treatTypes';
 import {
+  ALL_FISHING_CATCH_IDS,
   DEFAULT_FISHING_SNAPSHOT,
   FISHING_UNLIMITED_CASTS_TEST,
   KEYS_PER_FISHING_CAST,
@@ -38,6 +48,7 @@ import {
   normalizeFishingRuleMode,
   normalizeFishingSceneId,
   normalizeFishingTreatFlavor,
+  type FishingCatchId,
   type FishingMenuCommand,
   type FishingRuleMode,
   type FishingSnapshot,
@@ -55,11 +66,13 @@ import { isKeyboardLayoutId, normalizeKeyboardLayout, type KeyboardLayoutId } fr
 import { normalizeObsEyeAnchor, type ObsEyeAnchor } from './obsEyeAnchor';
 import {
   applyDomTranslations,
+  getActiveLocale,
   isMacPlatform,
   isWindowsPlatform,
   localizeBreedName,
   normalizeLanguageSetting,
   onLocaleLoaded,
+  localeDirection,
   setActiveLocale,
   setActiveLocaleAsync,
   t,
@@ -115,6 +128,9 @@ interface AppSettings {
   language?: string;
   treatFlavor?: TreatFlavor;
   treatFedCount?: number;
+  companionMode?: 'quiet' | 'clingy';
+  companionBubbleStyle?: 'text' | 'emoji';
+  companionNightLamp?: boolean;
 }
 
 interface UpdateInfo {
@@ -164,31 +180,38 @@ interface DisplaySelectorState {
 }
 
 type MenuTabId = 'appearance' | 'interact' | 'system';
+type SystemAccordionSectionId = 'sysInput' | 'sysAudio' | 'sysPrivacy' | 'sysStream' | 'sysMcp';
 type InteractSectionId =
   | 'style'
   | 'fishing'
   | 'treat'
-  | 'keyboard'
-  | 'peripherals'
-  | 'emotions'
-  | 'audio'
-  | 'companion'
-  | 'startup';
+  | 'piano'
+  | 'companionMode'
+  | SystemAccordionSectionId;
+
+const SYSTEM_ACCORDION_SECTIONS: readonly SystemAccordionSectionId[] = [
+  'sysInput',
+  'sysAudio',
+  'sysPrivacy',
+  'sysStream',
+  'sysMcp',
+];
 
 const BREED_COLLAPSED_STORAGE_KEY = 'kurocat_breed_collapsed';
 const BUILTIN_BREEDS_COLLAPSED_STORAGE_KEY = 'kurocat_builtin_breeds_collapsed';
-const INTERACT_COLLAPSED_STORAGE_KEY = 'kurocat_interact_collapsed_v4';
+const INTERACT_COLLAPSED_STORAGE_KEY = 'kurocat_interact_collapsed_v5';
 
 const DEFAULT_INTERACT_COLLAPSED: Record<InteractSectionId, boolean> = {
   style: false,
   fishing: true,
   treat: true,
-  keyboard: true,
-  peripherals: true,
-  emotions: true,
-  audio: true,
-  companion: true,
-  startup: true,
+  piano: true,
+  companionMode: true,
+  sysInput: true,
+  sysAudio: true,
+  sysPrivacy: true,
+  sysStream: true,
+  sysMcp: true,
 };
 
 function loadBreedCollapsed(): boolean {
@@ -296,6 +319,9 @@ let settings: AppSettings = {
   language: 'auto',
   treatFlavor: 'chicken',
   treatFedCount: 0,
+  companionMode: 'clingy',
+  companionBubbleStyle: 'text',
+  companionNightLamp: true,
 };
 
 function cloneDefaultFishingSnapshot(): FishingSnapshot {
@@ -384,9 +410,6 @@ const btnVolumeMuteEl = document.getElementById('btn-volume-mute') as HTMLButton
 const btnHeaderMuteEl = document.getElementById('btn-header-mute') as HTMLButtonElement | null;
 const tailModeBadgeEl = document.getElementById('tail-mode-badge') as HTMLSpanElement;
 const tailKeysCountEl = document.getElementById('tail-keys-count') as HTMLSpanElement;
-const kbSummaryPillEl = document.getElementById('kb-summary-pill') as HTMLSpanElement | null;
-const peripheralsSummaryPillEl = document.getElementById('peripherals-summary-pill') as HTMLSpanElement | null;
-const emotionsSummaryPillEl = document.getElementById('emotions-summary-pill') as HTMLSpanElement | null;
 const treatFedBadgeEl = document.getElementById('treat-fed-badge') as HTMLSpanElement | null;
 const btnOpenTailPickerEl = document.getElementById('btn-open-tail-picker') as HTMLButtonElement | null;
 const langSelectEl = document.getElementById('lang-select') as HTMLSelectElement | null;
@@ -399,8 +422,6 @@ const btnHeaderAdminEl = document.getElementById('btn-header-admin') as HTMLButt
 const btnFooterAdminEl = document.getElementById('btn-footer-admin') as HTMLButtonElement | null;
 const footerAdminLabelEl = document.getElementById('footer-admin-label') as HTMLSpanElement | null;
 const sysAdminBannerEl = document.getElementById('sys-admin-banner') as HTMLDivElement | null;
-const btnRestartAdminEl = document.getElementById('btn-restart-admin') as HTMLButtonElement | null;
-const adminRestartLabelEl = document.getElementById('admin-restart-label') as HTMLSpanElement | null;
 const swAutostartEl = document.getElementById('sw-autostart') as HTMLButtonElement | null;
 const autostartAdminWrapEl = document.getElementById('autostart-admin-wrap') as HTMLDivElement | null;
 const swAutostartAdminEl = document.getElementById('sw-autostart-admin') as HTMLButtonElement | null;
@@ -408,9 +429,14 @@ const btnMacInputDiagEl = document.getElementById('btn-mac-input-diag') as HTMLB
 const macInputDiagLabelEl = document.getElementById('mac-input-diag-label') as HTMLSpanElement | null;
 const btnHeaderLockEl = document.getElementById('btn-header-lock') as HTMLButtonElement | null;
 const mcpCardBodyEl = document.getElementById('mcp-card-body') as HTMLDivElement | null;
+const companionCardBodyEl = document.getElementById('companion-card-body') as HTMLDivElement | null;
 const obsCardBodyEl = document.getElementById('obs-card-body') as HTMLDivElement | null;
 const obsPortPillEl = document.getElementById('obs-port-pill') as HTMLSpanElement | null;
 const liveCardBodyEl = document.getElementById('live-card-body') as HTMLDivElement | null;
+const streamPaneObsEl = document.getElementById('stream-pane-obs') as HTMLDivElement | null;
+const streamPaneLiveEl = document.getElementById('stream-pane-live') as HTMLDivElement | null;
+let activeStreamTab: 'obs' | 'live' = 'obs';
+let streamTabUserSelected = false;
 const btnCheckUpdateEl = document.getElementById('btn-check-update') as HTMLButtonElement | null;
 const btnUpdateChangelogEl = document.getElementById('btn-update-changelog') as HTMLButtonElement | null;
 const lockKbdEl = document.getElementById('lock-kbd') as HTMLElement | null;
@@ -429,6 +455,9 @@ const crownRowLabelEl = document.getElementById('crown-row-label') as HTMLSpanEl
 const crownRowEl = document.getElementById('crown-row') as HTMLDivElement | null;
 const crownLockBadgeEl = document.getElementById('crown-lock-badge') as HTMLSpanElement | null;
 const swWearCrownEl = document.getElementById('sw-wear-crown') as HTMLButtonElement | null;
+const diamondCrownRowEl = document.getElementById('diamond-crown-row') as HTMLDivElement | null;
+const diamondCrownRowLabelEl = document.getElementById('diamond-crown-row-label') as HTMLSpanElement | null;
+const swWearDiamondCrownEl = document.getElementById('sw-wear-diamond-crown') as HTMLButtonElement | null;
 const santaHatRowEl = document.getElementById('santa-hat-row') as HTMLDivElement | null;
 const santaHatRowLabelEl = document.getElementById('santa-hat-row-label') as HTMLSpanElement | null;
 const swWearSantaHatEl = document.getElementById('sw-wear-santa-hat') as HTMLButtonElement | null;
@@ -496,13 +525,20 @@ function syncSantaHatUI(): void {
     setToggleSwitch('sw-wear-santa-hat', Boolean(unlocked && knittingState.wearSantaHat));
   }
   if (isNaiwa) {
-    document.getElementById('style-card')?.classList.toggle('hidden', !fishingState.crownUnlocked && !unlocked);
+    document
+      .getElementById('style-card')
+      ?.classList.toggle(
+        'hidden',
+        !fishingState.crownUnlocked && !fishingState.diamondCrownUnlocked && !unlocked,
+      );
   }
 }
 const goldRodFishingRowEl = document.getElementById('gold-rod-fishing-row') as HTMLDivElement | null;
 const goldRodFishingLabelEl = document.getElementById('gold-rod-fishing-label') as HTMLSpanElement | null;
 const swUseGoldRodFishingEl = document.getElementById('sw-use-gold-rod-fishing') as HTMLButtonElement | null;
-const dafeiyuFishingNoteEl = document.getElementById('dafeiyu-fishing-note') as HTMLDivElement | null;
+const diamondRodFishingRowEl = document.getElementById('diamond-rod-fishing-row') as HTMLDivElement | null;
+const diamondRodFishingLabelEl = document.getElementById('diamond-rod-fishing-label') as HTMLSpanElement | null;
+const swUseDiamondRodFishingEl = document.getElementById('sw-use-diamond-rod-fishing') as HTMLButtonElement | null;
 const fishingCardEl = document.getElementById('fishing-card') as HTMLElement | null;
 const fishingCardTitleEl = document.getElementById('fishing-card-title') as HTMLSpanElement | null;
 const fishingCastsBadgeEl = document.getElementById('fishing-casts-badge') as HTMLSpanElement | null;
@@ -527,6 +563,9 @@ const dexPillSalmonEl = document.getElementById('dex-pill-salmon') as HTMLSpanEl
 const dexPillLobsterEl = document.getElementById('dex-pill-lobster') as HTMLSpanElement | null;
 const fishDexStripEl = document.getElementById('menu-fish-dex-strip') as HTMLDivElement | null;
 const dexPillCrownEl = document.getElementById('dex-pill-crown') as HTMLSpanElement | null;
+const dexPillDiamondCrownEl = document.getElementById('dex-pill-diamond-crown') as HTMLSpanElement | null;
+const swAquariumEnabledEl = document.getElementById('sw-aquarium-enabled') as HTMLButtonElement | null;
+let aquariumEnabled = true;
 const treatCardTitleEl = document.getElementById('treat-card-title') as HTMLSpanElement | null;
 const treatLabelLobsterEl = document.getElementById('treat-label-lobster') as HTMLSpanElement | null;
 const treatMetaChickenEl = document.getElementById('treat-meta-chicken') as HTMLSpanElement | null;
@@ -542,6 +581,14 @@ const tileFishingSubEl = document.getElementById('tile-fishing-sub') as HTMLSpan
 const tileModeTreatEl = document.getElementById('tile-mode-treat') as HTMLDivElement | null;
 const btnTileTreatEl = document.getElementById('btn-tile-treat') as HTMLButtonElement | null;
 const tileTreatSubEl = document.getElementById('tile-treat-sub') as HTMLSpanElement | null;
+const tileModePianoEl = document.getElementById('tile-mode-piano') as HTMLDivElement | null;
+const btnTilePianoEl = document.getElementById('btn-tile-piano') as HTMLButtonElement | null;
+const tilePianoTitleEl = document.getElementById('tile-piano-title') as HTMLSpanElement | null;
+const tilePianoSubEl = document.getElementById('tile-piano-sub') as HTMLSpanElement | null;
+const btnPianoDockPinEl = document.getElementById('btn-piano-dock-pin') as HTMLButtonElement | null;
+const tileModeCompanionEl = document.getElementById('tile-mode-companion') as HTMLDivElement | null;
+const btnTileCompanionEl = document.getElementById('btn-tile-companion') as HTMLButtonElement | null;
+const tileCompanionSubEl = document.getElementById('tile-companion-sub') as HTMLSpanElement | null;
 const CAFE_ACTIVE_STORAGE_KEY = 'kurocat_cafe_active_v1';
 let cafeActive = (() => {
   try {
@@ -551,15 +598,22 @@ let cafeActive = (() => {
   }
 })();
 let cafeTodayCups = 0;
+const PIANO_ACTIVE_STORAGE_KEY = 'kurocat_piano_active_v1';
+let pianoActive = (() => {
+  try {
+    return localStorage.getItem(PIANO_ACTIVE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+})();
+let pianoPieceTitle = '';
 const treatSummaryPillEl = document.getElementById('treat-summary-pill') as HTMLSpanElement | null;
 const styleSummaryPillEl = document.getElementById('style-summary-pill') as HTMLSpanElement | null;
-const audioCardTitleEl = document.getElementById('audio-card-title') as HTMLSpanElement | null;
-const audioSummaryPillEl = document.getElementById('audio-summary-pill') as HTMLSpanElement | null;
-const companionCardTitleEl = document.getElementById('companion-card-title') as HTMLSpanElement | null;
-const companionSummaryPillEl = document.getElementById('companion-summary-pill') as HTMLSpanElement | null;
-const sysDisplayTitleEl = document.getElementById('sys-display-title') as HTMLSpanElement | null;
-const sysStartupTitleEl = document.getElementById('sys-startup-title') as HTMLSpanElement | null;
-const startupSummaryPillEl = document.getElementById('startup-summary-pill') as HTMLSpanElement | null;
+const sysSumInputEl = document.getElementById('sys-sum-input') as HTMLSpanElement | null;
+const sysSumAudioEl = document.getElementById('sys-sum-audio') as HTMLSpanElement | null;
+const sysSumPrivacyEl = document.getElementById('sys-sum-privacy') as HTMLSpanElement | null;
+const sysSumStreamEl = document.getElementById('sys-sum-stream') as HTMLSpanElement | null;
+const sysSumMcpEl = document.getElementById('sys-sum-mcp') as HTMLSpanElement | null;
 
 const STANDALONE_HOTKEY_CODES = new Set([
   'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12', 'Pause', 'ScrollLock',
@@ -706,11 +760,12 @@ function renderFooterUpdateState(customLabel?: string, ready = false): void {
         cachedUpdateInfo.releaseNotes && cachedUpdateInfo.releaseNotes.length > 0
           ? cachedUpdateInfo.releaseNotes.join('\n')
           : cachedUpdateInfo.notesSummary || '';
+      const verSpan = `v${currentAppVersion} → v${cachedUpdateInfo.latestVersion}`;
       btnCheckUpdateEl.title = notesPreview
-        ? `v${cachedUpdateInfo.latestVersion}\n${notesPreview}`
-        : t('menu.update_ready', { ver: cachedUpdateInfo.latestVersion });
+        ? `${verSpan}\n${notesPreview}`
+        : `${verSpan} · ${t('menu.update_ready', { ver: cachedUpdateInfo.latestVersion })}`;
     } else {
-      btnCheckUpdateEl.title = '';
+      btnCheckUpdateEl.title = `v${currentAppVersion}`;
     }
   }
   if (btnUpdateChangelogEl) {
@@ -728,7 +783,7 @@ function renderFooterUpdateState(customLabel?: string, ready = false): void {
   if (customLabel) {
     hint.textContent = customLabel;
   } else if (hasUpd && cachedUpdateInfo) {
-    hint.textContent = `⬆ ${t('menu.update_ready', { ver: cachedUpdateInfo.latestVersion })}`;
+    hint.textContent = `⬆ v${currentAppVersion}→${cachedUpdateInfo.latestVersion}`;
   } else {
     hint.textContent = t('menu.check_update', { ver: currentAppVersion });
   }
@@ -794,6 +849,9 @@ function updateVolumeSliderVisual(volumeVal: number | undefined, mutedFlag: bool
   if (btnHeaderMuteEl) {
     btnHeaderMuteEl.classList.toggle('is-muted', effectivelyMuted);
     btnHeaderMuteEl.setAttribute('aria-pressed', effectivelyMuted ? 'true' : 'false');
+  }
+  if (sysSumAudioEl) {
+    sysSumAudioEl.textContent = effectivelyMuted ? t('menu.muted_short') : `${pctNum}%`;
   }
 }
 
@@ -940,20 +998,60 @@ function applyFishingSnapshot(raw: Partial<FishingSnapshot> | null | undefined):
         Math.max(0, Math.floor(Number(raw.treatBag?.lobster ?? base.treatBag.lobster) || 0)) +
         legacyIngLobster,
     },
-    crownUnlocked: Boolean(raw.crownUnlocked),
-    wearCrown: Boolean(raw.crownUnlocked && raw.wearCrown),
-    goldRodUnlocked: Boolean(raw.goldRodUnlocked || raw.crownUnlocked),
-    useGoldRod: Boolean(raw.goldRodUnlocked || raw.crownUnlocked)
-      ? typeof raw.useGoldRod === 'boolean'
-        ? raw.useGoldRod
+    crownUnlocked: Boolean(raw.crownUnlocked || Number(raw.dexCounts?.crown ?? 0) > 0),
+    wearCrown: Boolean(
+      (raw.crownUnlocked || Number(raw.dexCounts?.crown ?? 0) > 0) &&
+        raw.wearCrown &&
+        !(
+          (raw.diamondCrownUnlocked || Number(raw.dexCounts?.diamond_crown ?? 0) > 0) &&
+          raw.wearDiamondCrown
+        ),
+    ),
+    goldRodUnlocked: Boolean(
+      raw.goldRodUnlocked || raw.crownUnlocked || Number(raw.dexCounts?.crown ?? 0) > 0,
+    ),
+    useGoldRod:
+      Boolean(raw.goldRodUnlocked || raw.crownUnlocked || Number(raw.dexCounts?.crown ?? 0) > 0) &&
+      !(
+        Boolean(
+          raw.diamondRodUnlocked ||
+            raw.diamondCrownUnlocked ||
+            Number(raw.dexCounts?.diamond_crown ?? 0) > 0,
+        ) &&
+        (typeof raw.useDiamondRod === 'boolean' ? raw.useDiamondRod : true)
+      )
+        ? typeof raw.useGoldRod === 'boolean'
+          ? raw.useGoldRod
+          : true
+        : false,
+    diamondCrownUnlocked: Boolean(
+      raw.diamondCrownUnlocked || Number(raw.dexCounts?.diamond_crown ?? 0) > 0,
+    ),
+    wearDiamondCrown: Boolean(
+      (raw.diamondCrownUnlocked || Number(raw.dexCounts?.diamond_crown ?? 0) > 0) &&
+        raw.wearDiamondCrown,
+    ),
+    diamondRodUnlocked: Boolean(
+      raw.diamondRodUnlocked ||
+        raw.diamondCrownUnlocked ||
+        Number(raw.dexCounts?.diamond_crown ?? 0) > 0,
+    ),
+    useDiamondRod: Boolean(
+      raw.diamondRodUnlocked ||
+        raw.diamondCrownUnlocked ||
+        Number(raw.dexCounts?.diamond_crown ?? 0) > 0,
+    )
+      ? typeof raw.useDiamondRod === 'boolean'
+        ? raw.useDiamondRod
         : true
       : false,
-    dexCounts: {
-      drumstick: Math.max(0, Math.floor(Number(raw.dexCounts?.drumstick ?? 0) || 0)),
-      salmon: Math.max(0, Math.floor(Number(raw.dexCounts?.salmon ?? 0) || 0)),
-      lobster: Math.max(0, Math.floor(Number(raw.dexCounts?.lobster ?? 0) || 0)),
-      crown: Math.max(0, Math.floor(Number(raw.dexCounts?.crown ?? 0) || 0)),
-    },
+    dexCounts: ALL_FISHING_CATCH_IDS.reduce(
+      (acc, id) => {
+        acc[id] = Math.max(0, Math.floor(Number(raw.dexCounts?.[id] ?? 0) || 0));
+        return acc;
+      },
+      {} as Record<FishingCatchId, number>,
+    ),
   };
 }
 
@@ -1005,11 +1103,27 @@ function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
     case 'toggle-crown':
       if (fishingState.crownUnlocked) {
         fishingState.wearCrown = typeof cmd.wear === 'boolean' ? cmd.wear : !fishingState.wearCrown;
+        if (fishingState.wearCrown) fishingState.wearDiamondCrown = false;
+      }
+      break;
+    case 'toggle-diamond-crown':
+      if (fishingState.diamondCrownUnlocked) {
+        fishingState.wearDiamondCrown =
+          typeof cmd.wear === 'boolean' ? cmd.wear : !fishingState.wearDiamondCrown;
+        if (fishingState.wearDiamondCrown) fishingState.wearCrown = false;
       }
       break;
     case 'toggle-gold-rod':
       if (fishingState.goldRodUnlocked) {
         fishingState.useGoldRod = typeof cmd.use === 'boolean' ? cmd.use : !fishingState.useGoldRod;
+        if (fishingState.useGoldRod) fishingState.useDiamondRod = false;
+      }
+      break;
+    case 'toggle-diamond-rod':
+      if (fishingState.diamondRodUnlocked) {
+        fishingState.useDiamondRod =
+          typeof cmd.use === 'boolean' ? cmd.use : !fishingState.useDiamondRod;
+        if (fishingState.useDiamondRod) fishingState.useGoldRod = false;
       }
       break;
     case 'summon-test':
@@ -1017,6 +1131,7 @@ function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
     case 'cafe-start':
       cafeActive = true;
       fishingState.active = false;
+      pianoActive = false;
       break;
     case 'cafe-stop':
       cafeActive = false;
@@ -1025,6 +1140,22 @@ function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
       cafeActive = !cafeActive;
       if (cafeActive) {
         fishingState.active = false;
+        pianoActive = false;
+      }
+      break;
+    case 'piano-start':
+      pianoActive = true;
+      fishingState.active = false;
+      cafeActive = false;
+      break;
+    case 'piano-stop':
+      pianoActive = false;
+      break;
+    case 'piano-toggle':
+      pianoActive = !pianoActive;
+      if (pianoActive) {
+        fishingState.active = false;
+        cafeActive = false;
       }
       break;
   }
@@ -1047,16 +1178,19 @@ function syncCustomBilingualLabels(): void {
   const crownLabel = t('menu.crown_label');
   if (crownRowLabelEl) crownRowLabelEl.textContent = crownLabel;
   if (swWearCrownEl) swWearCrownEl.setAttribute('aria-label', crownLabel);
+  const diamondCrownLabel = t('menu.diamond_crown_label');
+  if (diamondCrownRowLabelEl) diamondCrownRowLabelEl.textContent = diamondCrownLabel;
+  if (swWearDiamondCrownEl) swWearDiamondCrownEl.setAttribute('aria-label', diamondCrownLabel);
   const goldRodLabel = t('menu.gold_rod_label');
   const goldRodTip = t('menu.gold_rod_tip');
   if (goldRodFishingLabelEl) goldRodFishingLabelEl.textContent = goldRodLabel;
   if (goldRodFishingRowEl) goldRodFishingRowEl.title = goldRodTip;
   if (swUseGoldRodFishingEl) swUseGoldRodFishingEl.setAttribute('aria-label', goldRodLabel);
-  if (dafeiyuFishingNoteEl) {
-    dafeiyuFishingNoteEl.textContent = fishingState.crownUnlocked
-      ? t('menu.dafeiyu_fishing_note_crown')
-      : t('menu.dafeiyu_fishing_note');
-  }
+  const diamondRodLabel = t('menu.diamond_rod_label');
+  const diamondRodTip = t('menu.diamond_rod_tip');
+  if (diamondRodFishingLabelEl) diamondRodFishingLabelEl.textContent = diamondRodLabel;
+  if (diamondRodFishingRowEl) diamondRodFishingRowEl.title = diamondRodTip;
+  if (swUseDiamondRodFishingEl) swUseDiamondRodFishingEl.setAttribute('aria-label', diamondRodLabel);
   if (fishingCardTitleEl) fishingCardTitleEl.textContent = t('menu.section_fishing_settings');
   if (fishRuleLabelEl) fishRuleLabelEl.textContent = t('menu.fishing_rule_mode');
   if (btnFishRuleCasualEl) btnFishRuleCasualEl.textContent = t('menu.fishing_rule_casual');
@@ -1075,39 +1209,35 @@ function syncCustomBilingualLabels(): void {
     const lobsterBtn = treatLabelLobsterEl.closest<HTMLButtonElement>('[data-treatflavor="lobster"]');
     if (lobsterBtn) lobsterBtn.title = lobsterLabel;
   }
-  if (audioCardTitleEl) audioCardTitleEl.textContent = t('menu.section_audio');
-  if (companionCardTitleEl) companionCardTitleEl.textContent = t('menu.section_companion_privacy');
-  if (sysDisplayTitleEl) sysDisplayTitleEl.textContent = t('menu.section_display');
-  if (sysStartupTitleEl) sysStartupTitleEl.textContent = t('menu.section_startup');
 }
 
 function syncFishingUI(): void {
-  const isDafeiyu = settings.catBreed === 'dafeiyu';
   const activeFlavor: FishingTreatFlavor = normalizeTreatFlavor(settings.treatFlavor);
 
   if (tabFishingLiveDotEl) {
-    tabFishingLiveDotEl.classList.toggle('hidden', !fishingState.active && !cafeActive);
+    tabFishingLiveDotEl.classList.toggle('hidden', !fishingState.active && !cafeActive && !pianoActive);
   }
 
   if (fishingCardEl) {
     fishingCardEl.classList.remove('hidden');
   }
-  if (dafeiyuFishingNoteEl) {
-    dafeiyuFishingNoteEl.textContent = fishingState.crownUnlocked
-      ? t('menu.dafeiyu_fishing_note_crown')
-      : t('menu.dafeiyu_fishing_note');
-    dafeiyuFishingNoteEl.classList.toggle('hidden', !isDafeiyu);
-  }
 
-  // Secret Easter-egg Golden Crown: completely hidden until actually caught & unlocked (supported on Cats, DaFeiYu & Naiwa!)
+  // Secret Easter-egg Golden Crown & Diamond Crown: completely hidden until actually caught & unlocked!
   const showCrownRow = Boolean(fishingState.crownUnlocked);
+  const showDiamondCrownRow = Boolean(fishingState.diamondCrownUnlocked);
   if (crownRowEl) {
     crownRowEl.classList.toggle('hidden', !showCrownRow);
+  }
+  if (diamondCrownRowEl) {
+    diamondCrownRowEl.classList.toggle('hidden', !showDiamondCrownRow);
   }
   if (settings.catBreed === 'naiwa') {
     document
       .getElementById('style-card')
-      ?.classList.toggle('hidden', !showCrownRow && !knittingState.santaHatUnlocked);
+      ?.classList.toggle(
+        'hidden',
+        !showCrownRow && !showDiamondCrownRow && !knittingState.santaHatUnlocked,
+      );
   }
   syncSantaHatUI();
   if (crownLockBadgeEl) {
@@ -1117,13 +1247,32 @@ function syncFishingUI(): void {
     swWearCrownEl.classList.toggle('hidden', !showCrownRow);
     setToggleSwitch('sw-wear-crown', Boolean(fishingState.crownUnlocked && fishingState.wearCrown));
   }
+  if (swWearDiamondCrownEl) {
+    setToggleSwitch(
+      'sw-wear-diamond-crown',
+      Boolean(fishingState.diamondCrownUnlocked && fishingState.wearDiamondCrown),
+    );
+  }
   const hasGoldRod = Boolean(fishingState.goldRodUnlocked || fishingState.crownUnlocked);
-  const usingGoldRod = Boolean(hasGoldRod && fishingState.useGoldRod);
+  const hasDiamondRod = Boolean(
+    fishingState.diamondRodUnlocked || fishingState.diamondCrownUnlocked,
+  );
+  const usingDiamondRod = Boolean(hasDiamondRod && fishingState.useDiamondRod);
+  const usingGoldRod = Boolean(hasGoldRod && fishingState.useGoldRod && !usingDiamondRod);
   if (goldRodFishingRowEl) {
     goldRodFishingRowEl.classList.toggle('hidden', !hasGoldRod);
   }
   if (swUseGoldRodFishingEl) {
     setToggleSwitch('sw-use-gold-rod-fishing', usingGoldRod);
+  }
+  if (diamondRodFishingRowEl) {
+    diamondRodFishingRowEl.classList.toggle('hidden', !hasDiamondRod);
+  }
+  if (swUseDiamondRodFishingEl) {
+    setToggleSwitch('sw-use-diamond-rod-fishing', usingDiamondRod);
+  }
+  if (swAquariumEnabledEl) {
+    setToggleSwitch('sw-aquarium-enabled', aquariumEnabled);
   }
 
   // Fishing rule mode ('casual' unlimited + 10-15s bite vs 'focus' anti-slack 500 inputs = 1 cast)
@@ -1228,7 +1377,10 @@ function syncFishingUI(): void {
     dexPillLobsterEl.classList.toggle('has-count', lobsterN > 0);
   }
   if (fishDexStripEl) {
-    fishDexStripEl.classList.toggle('has-crown', fishingState.crownUnlocked);
+    fishDexStripEl.classList.toggle(
+      'has-crown',
+      Boolean(fishingState.crownUnlocked || fishingState.diamondCrownUnlocked),
+    );
   }
   if (dexPillCrownEl) {
     const hasGoldRod = Boolean(fishingState.goldRodUnlocked || fishingState.crownUnlocked);
@@ -1238,6 +1390,13 @@ function syncFishingUI(): void {
     dexPillCrownEl.title = hasGoldRod ? t('menu.fishing_dex_crown_rod_tip') : '';
     dexPillCrownEl.classList.toggle('hidden', !fishingState.crownUnlocked);
     dexPillCrownEl.classList.toggle('is-unlocked', fishingState.crownUnlocked);
+  }
+  if (dexPillDiamondCrownEl) {
+    const hasDiamond = Boolean(fishingState.diamondCrownUnlocked);
+    dexPillDiamondCrownEl.textContent = t('menu.fishing_dex_diamond_crown');
+    dexPillDiamondCrownEl.title = hasDiamond ? t('menu.diamond_rod_tip') : '';
+    dexPillDiamondCrownEl.classList.toggle('hidden', !hasDiamond);
+    dexPillDiamondCrownEl.classList.toggle('is-unlocked', hasDiamond);
   }
 
   // 3-Flavor ready-to-feed cat treat stock (caught fish auto-converts directly)
@@ -1290,8 +1449,63 @@ function syncFishingUI(): void {
     treatSummaryPillEl.classList.toggle('hidden', !interactCollapsed.treat);
   }
 
-  // Keep installed KCS-CAT-CAFE skill tile synced with active 3D Cat Café state
-  notifyInlineSkillsCafeState();
+  // Scheme D Hero Tile 3: Built-in Default Concert Grand Piano (permanent, non-removable)
+  const pianoUnsupported = isOpenCharacterSkinId(settings.catBreed);
+  const isZhLoc = getActiveLocale().toLowerCase().startsWith('zh');
+  if (tileModePianoEl) {
+    tileModePianoEl.classList.toggle('is-active', pianoActive && !pianoUnsupported);
+    tileModePianoEl.classList.toggle('is-disabled', pianoUnsupported);
+  }
+  if (btnTilePianoEl) {
+    btnTilePianoEl.disabled = pianoUnsupported;
+    btnTilePianoEl.setAttribute('aria-pressed', pianoActive && !pianoUnsupported ? 'true' : 'false');
+  }
+  if (tilePianoTitleEl) {
+    tilePianoTitleEl.textContent =
+      pianoActive && !pianoUnsupported
+        ? isZhLoc ? '退出钢琴厅' : 'Exit Piano'
+        : isZhLoc ? '猫猫钢琴厅' : 'Cat Piano';
+  }
+  if (tilePianoSubEl) {
+    const is2DPianoNow =
+      settings.catBreed === 'dafeiyu' ||
+      (settings.renderMode === '2d' && settings.catBreed !== 'naiwa');
+    if (pianoUnsupported) {
+      tilePianoSubEl.textContent = isZhLoc ? '暂不支持开放角色' : 'Open skins unsupported';
+    } else if (pianoActive) {
+      tilePianoSubEl.textContent = pianoPieceTitle
+        ? isZhLoc ? `演奏中 · ${pianoPieceTitle}` : `Playing · ${pianoPieceTitle}`
+        : isZhLoc ? '演奏中 · 点此退出' : 'Playing · Exit';
+    } else {
+      tilePianoSubEl.textContent = is2DPianoNow
+        ? isZhLoc ? '2D 沙龙钢琴' : '2D Salon Piano'
+        : isZhLoc ? '3D 三角钢琴' : '3D Grand Piano';
+    }
+  }
+  if (btnPianoDockPinEl) {
+    const pinned = isSkillPinnedToDock(CAT_PIANO_SKILL_ID);
+    btnPianoDockPinEl.classList.toggle('is-on', pinned);
+    btnPianoDockPinEl.setAttribute('aria-checked', pinned ? 'true' : 'false');
+  }
+}
+
+function syncStreamTabUI(): void {
+  if (!streamTabUserSelected) {
+    if (settings.liveCaptureEnabled && !settings.obsEnabled) {
+      activeStreamTab = 'live';
+    } else if (settings.obsEnabled) {
+      activeStreamTab = 'obs';
+    }
+  }
+  document.querySelectorAll<HTMLButtonElement>('[data-streamtab]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.streamtab === activeStreamTab);
+  });
+  if (streamPaneObsEl) {
+    streamPaneObsEl.classList.toggle('hidden', activeStreamTab !== 'obs');
+  }
+  if (streamPaneLiveEl) {
+    streamPaneLiveEl.classList.toggle('hidden', activeStreamTab !== 'live');
+  }
 }
 
 function syncInteractCollapseUI(): void {
@@ -1310,16 +1524,11 @@ function syncInteractCollapseUI(): void {
       if (settings.collarColor && settings.collarColor !== 'none') extras.push('🔔');
       if (settings.headphoneMode === 'on') extras.push('🎧');
     }
-    if (fishingState.crownUnlocked && fishingState.wearCrown) extras.push('👑');
+    if (fishingState.diamondCrownUnlocked && fishingState.wearDiamondCrown) extras.push('💎');
+    else if (fishingState.crownUnlocked && fishingState.wearCrown) extras.push('👑');
     if (knittingState.santaHatUnlocked && knittingState.wearSantaHat) extras.push('🎅');
     styleSummaryPillEl.textContent = extras.join(' ');
     styleSummaryPillEl.classList.toggle('hidden', !interactCollapsed.style || extras.length === 0);
-  }
-
-  const orientKey = settings.keyboardOrientation === 'viewer' ? 'menu.kb_viewer' : 'menu.kb_cat';
-  if (kbSummaryPillEl) {
-    kbSummaryPillEl.textContent = `${t(kbLabelKey)} · ${t(orientKey)}`;
-    kbSummaryPillEl.classList.toggle('hidden', !interactCollapsed.keyboard);
   }
 
   const tailMode: TailKeyMode =
@@ -1329,47 +1538,61 @@ function syncInteractCollapseUI(): void {
       ? settings.tailKeyMode
       : 'smart';
   const tailIds = Array.isArray(settings.tailKeyIds) ? settings.tailKeyIds : [...DEFAULT_TAIL_KEY_IDS];
-  if (peripheralsSummaryPillEl) {
-    peripheralsSummaryPillEl.textContent =
+  if (sysSumInputEl) {
+    const tailShort =
       tailMode === 'custom'
-        ? `${t('menu.tail_badge_custom')} · ${t('menu.tail_keys_count', { count: tailIds.length })}`
-        : t(`menu.tail_badge_${tailMode}`);
-    peripheralsSummaryPillEl.classList.toggle('hidden', !interactCollapsed.peripherals);
+        ? t('menu.tail_keys_count', { count: tailIds.length })
+        : t(`menu.tail_${tailMode}`);
+    sysSumInputEl.textContent = `${t(kbLabelKey)} · ${tailShort}`;
   }
 
-  if (emotionsSummaryPillEl) {
-    emotionsSummaryPillEl.classList.toggle('hidden', !interactCollapsed.emotions);
-  }
-
-  if (audioSummaryPillEl) {
+  if (sysSumAudioEl) {
     const volPct = Math.round(normalizeVolume(settings.soundVolume) * 100);
-    audioSummaryPillEl.textContent = settings.soundMuted
-      ? `🔇 ${t('menu.muted_short')}`
-      : `🔊 ${volPct}%`;
-    audioSummaryPillEl.classList.toggle('hidden', !interactCollapsed.audio);
+    sysSumAudioEl.textContent = settings.soundMuted ? t('menu.muted_short') : `${volPct}%`;
   }
 
-  if (companionSummaryPillEl) {
-    companionSummaryPillEl.textContent =
-      settings.privacyPasswordGuard !== false
-        ? t('menu.summary_privacy_on')
-        : t('menu.summary_privacy_off');
-    companionSummaryPillEl.classList.toggle('hidden', !interactCollapsed.companion);
-  }
-
-  if (startupSummaryPillEl) {
-    let label: string;
+  if (sysSumPrivacyEl) {
     if (petRuntimeStatus.pausedGuard) {
-      label = t('menu.summary_startup_paused');
-    } else if (settings.autostart && settings.autostartAdmin) {
-      label = t('menu.summary_startup_admin');
-    } else if (settings.autostart) {
-      label = t('menu.summary_startup_auto');
+      sysSumPrivacyEl.textContent = t('menu.summary_startup_paused');
+      sysSumPrivacyEl.className = 'sys-acc-summary is-warn';
     } else {
-      label = t('menu.summary_startup_manual');
+      const privacyLabel = t(
+        settings.privacyPasswordGuard !== false ? 'menu.summary_privacy_on' : 'menu.summary_privacy_off',
+      );
+      const fpsLabel = t(
+        settings.fpsCap === 30 ? 'menu.fps_eco' : settings.fpsCap === 60 ? 'menu.fps_60' : 'menu.fps_auto',
+      );
+      sysSumPrivacyEl.textContent = `${privacyLabel} · ${fpsLabel}`;
+      sysSumPrivacyEl.className = 'sys-acc-summary';
     }
-    startupSummaryPillEl.textContent = label;
-    startupSummaryPillEl.classList.toggle('hidden', !interactCollapsed.startup);
+  }
+
+  if (sysSumStreamEl) {
+    const obsOn = Boolean(settings.obsEnabled);
+    const liveOn = Boolean(settings.liveCaptureEnabled);
+    if (obsOn && liveOn) {
+      sysSumStreamEl.textContent = t('menu.sys_stream_both');
+      sysSumStreamEl.className = 'sys-acc-summary is-live';
+    } else if (obsOn) {
+      sysSumStreamEl.textContent = `OBS :${settings.obsPort || 27421}`;
+      sysSumStreamEl.className = 'sys-acc-summary is-live';
+    } else if (liveOn) {
+      sysSumStreamEl.textContent = t('menu.sys_stream_live_tab');
+      sysSumStreamEl.className = 'sys-acc-summary is-live';
+    } else {
+      sysSumStreamEl.textContent = t('menu.sys_status_off');
+      sysSumStreamEl.className = 'sys-acc-summary';
+    }
+  }
+
+  if (sysSumMcpEl) {
+    if (settings.mcpEnabled) {
+      sysSumMcpEl.textContent = t('menu.sys_status_on');
+      sysSumMcpEl.className = 'sys-acc-summary is-live';
+    } else {
+      sysSumMcpEl.textContent = t('menu.sys_status_off');
+      sysSumMcpEl.className = 'sys-acc-summary';
+    }
   }
 
   (Object.keys(interactCollapsed) as InteractSectionId[]).forEach((sectionId) => {
@@ -1395,6 +1618,13 @@ function syncInteractCollapseUI(): void {
       !isNonCatBreedId(settings.catBreed) && !interactCollapsed.treat,
     );
   }
+  if (tileModePianoEl) {
+    tileModePianoEl.classList.toggle('is-drawer-open', !interactCollapsed.piano);
+  }
+  if (tileModeCompanionEl) {
+    tileModeCompanionEl.classList.toggle('is-drawer-open', !interactCollapsed.companionMode);
+  }
+  syncStreamTabUI();
 }
 
 function normalizeTreatFlavor(raw: string | undefined): FishingTreatFlavor {
@@ -1471,6 +1701,7 @@ function syncDisplaySelectorUI(): void {
 
 function syncUI(): void {
   setActiveLocale(settings.language, resolvedBackendLocale);
+  document.documentElement.dir = localeDirection(getActiveLocale());
   applyDomTranslations();
   syncCustomBilingualLabels();
 
@@ -1483,7 +1714,10 @@ function syncUI(): void {
   }
   document.querySelectorAll<HTMLButtonElement>('[data-emotion]').forEach((btn) => {
     const key = btn.dataset.hotkey;
-    if (key) {
+    const emo = btn.dataset.emotion;
+    if (key && emo) {
+      btn.title = `${t(`menu.emotion_${emo}`)} (${macModPrefix}${key})`;
+    } else if (key) {
       btn.title = `${macModPrefix}${key}`;
     }
   });
@@ -1502,7 +1736,7 @@ function syncUI(): void {
   setToggleSwitch('sw-autostart-admin', Boolean(settings.autostart && settings.autostartAdmin));
   renderPauseHotkeyUI();
   if (autostartAdminWrapEl) {
-    autostartAdminWrapEl.classList.toggle('hidden', !adminStatus.supported);
+    autostartAdminWrapEl.classList.toggle('hidden', !(adminStatus.supported && settings.autostart));
   }
   syncPetRuntimeUI();
   syncDisplaySelectorUI();
@@ -1549,20 +1783,11 @@ function syncUI(): void {
   if (footerAdminLabelEl) {
     footerAdminLabelEl.textContent = t(adminStatus.elevated ? 'menu.admin_pill_ready' : 'menu.admin_pill');
   }
+  const showDiagBtn = Boolean(adminStatus.macInputDiag) || showWaylandDiag;
   if (sysAdminBannerEl) {
-    sysAdminBannerEl.classList.toggle('hidden', !showHeaderShield);
-  }
-  if (btnRestartAdminEl) {
-    btnRestartAdminEl.classList.toggle('hidden', !adminStatus.supported);
-    btnRestartAdminEl.classList.toggle('is-elevated', adminStatus.elevated);
-    btnRestartAdminEl.disabled = adminStatus.elevated;
-    btnRestartAdminEl.title = adminText;
-  }
-  if (adminRestartLabelEl) {
-    adminRestartLabelEl.textContent = adminText;
+    sysAdminBannerEl.classList.toggle('hidden', !showDiagBtn);
   }
   if (btnMacInputDiagEl) {
-    const showDiagBtn = Boolean(adminStatus.macInputDiag) || showWaylandDiag;
     btnMacInputDiagEl.classList.toggle('hidden', !showDiagBtn);
     btnMacInputDiagEl.dataset.action = adminStatus.macInputDiag ? 'mac-input-diag' : 'wayland-input-hint';
     btnMacInputDiagEl.title = adminStatus.macInputDiag ? macDiagText : waylandDiagText;
@@ -1721,7 +1946,13 @@ function syncUI(): void {
   // Naiwa wears 3D hats/glasses in Plaza Accessories + unlocked Golden Crown / Knitted Santa Hat in style-card
   document
     .getElementById('style-card')
-    ?.classList.toggle('hidden', isNaiwa && !fishingState.crownUnlocked && !knittingState.santaHatUnlocked);
+    ?.classList.toggle(
+      'hidden',
+      isNaiwa &&
+        !fishingState.crownUnlocked &&
+        !fishingState.diamondCrownUnlocked &&
+        !knittingState.santaHatUnlocked,
+    );
   const collarRowEl = document.getElementById('collar-row');
   if (collarRowEl) {
     collarRowEl.classList.toggle('hidden', hideCatDecor);
@@ -1760,6 +1991,36 @@ function syncUI(): void {
   document.querySelectorAll<HTMLButtonElement>('[data-headphonemode]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.headphonemode === headphoneMode);
   });
+
+  const companionEnabled = settings.companionMode !== 'quiet';
+  setToggleSwitch('sw-companion-enabled', companionEnabled);
+  if (companionCardBodyEl) {
+    companionCardBodyEl.classList.toggle('hidden', !companionEnabled);
+  }
+  if (tileModeCompanionEl) {
+    // Keep the companion tile in the same neutral default color as other built-in skills whether on or off
+    tileModeCompanionEl.classList.remove('is-active');
+  }
+  if (btnTileCompanionEl) {
+    btnTileCompanionEl.setAttribute('aria-pressed', companionEnabled ? 'true' : 'false');
+  }
+  if (tileCompanionSubEl) {
+    const isZhLoc = getActiveLocale().toLowerCase().startsWith('zh');
+    const lampOn = settings.companionNightLamp !== false && companionEnabled;
+    if (!companionEnabled) {
+      tileCompanionSubEl.textContent = isZhLoc ? '已关闭' : 'Off';
+    } else if (lampOn) {
+      tileCompanionSubEl.textContent = isZhLoc ? '已开启 · 夜灯' : 'On · Night Lamp';
+    } else {
+      tileCompanionSubEl.textContent = isZhLoc ? '已开启' : 'On';
+    }
+  }
+  const nightLampBtn = document.getElementById('btn-companion-night-lamp') as HTMLButtonElement | null;
+  if (nightLampBtn) {
+    const on = settings.companionNightLamp !== false && companionEnabled;
+    nightLampBtn.classList.toggle('active', on);
+    nightLampBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
   const headphoneRowEl = document.getElementById('headphone-row');
   if (headphoneRowEl) {
     headphoneRowEl.classList.toggle('hidden', isNonCat);
@@ -1860,26 +2121,10 @@ async function applyAutostartMode(nextAutostart: boolean, nextAdmin: boolean): P
   }
 }
 
-async function copyText(text: string): Promise<void> {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  document.execCommand('copy');
-  document.body.removeChild(ta);
-}
-
 async function copyMcpConfig(): Promise<void> {
   const hint = document.getElementById('mcp-copy-hint');
   try {
-    const jsonText = await invoke<string>('get_mcp_config');
-    await copyText(jsonText);
+    await copyTextToClipboard(invoke<string>('get_mcp_config'));
     if (hint) {
       hint.textContent = t('menu.copied_hint');
       hint.classList.add('copied');
@@ -1896,8 +2141,7 @@ async function copyMcpConfig(): Promise<void> {
 async function copyAgentHooksConfig(): Promise<void> {
   const hint = document.getElementById('hooks-copy-hint');
   try {
-    const jsonText = await invoke<string>('get_agent_hooks_config');
-    await copyText(jsonText);
+    await copyTextToClipboard(invoke<string>('get_agent_hooks_config'));
     if (hint) {
       hint.textContent = t('menu.copied_hint');
       hint.classList.add('copied');
@@ -1914,11 +2158,13 @@ async function copyAgentHooksConfig(): Promise<void> {
 async function copyObsUrl(): Promise<void> {
   const hint = document.getElementById('obs-copy-hint');
   try {
-    if (!settings.obsEnabled) {
-      await applySettingsPatch({ obsEnabled: true });
-    }
-    const url = await invoke<string>('get_obs_url');
-    await copyText(url);
+    const urlPromise = (async () => {
+      if (!settings.obsEnabled) {
+        await applySettingsPatch({ obsEnabled: true });
+      }
+      return invoke<string>('get_obs_url');
+    })();
+    await copyTextToClipboard(urlPromise);
     if (hint) {
       hint.textContent = t('menu.copied_hint');
       hint.classList.add('copied');
@@ -1980,6 +2226,8 @@ async function triggerManualUpdateCheck(): Promise<void> {
 
   updateBusy = true;
   renderFooterUpdateState(t('menu.checking_short'), false);
+  // Also refresh installed skills registry in parallel (silent unless updates appear in Interact tab)
+  void checkInlineSkillUpdates(true, true);
   try {
     const info = await invoke<UpdateInfo>('check_for_update');
     updateBusy = false;
@@ -2031,6 +2279,17 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
+    const streamTabBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-streamtab]');
+    if (streamTabBtn) {
+      const nextStreamTab = streamTabBtn.dataset.streamtab;
+      if (nextStreamTab === 'obs' || nextStreamTab === 'live') {
+        streamTabUserSelected = true;
+        activeStreamTab = nextStreamTab;
+        syncStreamTabUI();
+      }
+      return;
+    }
+
     const collapseBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-collapse-toggle]');
     if (collapseBtn) {
       if (e.detail > 0) collapseBtn.blur();
@@ -2041,14 +2300,30 @@ async function bootstrap(): Promise<void> {
         }
         const nextCollapsed = !interactCollapsed[section];
         interactCollapsed[section] = nextCollapsed;
-        // Keep Fishing & Treat inline drawers mutually exclusive so Interact tab stays clean
-        if (!nextCollapsed && section === 'fishing') {
-          interactCollapsed.treat = true;
-        } else if (!nextCollapsed && section === 'treat') {
-          interactCollapsed.fishing = true;
+        // Keep the 4 top Hero inline drawers mutually exclusive so Interact tab stays ultra clean
+        if (!nextCollapsed && (section === 'fishing' || section === 'treat' || section === 'piano' || section === 'companionMode')) {
+          if (section !== 'fishing') interactCollapsed.fishing = true;
+          if (section !== 'treat') interactCollapsed.treat = true;
+          if (section !== 'piano') interactCollapsed.piano = true;
+          if (section !== 'companionMode') interactCollapsed.companionMode = true;
+        }
+        // Keep the 5 System Tab accordion sections mutually exclusive so System tab never balloons
+        const isSysAcc = (SYSTEM_ACCORDION_SECTIONS as readonly string[]).includes(section);
+        if (!nextCollapsed && isSysAcc) {
+          for (const other of SYSTEM_ACCORDION_SECTIONS) {
+            if (other !== section) interactCollapsed[other] = true;
+          }
         }
         saveInteractCollapsed(interactCollapsed);
         syncInteractCollapseUI();
+        if (!nextCollapsed && isSysAcc) {
+          const openedCard = document.querySelector<HTMLElement>(`[data-collapse-card="${section}"]`);
+          if (openedCard) {
+            requestAnimationFrame(() => {
+              openedCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            });
+          }
+        }
       }
       return;
     }
@@ -2255,6 +2530,30 @@ async function bootstrap(): Promise<void> {
         case 'toggle-typing-sound':
           void applySettingsPatch({ typingSoundEnabled: !settings.typingSoundEnabled });
           break;
+        case 'toggle-companion-enabled': {
+          const curEnabled = settings.companionMode !== 'quiet';
+          void applySettingsPatch({
+            companionMode: curEnabled ? 'quiet' : 'clingy',
+          });
+          break;
+        }
+        case 'toggle-companion-night-lamp':
+          void applySettingsPatch({ companionNightLamp: !(settings.companionNightLamp !== false) });
+          break;
+        case 'toggle-companion-worry': {
+          const drawer = document.getElementById('companion-worry-drawer');
+          const toggleBtn = document.getElementById('btn-companion-worry-toggle');
+          const input = document.getElementById('companion-worry-input') as HTMLInputElement | null;
+          if (drawer) {
+            const nextOpen = drawer.classList.contains('hidden');
+            drawer.classList.toggle('hidden', !nextOpen);
+            toggleBtn?.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+            if (nextOpen && input) {
+              requestAnimationFrame(() => input.focus());
+            }
+          }
+          break;
+        }
         case 'toggle-mute': {
           const curVol = normalizeVolume(settings.soundVolume);
           const currentlyMuted = Boolean(settings.soundMuted) || curVol <= 0.001;
@@ -2370,8 +2669,29 @@ async function bootstrap(): Promise<void> {
           void sendFishingCommand({ action: fishingState.active ? 'stop' : 'start' });
           break;
         case 'toggle-cafe':
-          if (isNonCatBreedId(settings.catBreed) || isOpenCharacterSkinId(settings.catBreed)) break;
+          if (settings.catBreed === 'dafeiyu' || isOpenCharacterSkinId(settings.catBreed)) break;
           void sendFishingCommand({ action: cafeActive ? 'cafe-stop' : 'cafe-start' });
+          break;
+        case 'toggle-piano':
+          if (isOpenCharacterSkinId(settings.catBreed)) break;
+          void sendFishingCommand({ action: pianoActive ? 'piano-stop' : 'piano-start' });
+          break;
+        case 'toggle-piano-dock': {
+          const nextPinned = !isSkillPinnedToDock(CAT_PIANO_SKILL_ID);
+          setSkillPinnedToDock(CAT_PIANO_SKILL_ID, nextPinned);
+          if (inTauriMode) {
+            void emit(SKILL_DOCK_EVENT_PIN, {
+              skillId: CAT_PIANO_SKILL_ID,
+              pinned: nextPinned,
+            }).catch(() => {});
+          }
+          syncFishingUI();
+          break;
+        }
+        case 'open-piano-guide':
+          if (inTauriMode) {
+            void invoke('skills_open_window', { id: CAT_PIANO_SKILL_ID }).catch(() => {});
+          }
           break;
         case 'toggle-fishing-typing': {
           const nextMode: FishingRuleMode = fishingState.ruleMode === 'focus' ? 'casual' : 'focus';
@@ -2398,6 +2718,9 @@ async function bootstrap(): Promise<void> {
           if (fishingState.crownUnlocked) {
             const nextWear = !fishingState.wearCrown;
             fishingState.wearCrown = nextWear;
+            if (nextWear && fishingState.wearDiamondCrown) {
+              fishingState.wearDiamondCrown = false;
+            }
             if (nextWear && knittingState.wearSantaHat) {
               knittingState = { ...knittingState, wearSantaHat: false };
               broadcastKnittingState(knittingState);
@@ -2407,6 +2730,22 @@ async function bootstrap(): Promise<void> {
             void sendFishingCommand({ action: 'toggle-crown', wear: nextWear });
           }
           break;
+        case 'toggle-wear-diamond-crown':
+          if (fishingState.diamondCrownUnlocked) {
+            const nextWear = !fishingState.wearDiamondCrown;
+            fishingState.wearDiamondCrown = nextWear;
+            if (nextWear && fishingState.wearCrown) {
+              fishingState.wearCrown = false;
+            }
+            if (nextWear && knittingState.wearSantaHat) {
+              knittingState = { ...knittingState, wearSantaHat: false };
+              broadcastKnittingState(knittingState);
+            }
+            syncFishingUI();
+            syncInteractCollapseUI();
+            void sendFishingCommand({ action: 'toggle-diamond-crown', wear: nextWear });
+          }
+          break;
         case 'toggle-wear-santa-hat':
           if (knittingState.santaHatUnlocked) {
             const nextWear = !knittingState.wearSantaHat;
@@ -2414,6 +2753,10 @@ async function bootstrap(): Promise<void> {
             if (nextWear && fishingState.wearCrown) {
               fishingState.wearCrown = false;
               void sendFishingCommand({ action: 'toggle-crown', wear: false });
+            }
+            if (nextWear && fishingState.wearDiamondCrown) {
+              fishingState.wearDiamondCrown = false;
+              void sendFishingCommand({ action: 'toggle-diamond-crown', wear: false });
             }
             broadcastKnittingState(knittingState);
             syncFishingUI();
@@ -2425,10 +2768,28 @@ async function bootstrap(): Promise<void> {
             const nextUse = !fishingState.useGoldRod;
             fishingState.goldRodUnlocked = true;
             fishingState.useGoldRod = nextUse;
+            if (nextUse) fishingState.useDiamondRod = false;
             syncFishingUI();
             void sendFishingCommand({ action: 'toggle-gold-rod', use: nextUse });
           }
           break;
+        case 'toggle-diamond-rod':
+          if (fishingState.diamondRodUnlocked || fishingState.diamondCrownUnlocked) {
+            const nextUse = !fishingState.useDiamondRod;
+            fishingState.diamondRodUnlocked = true;
+            fishingState.useDiamondRod = nextUse;
+            if (nextUse) fishingState.useGoldRod = false;
+            syncFishingUI();
+            void sendFishingCommand({ action: 'toggle-diamond-rod', use: nextUse });
+          }
+          break;
+        case 'toggle-aquarium': {
+          const nextEnabled = !aquariumEnabled;
+          aquariumEnabled = nextEnabled;
+          syncFishingUI();
+          void sendFishingCommand({ action: 'toggle-aquarium', enabled: nextEnabled });
+          break;
+        }
         case 'restart-admin':
           if (adminStatus.supported && !adminStatus.elevated) {
             closeMenu();
@@ -2464,19 +2825,7 @@ async function bootstrap(): Promise<void> {
                 }, 2600);
               })
               .catch(() => {
-                const copyPromise = navigator.clipboard?.writeText
-                  ? navigator.clipboard.writeText(cmd)
-                  : Promise.resolve().then(() => {
-                      const ta = document.createElement('textarea');
-                      ta.value = cmd;
-                      ta.style.position = 'fixed';
-                      ta.style.opacity = '0';
-                      document.body.appendChild(ta);
-                      ta.select();
-                      document.execCommand('copy');
-                      document.body.removeChild(ta);
-                    });
-                void copyPromise
+                void copyTextToClipboard(cmd)
                   .then(() => {
                     if (label) label.textContent = `${t('toast.wayland_grant_denied')} (${cmd})`;
                   })
@@ -2754,6 +3103,7 @@ async function bootstrap(): Promise<void> {
     if (qLang) {
       settings.language = qLang;
       setActiveLocale(settings.language, resolvedBackendLocale);
+      document.documentElement.dir = localeDirection(getActiveLocale());
     }
     if (params.get('obs') === '1') settings.obsEnabled = true;
     if (params.get('live') === '1') settings.liveCaptureEnabled = true;
@@ -2803,7 +3153,13 @@ async function bootstrap(): Promise<void> {
       settings.soundVolume = normalizeVolume(Number(qVol));
     }
     if (params.get('collapsed') === '1') breedCollapsed = true;
-    if (params.get('startup') === '1') interactCollapsed.startup = false;
+    if (params.get('startup') === '1') interactCollapsed.sysPrivacy = false;
+    const qSysAcc = params.get('sysAcc');
+    if (qSysAcc && (SYSTEM_ACCORDION_SECTIONS as readonly string[]).includes(qSysAcc)) {
+      for (const sec of SYSTEM_ACCORDION_SECTIONS) {
+        interactCollapsed[sec] = sec !== qSysAcc;
+      }
+    }
     if (params.get('admin') === '1') adminStatus = { supported: true, elevated: false };
     const qFed = params.get('fed');
     if (qFed !== null && Number.isFinite(Number(qFed))) {
@@ -2948,12 +3304,16 @@ async function bootstrap(): Promise<void> {
       userTabClickEpoch += 1;
       switchTab('interact');
     },
+    onCheckAppUpdate: () => {
+      void triggerManualUpdateCheck();
+    },
     isNonCatBreed: () =>
-      isNonCatBreedId(settings.catBreed) || isOpenCharacterSkinId(settings.catBreed),
+      settings.catBreed === 'dafeiyu' || isOpenCharacterSkinId(settings.catBreed),
+    isPianoUnsupportedBreed: () => isOpenCharacterSkinId(settings.catBreed),
     isCafeActive: () => cafeActive,
     getCafeTodayCups: () => cafeTodayCups,
     onToggleCafeDesktop: () => {
-      if (isNonCatBreedId(settings.catBreed) || isOpenCharacterSkinId(settings.catBreed)) return;
+      if (settings.catBreed === 'dafeiyu' || isOpenCharacterSkinId(settings.catBreed)) return;
       void sendFishingCommand({ action: cafeActive ? 'cafe-stop' : 'cafe-start' });
     },
     onStopCafeDesktop: () => {
@@ -2961,8 +3321,20 @@ async function bootstrap(): Promise<void> {
         void sendFishingCommand({ action: 'cafe-stop' });
       }
     },
+    isPianoActive: () => pianoActive,
+    getPianoPieceTitle: () => pianoPieceTitle,
+    onTogglePianoDesktop: () => {
+      if (isOpenCharacterSkinId(settings.catBreed)) return;
+      void sendFishingCommand({ action: pianoActive ? 'piano-stop' : 'piano-start' });
+    },
+    onStopPianoDesktop: () => {
+      if (pianoActive) {
+        void sendFishingCommand({ action: 'piano-stop' });
+      }
+    },
   });
   await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
+  document.documentElement.dir = localeDirection(getActiveLocale());
   onLocaleLoaded(() => {
     syncUI();
     renderFooterUpdateState();
@@ -3115,15 +3487,51 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
+    const worryInputEl = document.getElementById('companion-worry-input');
     if (
       e.key === 'Escape' &&
       !e.isComposing &&
       !nameTagComposing &&
       document.activeElement !== nameTagInputEl &&
+      document.activeElement !== worryInputEl &&
       !isInlineTextInputFocused() &&
       !isSkillTextInputFocused()
     ) {
       closeMenu();
+    }
+  });
+
+  // Companion v1 Worry Paper Ball: text is wiped immediately in memory and NEVER persisted or sent via IPC.
+  const companionWorryInputEl = document.getElementById(
+    'companion-worry-input',
+  ) as HTMLInputElement | null;
+  const companionWorrySendBtn = document.getElementById(
+    'btn-companion-worry-send',
+  ) as HTMLButtonElement | null;
+  const companionWorryDrawerEl = document.getElementById('companion-worry-drawer');
+  const companionWorryToggleBtn = document.getElementById('btn-companion-worry-toggle');
+  const submitCompanionWorry = (): void => {
+    if (companionWorryInputEl) {
+      companionWorryInputEl.value = '';
+    }
+    companionWorryDrawerEl?.classList.add('hidden');
+    companionWorryToggleBtn?.setAttribute('aria-expanded', 'false');
+    void invoke('trigger_worry_toss_from_menu').catch(() => {});
+  };
+  companionWorrySendBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    submitCompanionWorry();
+  });
+  companionWorryInputEl?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.isComposing) {
+      ev.preventDefault();
+      submitCompanionWorry();
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      companionWorryInputEl.value = '';
+      companionWorryDrawerEl?.classList.add('hidden');
+      companionWorryToggleBtn?.setAttribute('aria-expanded', 'false');
     }
   });
 
@@ -3281,12 +3689,38 @@ async function bootstrap(): Promise<void> {
     syncFishingUI();
   });
 
+  await listen<{ enabled?: boolean }>('kuro-aquarium-state', (ev) => {
+    if (typeof ev.payload?.enabled === 'boolean') {
+      aquariumEnabled = ev.payload.enabled;
+      syncFishingUI();
+    }
+  });
+
+  void invoke<{ enabled?: boolean } | null>('aquarium_get_state')
+    .then((st) => {
+      if (st && typeof st.enabled === 'boolean') {
+        aquariumEnabled = st.enabled;
+        syncFishingUI();
+      }
+    })
+    .catch(() => {});
+
   await listen<{ active?: boolean; todayCups?: number }>('kuro-cafe-state', (ev) => {
     cafeActive = Boolean(ev.payload?.active);
     if (typeof ev.payload?.todayCups === 'number') {
       cafeTodayCups = ev.payload.todayCups;
     }
     syncFishingUI();
+    notifyInlineSkillsCafeState();
+  });
+
+  await listen<{ active?: boolean; pieceTitle?: string }>('kuro-piano-state', (ev) => {
+    pianoActive = Boolean(ev.payload?.active);
+    if (typeof ev.payload?.pieceTitle === 'string') {
+      pianoPieceTitle = ev.payload.pieceTitle;
+    }
+    syncFishingUI();
+    notifyInlineSkillsPianoState();
   });
 
   await listen<CatSkinConfig[]>('kuro-cats', (ev) => {

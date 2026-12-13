@@ -159,6 +159,9 @@ fn ensure_wardrobe_event_bridge(app: &AppHandle) {
         app.listen("kuro-wardrobe", |ev| {
             broadcast_raw("wardrobe", ev.payload());
         });
+        app.listen("kuro-fishing-state", |ev| {
+            broadcast_raw("fishing", ev.payload());
+        });
     }
 }
 
@@ -248,6 +251,12 @@ fn build_state_snapshot_json(app: &AppHandle) -> String {
     let state = app.state::<AppState>();
     let settings = state.settings.lock().unwrap().clone();
     let wardrobe = state.wardrobe.lock().unwrap().clone();
+    let fishing = state
+        .fishing_snapshot
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(crate::progress::load_fishing_state);
     let cats = all_cats();
     let privacy = OBS_PRIVACY_ACTIVE.load(Ordering::Relaxed);
     let game_active = OBS_GAME_ACTIVE.load(Ordering::Relaxed);
@@ -257,6 +266,7 @@ fn build_state_snapshot_json(app: &AppHandle) -> String {
     serde_json::to_string(&json!({
         "settings": settings,
         "wardrobe": wardrobe,
+        "fishing": fishing,
         "resolvedLocale": resolved_locale,
         "cats": cats,
         "privacy": privacy,

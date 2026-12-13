@@ -143,6 +143,8 @@ fn has_fishing_progress_obj(obj: &Map<String, Value>) -> bool {
         || json_u64(obj, "typingProgress") > 0
         || json_bool(obj, "crownUnlocked").unwrap_or(false)
         || json_bool(obj, "goldRodUnlocked").unwrap_or(false)
+        || json_bool(obj, "diamondCrownUnlocked").unwrap_or(false)
+        || json_bool(obj, "diamondRodUnlocked").unwrap_or(false)
     {
         return true;
     }
@@ -159,7 +161,7 @@ fn merge_dex_counts(
     new_obj: Option<&Map<String, Value>>,
 ) -> Map<String, Value> {
     let mut merged: Map<String, Value> = Map::new();
-    for key in ["drumstick", "salmon", "lobster", "crown"] {
+    for key in ["drumstick", "salmon", "lobster", "crown", "diamond_crown"] {
         merged.insert(key.to_string(), Value::Number(Number::from(0u64)));
     }
     for source in [old_obj, new_obj].into_iter().flatten() {
@@ -222,6 +224,10 @@ pub fn merge_fishing_json(existing: Option<&Value>, incoming: &Value) -> Value {
 
     let dex_counts = merge_dex_counts(old_obj, new_obj);
     let dex_crown = dex_counts.get("crown").map(value_to_u64).unwrap_or(0);
+    let dex_diamond_crown = dex_counts
+        .get("diamond_crown")
+        .map(value_to_u64)
+        .unwrap_or(0);
 
     let caught_count = old_obj
         .map(|o| json_u64(o, "caughtCount"))
@@ -288,6 +294,63 @@ pub fn merge_fishing_json(existing: Option<&Value>, incoming: &Value) -> Value {
         true
     };
 
+    let old_diamond_crown_explicit = old_obj
+        .and_then(|o| json_bool(o, "diamondCrownUnlocked"))
+        .unwrap_or(false);
+    let new_diamond_crown_explicit = new_obj
+        .and_then(|o| json_bool(o, "diamondCrownUnlocked"))
+        .unwrap_or(false);
+    let diamond_crown_unlocked =
+        old_diamond_crown_explicit || new_diamond_crown_explicit || dex_diamond_crown > 0;
+
+    let old_diamond_rod_explicit = old_obj
+        .and_then(|o| json_bool(o, "diamondRodUnlocked"))
+        .unwrap_or(false)
+        || old_diamond_crown_explicit;
+    let new_diamond_rod_explicit = new_obj
+        .and_then(|o| json_bool(o, "diamondRodUnlocked"))
+        .unwrap_or(false)
+        || new_diamond_crown_explicit;
+    let diamond_rod_unlocked =
+        old_diamond_rod_explicit || new_diamond_rod_explicit || diamond_crown_unlocked;
+
+    let old_wear_diamond_crown = old_obj.and_then(|o| json_bool(o, "wearDiamondCrown"));
+    let new_wear_diamond_crown = new_obj.and_then(|o| json_bool(o, "wearDiamondCrown"));
+    let wear_diamond_crown = if !diamond_crown_unlocked {
+        false
+    } else if prefer_existing_mutable {
+        old_wear_diamond_crown.unwrap_or(false)
+    } else if new_diamond_crown_explicit {
+        new_wear_diamond_crown.unwrap_or_else(|| old_wear_diamond_crown.unwrap_or(false))
+    } else if old_diamond_crown_explicit {
+        old_wear_diamond_crown.unwrap_or(false)
+    } else {
+        new_wear_diamond_crown
+            .or(old_wear_diamond_crown)
+            .unwrap_or(false)
+    };
+
+    let old_use_diamond = old_obj.and_then(|o| json_bool(o, "useDiamondRod"));
+    let new_use_diamond = new_obj.and_then(|o| json_bool(o, "useDiamondRod"));
+    let use_diamond_rod = if !diamond_rod_unlocked {
+        false
+    } else if prefer_existing_mutable {
+        if old_diamond_rod_explicit {
+            old_use_diamond.unwrap_or(true)
+        } else {
+            true
+        }
+    } else if new_diamond_rod_explicit {
+        new_use_diamond.unwrap_or(true)
+    } else if old_diamond_rod_explicit {
+        old_use_diamond.unwrap_or(true)
+    } else {
+        true
+    };
+
+    let wear_crown = wear_crown && !wear_diamond_crown;
+    let use_gold_rod = use_gold_rod && !use_diamond_rod;
+
     let auth_obj = if prefer_existing_mutable {
         old_obj.or(new_obj)
     } else {
@@ -337,6 +400,19 @@ pub fn merge_fishing_json(existing: Option<&Value>, incoming: &Value) -> Value {
     out.insert("wearCrown".to_string(), Value::Bool(wear_crown));
     out.insert("goldRodUnlocked".to_string(), Value::Bool(gold_rod_unlocked));
     out.insert("useGoldRod".to_string(), Value::Bool(use_gold_rod));
+    out.insert(
+        "diamondCrownUnlocked".to_string(),
+        Value::Bool(diamond_crown_unlocked),
+    );
+    out.insert(
+        "wearDiamondCrown".to_string(),
+        Value::Bool(wear_diamond_crown),
+    );
+    out.insert(
+        "diamondRodUnlocked".to_string(),
+        Value::Bool(diamond_rod_unlocked),
+    );
+    out.insert("useDiamondRod".to_string(), Value::Bool(use_diamond_rod));
     out.insert("dexCounts".to_string(), Value::Object(dex_counts));
 
     Value::Object(out)

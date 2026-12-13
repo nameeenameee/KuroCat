@@ -1458,10 +1458,28 @@ pub fn start_game_detection_watcher(
         let mut last_mac_fg_pid: i32 = 0;
 
         loop {
+            #[cfg(windows)]
+            if crate::input_hook::is_windows_display_sleeping() {
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            }
             if first_iter {
                 first_iter = false;
             } else {
-                std::thread::sleep(Duration::from_millis(400));
+                #[cfg(windows)]
+                let sleep_ms = if has_scanned_fg
+                    && !active
+                    && !gpu_eco
+                    && !tablet_active
+                    && crate::input_hook::windows_idle_ms().unwrap_or(0) >= 30_000
+                {
+                    2000
+                } else {
+                    400
+                };
+                #[cfg(not(windows))]
+                let sleep_ms = 400;
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
             tick = tick.wrapping_add(1);
 

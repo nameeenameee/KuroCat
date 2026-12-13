@@ -320,6 +320,150 @@ fn copy_png_file_to_clipboard(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Writes UTF-8 plain text directly to the OS system clipboard.
+/// Serves as a reliable native fallback when WebKit/WebView2 rejects async clipboard writes
+/// (e.g., macOS 15 floating panels under `tauri://localhost` or Linux Wayland after polkit dialogs).
+pub fn copy_text_to_system_clipboard(text: &str) -> Result<(), String> {
+    const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err("剪贴板文本超出 4 MB 上限".to_string());
+    }
+    copy_text_to_system_clipboard_impl(text)
+}
+
+#[cfg(windows)]
+fn copy_text_to_system_clipboard_impl(text: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(uformat: u32, hmem: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(uflags: u32, dwbytes: usize) -> *mut c_void;
+        fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = utf16.len() * std::mem::size_of::<u16>();
+
+    let mut opened = false;
+    for _ in 0..5 {
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    if !opened {
+        return Err("无法打开 Windows 剪贴板（可能正被其他程序占用）".to_string());
+    }
+
+    let result = unsafe {
+        if EmptyClipboard() == 0 {
+            Err("清空 Windows 剪贴板失败".to_string())
+        } else {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                Err("分配剪贴板内存失败".to_string())
+            } else {
+                let locked = GlobalLock(hmem) as *mut u16;
+                if locked.is_null() {
+                    let _ = GlobalFree(hmem);
+                    Err("锁定剪贴板内存失败".to_string())
+                } else {
+                    std::ptr::copy_nonoverlapping(utf16.as_ptr(), locked, utf16.len());
+                    let _ = GlobalUnlock(hmem);
+                    if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                        let _ = GlobalFree(hmem);
+                        Err("写入 Windows 剪贴板失败".to_string())
+                    } else {
+                        // Ownership of hmem transferred to OS on success.
+                        Ok(())
+                    }
+                }
+            }
+        }
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn copy_text_to_system_clipboard_impl(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动 pbcopy 失败: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("写入 pbcopy 失败: {e}"))?;
+    }
+    let status = child.wait().map_err(|e| format!("等待 pbcopy 失败: {e}"))?;
+    if !status.success() {
+        return Err("写入 macOS 剪贴板失败".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn copy_text_to_system_clipboard_impl(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let run_pipe = |prog: &str, args: &[&str]| -> bool {
+        let Ok(mut child) = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+        child.wait().map(|s| s.success()).unwrap_or(false)
+    };
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && run_pipe("wl-copy", &[]) {
+        return Ok(());
+    }
+    if run_pipe("xclip", &["-selection", "clipboard"]) {
+        return Ok(());
+    }
+    if run_pipe("xsel", &["--clipboard", "--input"]) {
+        return Ok(());
+    }
+    Err("未检测到 wl-copy、xclip 或 xsel，无法写入 Linux 剪贴板".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

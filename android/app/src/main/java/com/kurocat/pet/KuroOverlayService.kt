@@ -871,9 +871,17 @@ class KuroOverlayService : Service(), KuroPetListener {
                 val wear = arg == "true"
                 evalJs("window.KuroAndroid && window.KuroAndroid.setWearCrown($wear);")
             }
+            "toggle-diamond-crown" -> {
+                val wear = arg == "true"
+                evalJs("window.KuroAndroid && window.KuroAndroid.setWearDiamondCrown($wear);")
+            }
             "toggle-gold-rod" -> {
                 val use = arg == "true"
                 evalJs("window.KuroAndroid && window.KuroAndroid.setUseGoldRod($use);")
+            }
+            "toggle-diamond-rod" -> {
+                val use = arg == "true"
+                evalJs("window.KuroAndroid && window.KuroAndroid.setUseDiamondRod($use);")
             }
         }
     }

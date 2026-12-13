@@ -137,7 +137,7 @@ const translatorFor = (locale) => {
 test('agent status text: every built-in text has a translation in every locale', () => {
   const keys = new Set(Object.values(AGENT_STATUS_TEXT_KEYS).map((k) => k.slice('agent.status.'.length)));
   keys.add('calling_tool');
-  for (const locale of ['zh-CN', 'zh-TW', 'en-US', 'ja-JP', 'ko-KR', 'es-ES', 'pt-BR', 'ru-RU', 'de-DE']) {
+  for (const locale of ['zh-CN', 'zh-TW', 'en-US', 'ja-JP', 'ko-KR', 'es-ES', 'pt-BR', 'ru-RU', 'de-DE', 'ar-EG']) {
     const catalog = loadAgentStatus(locale);
     for (const key of keys) {
       assert.ok(typeof catalog[key] === 'string' && catalog[key].trim(), `${locale} missing agent.status.${key}`);
